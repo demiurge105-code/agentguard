@@ -179,6 +179,10 @@ Responses include the operation ID, operation status, execution-job status, allo
 
 The route is simulation-only. The separate `agentguard-worker` process invokes the print-only executor. `SUCCEEDED` means that simulation executor returned; it is not evidence of a blockchain transaction or real-world side effect. The legacy `/check-transaction` endpoint remains a separate evaluation/reservation path.
 
+## RPC and chain-state verification
+
+The future Ethereum Sepolia RPC verification boundary is specified in [docs/rpc-chain-state-verification.md](rpc-chain-state-verification.md). This is a design specification only; the current implementation does not connect to RPC providers, verify live chain state, or settle on-chain transactions.
+
 ## Security scope and limitations
 
 AgentGuard is not a wallet security system. It does not hold keys, sign transactions, submit transactions, or stop malicious code from bypassing the gateway or API. Agent tokens authenticate access to the policy-evaluation endpoint and in-process gateway; they are not proof of wallet ownership. The legacy /check-transaction endpoint remains separate from the gateway execution endpoint. Reservations are not reconciled with actual blockchain settlement. Do not use this system as the sole control protecting real funds.
