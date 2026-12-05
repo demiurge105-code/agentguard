@@ -115,7 +115,7 @@ def test_transaction_rejects_invalid_uint256_values(field, invalid):
 
 
 def test_transaction_accepts_uint256_maximum_when_total_debit_fits():
-    transaction = make_transaction(value=UINT256_MAX, max_fee_per_gas=0)
+    transaction = make_transaction(value=UINT256_MAX, max_priority_fee_per_gas=0, max_fee_per_gas=0)
     assert transaction.value == UINT256_MAX
     assert transaction.maximum_debit == UINT256_MAX
 
