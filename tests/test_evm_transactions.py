@@ -52,15 +52,15 @@ def test_rlp_long_string_uses_length_of_length_prefix():
 def test_transaction_builds_expected_eip1559_signing_payload():
     transaction = make_transaction()
     expected_fields = (
-        "83aa36a7"  # chain_id = 11155111
-        "80"        # nonce = 0
-        "01"        # max_priority_fee_per_gas = 1
-        "02"        # max_fee_per_gas = 2
-        "825208"    # gas_limit = 21000
-        "94" + "11" * 20
-        "01"        # value = 1
-        "80"        # empty data
-        "c0"        # empty access list
+        "83aa36a7"
+        + "80"
+        + "01"
+        + "02"
+        + "825208"
+        + "94" + "11" * 20
+        + "01"
+        + "80"
+        + "c0"
     )
     assert transaction.signing_payload.hex() == "02e2" + expected_fields
 
