@@ -1,4 +1,5 @@
 import pytest
+from eth_hash.auto import keccak
 
 from agentguard.chains.transactions import (
     EVMTransaction,
@@ -10,6 +11,7 @@ from agentguard.chains.rlp import rlp_encode
 
 SENDER = "0x" + "22" * 20
 RECIPIENT = "0x" + "11" * 20
+EIP55_ADDRESS = "0x52908400098527886E0F7030069857D2E4169EE7"
 
 
 def make_transaction(**overrides):
@@ -63,11 +65,16 @@ def test_transaction_builds_expected_eip1559_signing_payload():
     assert transaction.signing_payload.hex() == "02e2" + expected_fields
 
 
-def test_transaction_digest_is_32_byte_keccak_hex():
-    digest = make_transaction().tx_digest
-    assert digest.startswith("0x")
-    assert len(digest) == 66
-    assert all(character in "0123456789abcdef" for character in digest[2:])
+def test_keccak_uses_ethereum_keccak_not_nist_sha3():
+    assert keccak(b"").hex() == (
+        "c5d2460186f7233c927e7db2dcc703c0"
+        "e500b653ca82273b7bfad8045d85a470"
+    )
+
+
+def test_transaction_digest_is_keccak_of_signing_payload():
+    transaction = make_transaction()
+    assert transaction.tx_digest == "0x" + keccak(transaction.signing_payload).hex()
 
 
 def test_transaction_digest_excludes_sender_but_sender_is_validated():
@@ -75,6 +82,17 @@ def test_transaction_digest_excludes_sender_but_sender_is_validated():
     second = make_transaction(from_address="0x" + "33" * 20)
     assert first.tx_digest == second.tx_digest
     assert first.from_address != second.from_address
+
+
+def test_transaction_accepts_valid_eip55_address_and_normalizes_it():
+    transaction = make_transaction(to=EIP55_ADDRESS)
+    assert transaction.to == EIP55_ADDRESS.lower()
+
+
+def test_transaction_rejects_invalid_mixed_case_eip55_address():
+    invalid = "0x52908400098527886E0F7030069857D2E4169Ee7"
+    with pytest.raises(ValueError, match="EIP-55 checksum"):
+        make_transaction(to=invalid)
 
 
 def test_transaction_is_immutable():
@@ -96,9 +114,23 @@ def test_transaction_rejects_invalid_uint256_values(field, invalid):
         make_transaction(**{field: invalid})
 
 
-def test_transaction_accepts_uint256_maximum():
-    transaction = make_transaction(value=UINT256_MAX)
+def test_transaction_accepts_uint256_maximum_when_total_debit_fits():
+    transaction = make_transaction(value=UINT256_MAX, max_fee_per_gas=0)
     assert transaction.value == UINT256_MAX
+    assert transaction.maximum_debit == UINT256_MAX
+
+
+def test_transaction_rejects_maximum_debit_overflow():
+    with pytest.raises(ValueError, match="maximum_debit"):
+        make_transaction(value=UINT256_MAX, gas_limit=1, max_fee_per_gas=1)
+
+
+def test_transaction_exposes_maximum_debit_in_wei():
+    transaction = make_transaction(
+        value=10, gas_limit=21_000, max_fee_per_gas=3
+    )
+    assert transaction.maximum_gas_cost == 63_000
+    assert transaction.maximum_debit == 63_010
 
 
 def test_transaction_rejects_non_sepolia_chain():
