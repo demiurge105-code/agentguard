@@ -122,7 +122,7 @@ def test_transaction_accepts_uint256_maximum_when_total_debit_fits():
 
 def test_transaction_rejects_maximum_debit_overflow():
     with pytest.raises(ValueError, match="maximum_debit"):
-        make_transaction(value=UINT256_MAX, gas_limit=1, max_fee_per_gas=1)
+        make_transaction(value=UINT256_MAX, gas_limit=21_000, max_fee_per_gas=1)
 
 
 def test_transaction_exposes_maximum_debit_in_wei():
@@ -143,9 +143,15 @@ def test_transaction_rejects_invalid_fee_relationship():
         make_transaction(max_priority_fee_per_gas=3, max_fee_per_gas=2)
 
 
-def test_transaction_rejects_zero_gas_limit():
-    with pytest.raises(ValueError, match="greater than zero"):
-        make_transaction(gas_limit=0)
+@pytest.mark.parametrize("gas_limit", [0, 1, 20_999])
+def test_transaction_rejects_gas_limit_below_intrinsic_minimum(gas_limit):
+    with pytest.raises(ValueError, match="at least 21000"):
+        make_transaction(gas_limit=gas_limit)
+
+
+@pytest.mark.parametrize("gas_limit", [21_000, 21_001])
+def test_transaction_accepts_gas_limit_at_or_above_intrinsic_minimum(gas_limit):
+    assert make_transaction(gas_limit=gas_limit).gas_limit == gas_limit
 
 
 @pytest.mark.parametrize("data", ["", "0X", "0x00", "0x1234", b""])
