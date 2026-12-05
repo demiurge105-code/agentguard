@@ -16,6 +16,7 @@ from .evm import normalize_evm_address
 from .rlp import rlp_encode
 
 SEPOLIA_CHAIN_ID = 11155111
+MIN_INTRINSIC_GAS = 21_000
 UINT256_MAX = (1 << 256) - 1
 
 
@@ -89,8 +90,10 @@ class EVMTransaction:
                 self, field_name, _uint256(getattr(self, field_name), field_name)
             )
 
-        if self.gas_limit == 0:
-            raise ValueError("gas_limit must be greater than zero.")
+        if self.gas_limit < MIN_INTRINSIC_GAS:
+            raise ValueError(
+                f"gas_limit must be at least {MIN_INTRINSIC_GAS} for a native ETH transfer."
+            )
         if self.max_priority_fee_per_gas > self.max_fee_per_gas:
             raise ValueError(
                 "max_priority_fee_per_gas must not exceed max_fee_per_gas."
@@ -130,7 +133,7 @@ class EVMTransaction:
             b"",
             [],
         ]
-        return b"\x02" + rlp_encode(fields)
+        return b"\\x02" + rlp_encode(fields)
 
     @property
     def tx_digest(self) -> str:
