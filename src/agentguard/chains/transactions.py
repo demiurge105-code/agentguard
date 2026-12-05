@@ -33,9 +33,28 @@ def _int_to_minimal_bytes(value: int) -> bytes:
     return value.to_bytes((value.bit_length() + 7) // 8, "big")
 
 
+def _normalize_transaction_address(address: str) -> str:
+    """Validate address shape and EIP-55 when mixed-case input is supplied."""
+    normalized = normalize_evm_address(address)
+    body = address.strip()[2:]
+    if body.lower() != body and body.upper() != body:
+        lowercase = body.lower()
+        checksum_hash = keccak(lowercase.encode("ascii")).hex()
+        checksummed = "".join(
+            character.upper() if int(checksum_hash[index], 16) >= 8 else character
+            for index, character in enumerate(lowercase)
+        )
+        if body != checksummed:
+            raise ValueError("Mixed-case EVM address has an invalid EIP-55 checksum.")
+    return normalized
+
+
 @dataclass(frozen=True, slots=True)
 class EVMTransaction:
-    """A validated Sepolia EIP-1559 native ETH transfer intent."""
+    """A validated Sepolia EIP-1559 native ETH transfer intent.
+
+    Amounts and fee fields are integers in wei / gas units, never floats.
+    """
 
     from_address: str
     to: str
@@ -54,8 +73,10 @@ class EVMTransaction:
         if self.chain_id != SEPOLIA_CHAIN_ID:
             raise ValueError("Only Ethereum Sepolia (chain_id 11155111) is supported.")
 
-        object.__setattr__(self, "from_address", normalize_evm_address(self.from_address))
-        object.__setattr__(self, "to", normalize_evm_address(self.to))
+        object.__setattr__(
+            self, "from_address", _normalize_transaction_address(self.from_address)
+        )
+        object.__setattr__(self, "to", _normalize_transaction_address(self.to))
 
         for field_name in (
             "nonce",
@@ -78,10 +99,22 @@ class EVMTransaction:
             raise ValueError("Only empty transaction data ('0x') is supported.")
         if not isinstance(self.access_list, tuple) or self.access_list:
             raise ValueError("Only an empty access_list is supported.")
+        if self.maximum_debit > UINT256_MAX:
+            raise ValueError("maximum_debit must fit in an unsigned 256-bit integer.")
 
     @property
     def chain_ref(self) -> str:
         return f"eip155:{self.chain_id}"
+
+    @property
+    def maximum_gas_cost(self) -> int:
+        """Maximum possible gas debit, in wei."""
+        return self.gas_limit * self.max_fee_per_gas
+
+    @property
+    def maximum_debit(self) -> int:
+        """Transfer value plus maximum possible gas cost, in wei."""
+        return self.value + self.maximum_gas_cost
 
     @property
     def signing_payload(self) -> bytes:
@@ -104,6 +137,8 @@ class EVMTransaction:
         """Return the Keccak-256 signing digest as a 0x-prefixed hex string.
 
         This is the digest of the unsigned signing payload, not the transaction
-        hash of a signed/broadcast transaction.
+        hash of a signed/broadcast transaction. The sender is not included in
+        the EIP-1559 signing payload and must be checked separately by the
+        trusted signer against the wallet that will sign the transaction.
         """
         return "0x" + keccak(self.signing_payload).hex()
