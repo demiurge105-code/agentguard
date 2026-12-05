@@ -30,7 +30,7 @@ The following values are exact integers:
 - `gas_limit`;
 - `value`.
 
-Booleans, floats, negative values, and values outside uint256 are rejected. The gas limit must be positive and the priority fee must not exceed the max fee.
+Booleans, floats, negative values, and values outside uint256 are rejected. For this native ETH transfer model with empty transaction data and access list, the gas limit must be at least 21,000 (the intrinsic gas requirement). This minimum does not guarantee transaction inclusion or successful execution. The priority fee must not exceed the max fee.
 
 The model exposes:
 
