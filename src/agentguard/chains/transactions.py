@@ -133,7 +133,7 @@ class EVMTransaction:
             b"",
             [],
         ]
-        return b"\\x02" + rlp_encode(fields)
+        return b"\x02" + rlp_encode(fields)
 
     @property
     def tx_digest(self) -> str:
