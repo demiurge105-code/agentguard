@@ -427,7 +427,7 @@ async def test_create_evm_policy_and_reject_legacy_check_endpoint(app, admin_tok
     assert created["chain_id"] == "eip155:11155111"
     assert created["allowed_recipients"] == [address]
     assert response.status_code == 422
-    assert "check_evm_transaction" in response.json()["detail"]
+    assert "EVM transaction evaluation" in response.json()["detail"]
 
 
 @pytest.mark.anyio
