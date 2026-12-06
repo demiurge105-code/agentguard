@@ -8,6 +8,7 @@ from enum import Enum
 from typing import Iterable
 
 from agentguard.chains import normalize_chain_id, normalize_recipient
+from agentguard.chains.transactions import EVMTransaction
 
 
 # Bounds keep exact monetary arithmetic predictable and prevent pathological
@@ -145,6 +146,61 @@ def check_transaction(request: TransactionRequest, policy: Policy) -> Decision:
             DecisionReason.DAILY_LIMIT_EXCEEDED,
             "Transaction would exceed the daily spending limit.",
         )
+    if recipient not in policy.allowed_recipients:
+        return _deny(
+            DecisionReason.RECIPIENT_NOT_ALLOWED,
+            "Recipient is not in the allowed-recipient list.",
+        )
+    return Decision(True, DecisionReason.ALLOWED, "Transaction is allowed by the policy.")
+
+
+def check_evm_transaction(
+    transaction: EVMTransaction,
+    policy: Policy,
+    daily_spent: Decimal | str,
+) -> Decision:
+    """Evaluate a Sepolia native-ETH transaction using wei-denominated limits.
+
+    For EVM policies, max_transaction, daily_limit, and daily_spent are exact
+    wei amounts. The per-transaction limit applies to transferred value only.
+    The daily limit applies to maximum debit (value + gas_limit *
+    max_fee_per_gas), reserving gas exposure conservatively. A zero-value
+    transaction is valid, but still consumes its maximum gas debit.
+
+    The transaction chain must exactly match the policy CAIP-2 chain ID.
+    """
+    if not isinstance(transaction, EVMTransaction):
+        raise ValueError("transaction must be a validated EVMTransaction.")
+    if not isinstance(policy, Policy):
+        raise ValueError("policy must be a Policy.")
+    if policy.chain_id != transaction.chain_ref:
+        raise ValueError("EVM transaction chain must match the policy chain_id.")
+
+    spent_today = _as_decimal(
+        daily_spent, "daily_spent", max_digits=MAX_AGGREGATE_DECIMAL_DIGITS
+    )
+    if spent_today < 0:
+        raise ValueError("daily_spent must be non-negative.")
+
+    recipient = normalize_recipient(transaction.to, policy.chain_id)
+    transfer_value = Decimal(transaction.value)
+    maximum_debit = Decimal(transaction.maximum_debit)
+
+    if transfer_value > policy.max_transaction:
+        return _deny(
+            DecisionReason.AMOUNT_EXCEEDS_MAXIMUM,
+            "Transaction value exceeds the maximum transaction limit.",
+        )
+
+    with localcontext() as context:
+        context.prec = EXACT_ARITHMETIC_PRECISION
+        exceeds_daily_limit = spent_today + maximum_debit > policy.daily_limit
+    if exceeds_daily_limit:
+        return _deny(
+            DecisionReason.DAILY_LIMIT_EXCEEDED,
+            "Transaction maximum debit would exceed the daily spending limit.",
+        )
+
     if recipient not in policy.allowed_recipients:
         return _deny(
             DecisionReason.RECIPIENT_NOT_ALLOWED,

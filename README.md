@@ -17,6 +17,7 @@ The current implementation includes:
 - A deterministic policy engine.
 - A maximum transaction amount check.
 - A daily spending limit check.
+- A Sepolia EVM policy check that applies the per-transaction limit to transfer value and the daily limit to maximum debit, using wei-denominated values.
 - A recipient allowlist with legacy case-insensitive identifiers and chain-aware EVM address validation when a policy specifies an EVM chain.
 - Structured `ALLOW` / `DENY` decisions.
 - Stable reason codes and human-readable explanations.
