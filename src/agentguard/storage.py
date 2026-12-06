@@ -886,7 +886,8 @@ class SQLitePolicyStore:
         expected_chain_id = f"eip155:{binding.chain_id}"
         expected_debit = Decimal(binding.maximum_debit_wei)
         if (
-            intent["version"] != 1
+            type(intent["version"]) is not int
+            or intent["version"] != 1
             or intent["policy_id"] != binding.policy_id
             or intent["recipient"] != binding.recipient
             or intent_chain_id != expected_chain_id
