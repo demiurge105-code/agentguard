@@ -1333,7 +1333,7 @@ def test_evm_authorization_insert_rejects_mismatched_reservation(tmp_path):
     connection = store._connect()
     try:
         connection.execute("BEGIN IMMEDIATE")
-        with pytest.raises(ValueError, match="maximum-debit reservation"):
+        with pytest.raises(ValueError, match="canonical gateway intent"):
             store._insert_evm_authorization(
                 connection, changed_binding, "2026-12-06T12:00:00+00:00"
             )
