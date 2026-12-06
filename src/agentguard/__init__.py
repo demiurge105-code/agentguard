@@ -1,7 +1,7 @@
 """Simulation-only transaction-permission checks for AI agents."""
 
 from .intent import ActionIntent
-from .policy import Decision, DecisionReason, Policy, TransactionRequest, check_transaction
+from .policy import Decision, DecisionReason, Policy, TransactionRequest, check_evm_transaction, check_transaction
 
 __all__ = [
     "ActionIntent",
@@ -9,5 +9,6 @@ __all__ = [
     "DecisionReason",
     "Policy",
     "TransactionRequest",
+    "check_evm_transaction",
     "check_transaction",
 ]
