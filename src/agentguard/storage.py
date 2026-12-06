@@ -875,7 +875,7 @@ class SQLitePolicyStore:
             base_fields = {"amount", "chain_id", "policy_id", "recipient", "version"}
             if (
                 not isinstance(intent, dict)
-                or set(intent) not in (base_fields, base_fields | {"evm_transaction"})
+                or set(intent) != base_fields | {"evm_transaction"}
                 or not isinstance(intent["amount"], str)
                 or not isinstance(intent["chain_id"], str)
             ):
@@ -1277,11 +1277,16 @@ class SQLitePolicyStore:
                             "Legacy non-EVM reservations exist for this EVM policy and UTC day; refusing ambiguous wei accounting."
                         )
                     prior_operation = connection.execute(
-                        "SELECT canonical_intent FROM gateway_operations WHERE operation_id = ?",
+                        """SELECT operations.canonical_intent,
+                                  authorizations.operation_id AS authorization_id
+                        FROM gateway_operations AS operations
+                        LEFT JOIN evm_authorizations AS authorizations
+                          ON authorizations.operation_id = operations.operation_id
+                        WHERE operations.operation_id = ?""",
                         (request_id[len("gateway:"):],),
                     ).fetchone()
-                    if prior_operation is None:
-                        raise ValueError("EVM daily reservation is missing its gateway operation.")
+                    if prior_operation is None or prior_operation["authorization_id"] is None:
+                        raise ValueError("EVM daily reservation is missing its authorization binding.")
                     try:
                         prior_intent = json.loads(prior_operation["canonical_intent"])
                     except (TypeError, json.JSONDecodeError) as error:
