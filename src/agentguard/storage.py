@@ -1222,13 +1222,16 @@ class SQLitePolicyStore:
 
             previous = connection.execute(
                 """SELECT operations.*, reservations.reservation_status AS reservation_status,
-                          jobs.status AS execution_status
+                          jobs.status AS execution_status,
+                          authorizations.operation_id AS evm_authorization_id
                 FROM gateway_operations AS operations
                 LEFT JOIN daily_reservations AS reservations
                   ON reservations.policy_id = operations.policy_id
                  AND reservations.request_id = 'gateway:' || operations.operation_id
                 LEFT JOIN gateway_execution_jobs AS jobs
                   ON jobs.operation_id = operations.operation_id
+                LEFT JOIN evm_authorizations AS authorizations
+                  ON authorizations.operation_id = operations.operation_id
                 WHERE operations.idempotency_key = ?""",
                 (idempotency_key,),
             ).fetchone()
@@ -1240,6 +1243,14 @@ class SQLitePolicyStore:
                     raise IdempotencyConflict(
                         "idempotency_key has already been used with a different policy or EVM transaction."
                     )
+                if (
+                    previous["status"] == "APPROVED"
+                    and previous["evm_authorization_id"] != previous["operation_id"]
+                ) or (
+                    previous["status"] == "DENIED"
+                    and previous["evm_authorization_id"] is not None
+                ):
+                    raise RuntimeError("Stored EVM operation and authorization records are inconsistent.")
                 operation = self._gateway_operation(previous)
                 connection.commit()
                 return operation
