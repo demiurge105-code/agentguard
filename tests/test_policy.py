@@ -8,6 +8,7 @@ from agentguard import (
     check_transaction,
     check_evm_transaction,
 )
+from agentguard.chains.transactions import EVMTransaction
 
 
 @pytest.fixture
@@ -338,9 +339,6 @@ def test_transaction_request_rejects_daily_aggregate_above_supported_bound():
 
 
 
-from agentguard.chains.transactions import EVMTransaction
-
-
 def _evm_transaction(*, value=100, gas_limit=21_000, max_fee_per_gas=10):
     return EVMTransaction(
         from_address="0x" + "22" * 20,
@@ -461,3 +459,19 @@ def test_evm_policy_rejects_invalid_daily_spent_wei(daily_spent_wei):
 def test_evm_policy_rejects_non_evm_transaction():
     with pytest.raises(ValueError, match="validated EVMTransaction"):
         check_evm_transaction(object(), _evm_policy())
+
+
+
+@pytest.mark.parametrize(
+    ("max_transaction", "daily_limit"),
+    [("1.5", "1000000"), ("100", "210100.1")],
+)
+def test_evm_policy_rejects_fractional_wei_limits(max_transaction, daily_limit):
+    transaction = _evm_transaction()
+    policy = _evm_policy(
+        max_transaction=max_transaction,
+        daily_limit=daily_limit,
+    )
+
+    with pytest.raises(ValueError, match="whole numbers of wei"):
+        check_evm_transaction(transaction, policy)
