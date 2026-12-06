@@ -49,6 +49,15 @@ The deterministic policy engine checks, in order:
 
 It uses Python `Decimal` for monetary arithmetic and remains independent of HTTP and database code. Its pure-Python `TransactionRequest` still accepts a `daily_spent` value; the HTTP API no longer accepts that field.
 
+For the supported Sepolia native-ETH transaction model, `check_evm_transaction` evaluates the immutable `EVMTransaction` directly. EVM policy limits and the supplied `daily_spent` value are denominated in wei:
+
+- The per-transaction maximum compares against the transfer `value` only.
+- The daily limit compares existing daily spend plus `maximum_debit` (`value + gas_limit * max_fee_per_gas`).
+- Zero-value transfers are valid policy inputs, but their maximum gas debit still counts toward the daily limit.
+- The transaction chain must exactly match the policy's CAIP-2 chain identifier.
+
+This pure policy function does not reserve budget or persist an authorization. Those responsibilities remain in the storage/gateway integration stages. The legacy generic `TransactionRequest` and `check_transaction` behavior is unchanged.
+
 ### Chain identifiers and address handling
 
 The initial chain-aware implementation is EVM-first. A policy may optionally carry a CAIP-2 chain identifier in the `eip155` namespace, such as `eip155:1` or `eip155:8453`. The chain identifier is bound to the policy; transaction requests cannot override it.
