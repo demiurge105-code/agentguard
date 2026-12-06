@@ -154,7 +154,6 @@ def check_transaction(request: TransactionRequest, policy: Policy) -> Decision:
     return Decision(True, DecisionReason.ALLOWED, "Transaction is allowed by the policy.")
 
 
-
 def check_evm_transaction(
     transaction: EVMTransaction,
     policy: Policy,
@@ -208,6 +207,8 @@ def check_evm_transaction(
             "Recipient is not in the allowed-recipient list.",
         )
     return Decision(True, DecisionReason.ALLOWED, "Transaction is allowed by the policy.")
+
+
 def _deny(reason_code: DecisionReason, reason: str) -> Decision:
     return Decision(False, reason_code, reason)
 
