@@ -206,6 +206,11 @@ def check_evm_transaction(
         raise ValueError("policy must be a Policy.")
     if policy.chain_id != transaction.chain_ref:
         raise ValueError("EVM transaction chain does not match the policy chain.")
+    if (
+        policy.max_transaction != policy.max_transaction.to_integral_value()
+        or policy.daily_limit != policy.daily_limit.to_integral_value()
+    ):
+        raise ValueError("EVM policy limits must be whole numbers of wei.")
 
     spent = _as_decimal(
         daily_spent_wei,
