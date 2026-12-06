@@ -1672,3 +1672,60 @@ def test_evm_gateway_rolls_back_operation_and_reservation_if_binding_insert_fail
         ).fetchone()[0] == 0
     finally:
         connection.close()
+
+
+
+def test_legacy_evm_operations_cannot_be_dispatched_by_generic_gateway_or_worker(
+    tmp_path
+):
+    store = SQLitePolicyStore(tmp_path / "legacy-evm-worker.db")
+    token = "legacy-evm-worker-token"
+    recipient = "0x" + "11" * 20
+    policy_id = store.create_policy(
+        Policy("100", "1000000", [recipient], "eip155:11155111"),
+        hashlib.sha256(token.encode()).hexdigest(),
+    )
+    operation_id = str(uuid.uuid4())
+    timestamp = datetime.now(timezone.utc).isoformat()
+    connection = store._connect()
+    try:
+        connection.execute(
+            """INSERT INTO gateway_operations (
+                operation_id, policy_id, idempotency_key, canonical_intent,
+                status, allowed, reason_code, reason, created_at, updated_at
+            ) VALUES (?, ?, ?, '{}', 'APPROVED', 1, 'allowed', 'legacy', ?, ?)""",
+            (operation_id, policy_id, "legacy-evm-job", timestamp, timestamp),
+        )
+        connection.execute(
+            """INSERT INTO gateway_execution_jobs (
+                operation_id, status, fencing_token, worker_id,
+                lease_expires_at, created_at, updated_at
+            ) VALUES (?, 'QUEUED', 0, NULL, NULL, ?, ?)""",
+            (operation_id, timestamp, timestamp),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    assert store.claim_execution_job("generic-worker") is None
+    assert store.claim_gateway_operation(operation_id, token) is False
+
+    connection = store._connect()
+    try:
+        connection.execute(
+            """UPDATE gateway_execution_jobs
+            SET status = 'LEASED', fencing_token = 1, worker_id = 'old-worker',
+                lease_expires_at = ?, updated_at = ?
+            WHERE operation_id = ?""",
+            (
+                (datetime.now(timezone.utc) + timedelta(minutes=1)).isoformat(),
+                timestamp,
+                operation_id,
+            ),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    assert store.start_execution_job(operation_id, "old-worker", 1) is False
+    assert store.get_gateway_operation_by_id(operation_id)["status"] == "APPROVED"
