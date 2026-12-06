@@ -17,6 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from agentguard.chains import normalize_chain_id, normalize_recipient
+from agentguard.chains.transactions import EVMTransaction
 from agentguard.checkpoints import (
     CheckpointError,
     CheckpointIntegrityError,
@@ -181,6 +182,12 @@ class PolicyInput(BaseModel):
     def validate_recipients_for_chain(self) -> "PolicyInput":
         for recipient in self.allowed_recipients:
             normalize_recipient(recipient, self.chain_id)
+        if self.chain_id is not None and self.chain_id.startswith("eip155:"):
+            if (
+                self.max_transaction != self.max_transaction.to_integral_value()
+                or self.daily_limit != self.daily_limit.to_integral_value()
+            ):
+                raise ValueError("EVM policy limits must be whole numbers of wei.")
         return self
 
 
@@ -229,6 +236,22 @@ class GatewayOperationInput(BaseModel):
     policy_id: str = Field(min_length=1)
     amount: object = Field(json_schema_extra={"type": "string"})
     recipient: object = Field(json_schema_extra={"type": "string"})
+
+
+class EVMGatewayOperationInput(BaseModel):
+    """Keep raw EVM fields until the authenticated handler validates them."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    policy_id: str = Field(min_length=1)
+    from_address: object
+    to: object
+    nonce: object
+    max_priority_fee_per_gas: object
+    max_fee_per_gas: object
+    gas_limit: object
+    value: object
+
 
 
 class GatewayStaleRecoveryInput(BaseModel):
@@ -423,6 +446,11 @@ def create_app(
                     status_code=status.HTTP_401_UNAUTHORIZED,
                     detail="Invalid or missing agent token.",
                 )
+            if policy.chain_id is not None and policy.chain_id.startswith("eip155:"):
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail="EVM policies must use /gateway/evm/operations.",
+                )
             if idempotency_key is None:
                 raise HTTPException(
                     status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -483,6 +511,85 @@ def create_app(
             "created_at": operation["created_at"],
             "updated_at": operation["updated_at"],
         }
+
+    @application.post("/gateway/evm/operations")
+    def submit_evm_gateway_operation(
+        data: EVMGatewayOperationInput,
+        credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    ) -> dict[str, object]:
+        agent_token = _bearer_token(credentials)
+        if agent_token is None:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid or missing agent token.",
+            )
+
+        try:
+            policy = get_store().get_policy_authenticated(data.policy_id, agent_token)
+            if policy is None:
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Invalid or missing agent token.",
+                )
+            if idempotency_key is None:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail="The Idempotency-Key header is required.",
+                )
+            if not isinstance(data.from_address, str) or not isinstance(data.to, str):
+                raise ValueError("EVM sender and recipient must be provided as strings.")
+
+            transaction = EVMTransaction(
+                from_address=data.from_address,
+                to=data.to,
+                nonce=data.nonce,
+                max_priority_fee_per_gas=data.max_priority_fee_per_gas,
+                max_fee_per_gas=data.max_fee_per_gas,
+                gas_limit=data.gas_limit,
+                value=data.value,
+            )
+            operation = get_store().begin_evm_gateway_operation(
+                data.policy_id,
+                transaction,
+                agent_token,
+                idempotency_key,
+            )
+            if operation is None:
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Invalid or missing agent token.",
+                )
+        except GatewayAuthenticationError as error:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid or missing agent token.",
+            ) from error
+        except IdempotencyConflict as error:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(error)) from error
+        except ValueError as error:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(error)) from error
+        except sqlite3.Error as error:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Gateway storage is temporarily unavailable.",
+            ) from error
+
+        return {
+            "operation_id": operation["operation_id"],
+            "policy_id": operation["policy_id"],
+            "status": operation["status"],
+            "execution_status": "NOT_QUEUED",
+            "allowed": operation["allowed"],
+            "reason_code": operation["reason_code"],
+            "reason": operation["reason"],
+            "tx_digest": transaction.tx_digest,
+            "maximum_gas_cost_wei": str(transaction.maximum_gas_cost),
+            "maximum_debit_wei": str(transaction.maximum_debit),
+            "created_at": operation["created_at"],
+            "updated_at": operation["updated_at"],
+        }
+
 
     @application.get("/gateway/operations/{operation_id}")
     def get_gateway_operation(
