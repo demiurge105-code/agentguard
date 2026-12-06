@@ -8,6 +8,7 @@ from enum import Enum
 from typing import Iterable
 
 from agentguard.chains import normalize_chain_id, normalize_recipient
+from agentguard.chains.transactions import EVMTransaction
 
 
 # Bounds keep exact monetary arithmetic predictable and prevent pathological
@@ -184,3 +185,65 @@ def _as_decimal(
             f"{field_name} exceeds the supported Decimal precision or exponent range."
         )
     return amount
+
+
+
+def check_evm_transaction(
+    transaction: EVMTransaction,
+    policy: Policy,
+    daily_spent_wei: Decimal | str | int = "0",
+) -> Decision:
+    """Evaluate a validated EVM transaction using wei-denominated policy limits.
+
+    For EVM policies, max_transaction and daily_limit are interpreted as
+    integer wei amounts. The per-transaction limit applies to transfer value
+    only; the daily limit reserves transfer value plus maximum gas cost.
+    Existing check_transaction semantics remain unchanged.
+    """
+    if not isinstance(transaction, EVMTransaction):
+        raise ValueError("transaction must be a validated EVMTransaction.")
+    if not isinstance(policy, Policy):
+        raise ValueError("policy must be a Policy.")
+    if policy.chain_id != transaction.chain_ref:
+        raise ValueError("EVM transaction chain does not match the policy chain.")
+
+    spent = _as_decimal(
+        daily_spent_wei,
+        "daily_spent_wei",
+        max_digits=MAX_AGGREGATE_DECIMAL_DIGITS,
+    )
+    if spent < 0:
+        raise ValueError("daily_spent_wei must be non-negative.")
+    if spent != spent.to_integral_value():
+        raise ValueError("daily_spent_wei must be a whole number of wei.")
+
+    value_wei = Decimal(transaction.value)
+    maximum_debit_wei = Decimal(transaction.maximum_debit)
+    recipient = normalize_recipient(transaction.to, policy.chain_id)
+
+    if value_wei > policy.max_transaction:
+        return _deny(
+            DecisionReason.AMOUNT_EXCEEDS_MAXIMUM,
+            "Transaction value exceeds the maximum transaction limit.",
+        )
+
+    with localcontext() as context:
+        context.prec = EXACT_ARITHMETIC_PRECISION
+        exceeds_daily_limit = spent + maximum_debit_wei > policy.daily_limit
+    if exceeds_daily_limit:
+        return _deny(
+            DecisionReason.DAILY_LIMIT_EXCEEDED,
+            "Transaction would exceed the daily spending limit including maximum gas cost.",
+        )
+
+    if recipient not in policy.allowed_recipients:
+        return _deny(
+            DecisionReason.RECIPIENT_NOT_ALLOWED,
+            "Recipient is not in the allowed-recipient list.",
+        )
+
+    return Decision(
+        True,
+        DecisionReason.ALLOWED,
+        "EVM transaction is allowed by the policy.",
+    )
