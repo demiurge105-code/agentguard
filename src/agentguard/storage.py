@@ -187,7 +187,11 @@ class SQLitePolicyStore:
                         chain_id TEXT NOT NULL,
                         sender TEXT NOT NULL,
                         recipient TEXT NOT NULL,
-                        tx_digest TEXT NOT NULL CHECK (length(tx_digest) = 66),
+                        tx_digest TEXT NOT NULL CHECK (
+                            length(tx_digest) = 66
+                            AND substr(tx_digest, 1, 2) = '0x'
+                            AND substr(tx_digest, 3) NOT GLOB '*[^0-9a-f]*'
+                        ),
                         value_wei TEXT NOT NULL CHECK (
                             value_wei <> '' AND value_wei NOT GLOB '*[^0-9]*'
                             AND (value_wei = '0' OR substr(value_wei, 1, 1) <> '0')
@@ -828,6 +832,8 @@ class SQLitePolicyStore:
         caller must invoke it in the same transaction that creates the
         gateway operation and its RESERVED daily-budget row.
         """
+        if not connection.in_transaction:
+            raise RuntimeError("EVM authorization must be inserted inside the caller's SQLite transaction.")
         if not isinstance(binding, EVMAuthorizationBinding):
             raise ValueError("binding must be a validated EVMAuthorizationBinding.")
         if not isinstance(created_at, str) or not created_at:
