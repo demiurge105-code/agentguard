@@ -1595,3 +1595,35 @@ async def test_evm_policy_creation_rejects_fractional_wei_limits(app, admin_toke
         )
 
     assert response.status_code == 422
+
+
+
+@pytest.mark.anyio
+async def test_legacy_check_transaction_endpoint_cannot_bypass_evm_policy_engine(
+    app, admin_token
+):
+    recipient = "0x" + "11" * 20
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        created = (
+            await create_policy(
+                client,
+                admin_token,
+                {
+                    "max_transaction": "100",
+                    "daily_limit": "1000000",
+                    "allowed_recipients": [recipient],
+                    "chain_id": "eip155:11155111",
+                },
+            )
+        ).json()
+        response = await check(
+            client,
+            created["policy_id"],
+            "legacy-check-on-evm-policy",
+            created["agent_token"],
+            amount="1",
+            recipient=recipient,
+        )
+
+    assert response.status_code == 422
+    assert "EVM transaction evaluation" in response.json()["detail"]
