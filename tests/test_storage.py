@@ -1,5 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import sqlite3
 import uuid
@@ -109,36 +109,83 @@ def test_evm_chain_id_and_canonical_allowlist_persist(tmp_path):
 
 def test_evm_idempotency_compares_canonical_addresses(tmp_path):
     store = SQLitePolicyStore(tmp_path / "evm.db")
-    address = "0xAbCdEf0123456789AbCdEf0123456789AbCdEf01"
+    address = "0x" + "ab" * 20
+    token = "evm-canonical-address-token"
     policy_id = store.create_policy(
-        Policy("100", "100", [address], chain_id="eip155:1")
+        Policy("60", "42109", [address], chain_id="eip155:11155111"),
+        hashlib.sha256(token.encode()).hexdigest(),
     )
 
-    first = store.evaluate_and_reserve(policy_id, "60", address, "same")
-    replay = store.evaluate_and_reserve(policy_id, "60", address.lower(), "same")
-    next_request = store.evaluate_and_reserve(
-        policy_id, "50", address, "after-replay"
+    def make_transaction(recipient):
+        return EVMTransaction(
+            from_address="0x" + "cd" * 20,
+            to=recipient,
+            nonce=1,
+            max_priority_fee_per_gas=1,
+            max_fee_per_gas=1,
+            gas_limit=21_000,
+            value=60,
+        )
+
+    first = store.begin_evm_gateway_operation(
+        policy_id, make_transaction(address), token, "same"
+    )
+    replay = store.begin_evm_gateway_operation(
+        policy_id, make_transaction("0x" + "AB" * 20), token, "same"
+    )
+    next_tx = EVMTransaction(
+        from_address="0x" + "cd" * 20,
+        to=address,
+        nonce=2,
+        max_priority_fee_per_gas=1,
+        max_fee_per_gas=1,
+        gas_limit=21_000,
+        value=50,
+    )
+    next_request = store.begin_evm_gateway_operation(
+        policy_id, next_tx, token, "after-replay"
     )
 
-    assert first == replay
-    assert first.allowed is True
-    assert next_request.allowed is False
-    assert next_request.reason_code is DecisionReason.DAILY_LIMIT_EXCEEDED
+    assert first is not None and replay is not None and next_request is not None
+    assert first["operation_id"] == replay["operation_id"]
+    assert first["allowed"] is True
+    assert next_request["allowed"] is False
+    assert next_request["reason_code"] == DecisionReason.DAILY_LIMIT_EXCEEDED.value
 
 
-def test_evm_storage_rejects_malformed_recipient_before_reserving(tmp_path):
+def test_evm_transaction_rejects_malformed_recipient_before_reserving(tmp_path):
     store = SQLitePolicyStore(tmp_path / "evm.db")
-    address = "0xAbCdEf0123456789AbCdEf0123456789AbCdEf01"
+    address = "0x" + "ab" * 20
+    token = "evm-malformed-recipient-token"
     policy_id = store.create_policy(
-        Policy("100", "200", [address], chain_id="eip155:1")
+        Policy("100", "1000000", [address], chain_id="eip155:11155111"),
+        hashlib.sha256(token.encode()).hexdigest(),
     )
 
     with pytest.raises(ValueError, match="20-byte hexadecimal"):
-        store.evaluate_and_reserve(policy_id, "10", "Alice", "invalid")
+        EVMTransaction(
+            from_address="0x" + "cd" * 20,
+            to="Alice",
+            nonce=1,
+            max_priority_fee_per_gas=1,
+            max_fee_per_gas=1,
+            gas_limit=21_000,
+            value=10,
+        )
 
-    # The rejected input did not create an idempotency record.
-    allowed = store.evaluate_and_reserve(policy_id, "10", address, "invalid")
-    assert allowed.allowed is True
+    valid = EVMTransaction(
+        from_address="0x" + "cd" * 20,
+        to=address,
+        nonce=1,
+        max_priority_fee_per_gas=1,
+        max_fee_per_gas=1,
+        gas_limit=21_000,
+        value=10,
+    )
+    allowed = store.begin_evm_gateway_operation(
+        policy_id, valid, token, "invalid"
+    )
+    assert allowed is not None and allowed["allowed"] is True
 
 
 def test_existing_schema_migrates_chain_id_as_legacy(tmp_path):
@@ -1235,10 +1282,12 @@ def test_missing_installation_metadata_table_fails_closed(tmp_path):
 
 
 
-def _create_evm_operation_for_storage(store, *, token="evm-storage-agent-token", max_fee_per_gas=10**15):
+def _create_evm_operation_for_storage(
+    store, *, token="evm-storage-agent-token", max_fee_per_gas=10**15,
+    remove_authorization=True,
+):
     recipient = "0x" + "11" * 20
     sender = "0x" + "22" * 20
-    chain_id = "eip155:11155111"
     transaction = EVMTransaction(
         from_address=sender,
         to=recipient,
@@ -1249,31 +1298,38 @@ def _create_evm_operation_for_storage(store, *, token="evm-storage-agent-token",
         value=100,
     )
     policy = Policy(
-        str(transaction.maximum_debit),
+        str(transaction.value),
         str(transaction.maximum_debit),
         [recipient],
-        chain_id=chain_id,
+        chain_id="eip155:11155111",
     )
     token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
     policy_id = store.create_policy(policy, token_hash)
-    intent = ActionIntent(
+    operation = store.begin_evm_gateway_operation(
         policy_id,
-        str(transaction.maximum_debit),
-        recipient,
-        chain_id=chain_id,
-    )
-    operation = store.begin_gateway_operation(
-        intent, token, "evm-storage-idempotency-key"
+        transaction,
+        token,
+        "evm-storage-idempotency-key",
     )
     assert operation is not None and operation["allowed"] is True
     decision = Decision(
         True,
         DecisionReason.ALLOWED,
-        "Transaction is allowed by the policy.",
+        "EVM transaction is allowed by the policy.",
     )
     binding = EVMAuthorizationBinding(
         operation["operation_id"], policy_id, transaction, decision
     )
+    if remove_authorization:
+        connection = store._connect()
+        try:
+            connection.execute(
+                "DELETE FROM evm_authorizations WHERE operation_id = ?",
+                (operation["operation_id"],),
+            )
+            connection.commit()
+        finally:
+            connection.close()
     return operation, binding
 
 
@@ -1422,3 +1478,254 @@ def test_evm_authorization_rejects_boolean_intent_version(tmp_path):
         connection.rollback()
     finally:
         connection.close()
+
+
+
+def test_begin_evm_gateway_operation_atomically_persists_authorization_and_reservation(tmp_path):
+    store = SQLitePolicyStore(tmp_path / "evm-gateway-atomic.db")
+    operation, binding = _create_evm_operation_for_storage(
+        store, remove_authorization=False
+    )
+
+    stored = store.get_evm_authorization(operation["operation_id"])
+    assert operation["status"] == "APPROVED"
+    assert operation["execution_status"] is None
+    assert operation["reservation_status"] == "RESERVED"
+    assert stored is not None
+    assert stored["canonical_json"] == binding.canonical_json
+    assert stored["maximum_debit_wei"] == str(binding.maximum_debit_wei)
+    assert store.get_gateway_execution_status(operation["operation_id"]) is None
+
+
+def test_evm_gateway_idempotency_binds_every_transaction_field(tmp_path):
+    store = SQLitePolicyStore(tmp_path / "evm-gateway-idempotency.db")
+    operation, binding = _create_evm_operation_for_storage(
+        store, remove_authorization=False
+    )
+    repeated = store.begin_evm_gateway_operation(
+        binding.policy_id,
+        binding.transaction,
+        "evm-storage-agent-token",
+        "evm-storage-idempotency-key",
+    )
+    assert repeated is not None
+    assert repeated["operation_id"] == operation["operation_id"]
+
+    changed = EVMTransaction(
+        from_address=binding.sender,
+        to=binding.recipient,
+        nonce=binding.transaction.nonce + 1,
+        max_priority_fee_per_gas=binding.transaction.max_priority_fee_per_gas,
+        max_fee_per_gas=binding.transaction.max_fee_per_gas,
+        gas_limit=binding.transaction.gas_limit,
+        value=binding.transaction.value,
+    )
+    with pytest.raises(IdempotencyConflict):
+        store.begin_evm_gateway_operation(
+            binding.policy_id,
+            changed,
+            "evm-storage-agent-token",
+            "evm-storage-idempotency-key",
+        )
+
+
+def test_evm_gateway_daily_limit_reserves_value_plus_maximum_gas(tmp_path):
+    store = SQLitePolicyStore(tmp_path / "evm-gateway-daily.db")
+    token = "evm-daily-token"
+    recipient = "0x" + "11" * 20
+    transaction = EVMTransaction(
+        from_address="0x" + "22" * 20,
+        to=recipient,
+        nonce=1,
+        max_priority_fee_per_gas=1,
+        max_fee_per_gas=10,
+        gas_limit=21_000,
+        value=100,
+    )
+    policy = Policy("100", str(transaction.maximum_debit), [recipient], "eip155:11155111")
+    policy_id = store.create_policy(
+        policy, hashlib.sha256(token.encode()).hexdigest()
+    )
+    first = store.begin_evm_gateway_operation(
+        policy_id, transaction, token, "first-evm-spend"
+    )
+    second_tx = EVMTransaction(
+        from_address=transaction.from_address,
+        to=recipient,
+        nonce=2,
+        max_priority_fee_per_gas=1,
+        max_fee_per_gas=10,
+        gas_limit=21_000,
+        value=0,
+    )
+    second = store.begin_evm_gateway_operation(
+        policy_id, second_tx, token, "second-evm-spend"
+    )
+
+    assert first is not None and first["allowed"] is True
+    assert second is not None and second["allowed"] is False
+    assert second["reason_code"] == DecisionReason.DAILY_LIMIT_EXCEEDED.value
+    assert store.get_evm_authorization(first["operation_id"]) is not None
+    assert store.get_evm_authorization(second["operation_id"]) is None
+
+
+def test_generic_reservation_paths_reject_evm_policies(tmp_path):
+    store = SQLitePolicyStore(tmp_path / "evm-generic-block.db")
+    token = "evm-generic-token"
+    recipient = "0x" + "11" * 20
+    policy_id = store.create_policy(
+        Policy("100", "1000000", [recipient], "eip155:11155111"),
+        hashlib.sha256(token.encode()).hexdigest(),
+    )
+    with pytest.raises(ValueError, match="EVM transaction evaluation"):
+        store.evaluate_and_reserve_authenticated(
+            policy_id, token, "1", recipient, "legacy-check"
+        )
+    intent = ActionIntent(policy_id, "1", recipient, chain_id="eip155:11155111")
+    with pytest.raises(ValueError, match="begin_evm_gateway_operation"):
+        store.begin_gateway_operation(intent, token, "legacy-gateway")
+
+
+def test_evm_gateway_rejects_ambiguous_legacy_reservations(tmp_path):
+    store = SQLitePolicyStore(tmp_path / "evm-legacy-reservation.db")
+    token = "evm-legacy-token"
+    recipient = "0x" + "11" * 20
+    policy_id = store.create_policy(
+        Policy("100", "1000000", [recipient], "eip155:11155111"),
+        hashlib.sha256(token.encode()).hexdigest(),
+    )
+    connection = store._connect()
+    try:
+        connection.execute(
+            """INSERT INTO daily_reservations
+            (policy_id, request_id, utc_day, amount, recipient, allowed,
+             reason_code, reason, reservation_status)
+            VALUES (?, ?, ?, ?, ?, 1, 'allowed', 'legacy reservation', 'SETTLED')""",
+            (policy_id, "legacy-request", "2026-12-06", "1", recipient),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    transaction = EVMTransaction(
+        from_address="0x" + "22" * 20,
+        to=recipient,
+        nonce=1,
+        max_priority_fee_per_gas=1,
+        max_fee_per_gas=10,
+        gas_limit=21_000,
+        value=0,
+    )
+    with pytest.raises(ValueError, match="ambiguous wei accounting"):
+        store.begin_evm_gateway_operation(
+            policy_id, transaction, token, "new-evm-request",
+            now=datetime(2026, 12, 6, tzinfo=timezone.utc),
+        )
+
+
+
+def test_evm_gateway_rolls_back_operation_and_reservation_if_binding_insert_fails(
+    tmp_path, monkeypatch
+):
+    store = SQLitePolicyStore(tmp_path / "evm-gateway-rollback.db")
+    token = "evm-rollback-token"
+    recipient = "0x" + "11" * 20
+    transaction = EVMTransaction(
+        from_address="0x" + "22" * 20,
+        to=recipient,
+        nonce=1,
+        max_priority_fee_per_gas=1,
+        max_fee_per_gas=10,
+        gas_limit=21_000,
+        value=100,
+    )
+    policy_id = store.create_policy(
+        Policy("100", str(transaction.maximum_debit), [recipient], "eip155:11155111"),
+        hashlib.sha256(token.encode()).hexdigest(),
+    )
+
+    def fail_insert(*args, **kwargs):
+        raise RuntimeError("simulated binding persistence failure")
+
+    monkeypatch.setattr(store, "_insert_evm_authorization", fail_insert)
+    with pytest.raises(RuntimeError, match="simulated binding persistence failure"):
+        store.begin_evm_gateway_operation(
+            policy_id, transaction, token, "evm-rollback"
+        )
+
+    connection = store._connect()
+    try:
+        assert connection.execute(
+            "SELECT COUNT(*) FROM gateway_operations WHERE policy_id = ?",
+            (policy_id,),
+        ).fetchone()[0] == 0
+        assert connection.execute(
+            "SELECT COUNT(*) FROM daily_reservations WHERE policy_id = ?",
+            (policy_id,),
+        ).fetchone()[0] == 0
+        assert connection.execute(
+            "SELECT COUNT(*) FROM evm_authorizations WHERE policy_id = ?",
+            (policy_id,),
+        ).fetchone()[0] == 0
+        assert connection.execute(
+            "SELECT COUNT(*) FROM gateway_operation_events"
+        ).fetchone()[0] == 0
+    finally:
+        connection.close()
+
+
+
+def test_legacy_evm_operations_cannot_be_dispatched_by_generic_gateway_or_worker(
+    tmp_path
+):
+    store = SQLitePolicyStore(tmp_path / "legacy-evm-worker.db")
+    token = "legacy-evm-worker-token"
+    recipient = "0x" + "11" * 20
+    policy_id = store.create_policy(
+        Policy("100", "1000000", [recipient], "eip155:11155111"),
+        hashlib.sha256(token.encode()).hexdigest(),
+    )
+    operation_id = str(uuid.uuid4())
+    timestamp = datetime.now(timezone.utc).isoformat()
+    connection = store._connect()
+    try:
+        connection.execute(
+            """INSERT INTO gateway_operations (
+                operation_id, policy_id, idempotency_key, canonical_intent,
+                status, allowed, reason_code, reason, created_at, updated_at
+            ) VALUES (?, ?, ?, '{}', 'APPROVED', 1, 'allowed', 'legacy', ?, ?)""",
+            (operation_id, policy_id, "legacy-evm-job", timestamp, timestamp),
+        )
+        connection.execute(
+            """INSERT INTO gateway_execution_jobs (
+                operation_id, status, fencing_token, worker_id,
+                lease_expires_at, created_at, updated_at
+            ) VALUES (?, 'QUEUED', 0, NULL, NULL, ?, ?)""",
+            (operation_id, timestamp, timestamp),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    assert store.claim_execution_job("generic-worker") is None
+    assert store.claim_gateway_operation(operation_id, token) is False
+
+    connection = store._connect()
+    try:
+        connection.execute(
+            """UPDATE gateway_execution_jobs
+            SET status = 'LEASED', fencing_token = 1, worker_id = 'old-worker',
+                lease_expires_at = ?, updated_at = ?
+            WHERE operation_id = ?""",
+            (
+                (datetime.now(timezone.utc) + timedelta(minutes=1)).isoformat(),
+                timestamp,
+                operation_id,
+            ),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    assert store.start_execution_job(operation_id, "old-worker", 1) is False
+    assert store.get_gateway_operation_by_id(operation_id)["status"] == "APPROVED"

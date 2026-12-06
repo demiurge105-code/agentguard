@@ -11,6 +11,7 @@ from decimal import Decimal, localcontext
 from pathlib import Path
 
 from agentguard.chains import normalize_recipient
+from agentguard.chains.transactions import EVMTransaction
 from agentguard.authorization import EVMAuthorizationBinding
 from agentguard.policy import (
     EXACT_ARITHMETIC_PRECISION,
@@ -19,6 +20,7 @@ from agentguard.policy import (
     Policy,
     TransactionRequest,
     check_transaction,
+    check_evm_transaction,
 )
 
 
@@ -870,9 +872,10 @@ class SQLitePolicyStore:
 
         try:
             intent = json.loads(operation["canonical_intent"])
+            base_fields = {"amount", "chain_id", "policy_id", "recipient", "version"}
             if (
                 not isinstance(intent, dict)
-                or set(intent) != {"amount", "chain_id", "policy_id", "recipient", "version"}
+                or set(intent) != base_fields | {"evm_transaction"}
                 or not isinstance(intent["amount"], str)
                 or not isinstance(intent["chain_id"], str)
             ):
@@ -880,8 +883,12 @@ class SQLitePolicyStore:
             intent_amount = Decimal(intent["amount"])
             intent_chain_id = intent["chain_id"]
             reservation_amount = Decimal(operation["amount"])
+            if "evm_transaction" in intent and (
+                intent["evm_transaction"] != json.loads(binding.canonical_transaction)
+            ):
+                raise ValueError("EVM authorization does not match the canonical gateway intent.")
         except (TypeError, ValueError, KeyError, json.JSONDecodeError) as error:
-            raise ValueError("Gateway operation does not contain a valid canonical EVM intent or reservation.") from error
+            raise ValueError("Gateway operation does not contain a valid canonical gateway intent or reservation.") from error
 
         expected_chain_id = f"eip155:{binding.chain_id}"
         expected_debit = Decimal(binding.maximum_debit_wei)
@@ -1029,6 +1036,8 @@ class SQLitePolicyStore:
                 return operation
 
             policy = self._policy(policy_row)
+            if policy.chain_id is not None and policy.chain_id.startswith("eip155:"):
+                raise ValueError("EVM policies must use begin_evm_gateway_operation.")
             if policy.chain_id != chain_id:
                 raise ValueError("ActionIntent chain_id does not match the stored policy.")
             normalized_recipient = normalize_recipient(recipient, policy.chain_id)
@@ -1112,6 +1121,249 @@ class SQLitePolicyStore:
                 connection, operation_id, None, status, "OPERATION_CREATED",
                 "system", "gateway",
                 "Policy approved the action." if decision.allowed else "Policy denied the action.",
+                timestamp,
+            )
+            connection.commit()
+            return self._gateway_operation(row)
+        except Exception:
+            if connection.in_transaction:
+                connection.rollback()
+            raise
+        finally:
+            connection.close()
+
+
+    def begin_evm_gateway_operation(
+        self,
+        policy_id: str,
+        transaction: EVMTransaction,
+        agent_token: str,
+        idempotency_key: str,
+        now: datetime | None = None,
+    ) -> dict[str, object] | None:
+        """Evaluate and persist one EVM authorization and maximum-debit reservation atomically.
+
+        EVM operations deliberately do not create generic execution jobs: the
+        current worker accepts ActionIntent only and is not an EVM executor.
+        """
+        if not isinstance(transaction, EVMTransaction):
+            raise ValueError("transaction must be a validated EVMTransaction.")
+        if not isinstance(policy_id, str):
+            raise ValueError("policy_id must be a UUID string.")
+        try:
+            parsed_policy_id = str(uuid.UUID(policy_id))
+        except (ValueError, TypeError, AttributeError) as error:
+            raise ValueError("policy_id must be a valid UUID.") from error
+        if policy_id.lower() != parsed_policy_id:
+            raise ValueError("policy_id must use the canonical UUID format.")
+        if not isinstance(agent_token, str) or not agent_token or agent_token.strip() != agent_token:
+            return None
+        if (
+            not isinstance(idempotency_key, str)
+            or not idempotency_key
+            or idempotency_key.strip() != idempotency_key
+            or len(idempotency_key) > 200
+        ):
+            raise ValueError("idempotency_key must be 1-200 non-whitespace characters.")
+        if now is not None and (
+            not isinstance(now, datetime)
+            or now.tzinfo is None
+            or now.utcoffset() is None
+        ):
+            raise ValueError("now must be a timezone-aware datetime.")
+
+        transaction_snapshot = {
+            "access_list": [],
+            "chain_id": transaction.chain_id,
+            "data": transaction.data,
+            "from_address": transaction.from_address,
+            "gas_limit": transaction.gas_limit,
+            "max_fee_per_gas": transaction.max_fee_per_gas,
+            "max_priority_fee_per_gas": transaction.max_priority_fee_per_gas,
+            "nonce": transaction.nonce,
+            "to": transaction.to,
+            "value": transaction.value,
+        }
+        maximum_debit = transaction.maximum_debit
+        canonical_intent = json.dumps(
+            {
+                "amount": str(maximum_debit),
+                "chain_id": transaction.chain_ref,
+                "evm_transaction": transaction_snapshot,
+                "policy_id": parsed_policy_id,
+                "recipient": transaction.to,
+                "version": 1,
+            },
+            ensure_ascii=True,
+            separators=(",", ":"),
+            sort_keys=True,
+        )
+
+        connection = self._connect()
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            reference_time = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+            utc_day = reference_time.date().isoformat()
+            timestamp = reference_time.isoformat()
+            policy_row = connection.execute(
+                """SELECT max_transaction, daily_limit, allowed_recipients, chain_id,
+                          agent_token_hash
+                FROM policies WHERE policy_id = ?""",
+                (parsed_policy_id,),
+            ).fetchone()
+            if policy_row is None:
+                connection.commit()
+                return None
+            stored_hash = policy_row["agent_token_hash"]
+            supplied_hash = hashlib.sha256(agent_token.encode("utf-8")).hexdigest()
+            if not stored_hash or not hmac.compare_digest(stored_hash, supplied_hash):
+                connection.commit()
+                return None
+
+            previous = connection.execute(
+                """SELECT operations.*, reservations.reservation_status AS reservation_status,
+                          jobs.status AS execution_status,
+                          authorizations.operation_id AS evm_authorization_id
+                FROM gateway_operations AS operations
+                LEFT JOIN daily_reservations AS reservations
+                  ON reservations.policy_id = operations.policy_id
+                 AND reservations.request_id = 'gateway:' || operations.operation_id
+                LEFT JOIN gateway_execution_jobs AS jobs
+                  ON jobs.operation_id = operations.operation_id
+                LEFT JOIN evm_authorizations AS authorizations
+                  ON authorizations.operation_id = operations.operation_id
+                WHERE operations.idempotency_key = ?""",
+                (idempotency_key,),
+            ).fetchone()
+            if previous is not None:
+                if (
+                    previous["policy_id"] != parsed_policy_id
+                    or previous["canonical_intent"] != canonical_intent
+                ):
+                    raise IdempotencyConflict(
+                        "idempotency_key has already been used with a different policy or EVM transaction."
+                    )
+                if (
+                    previous["status"] == "APPROVED"
+                    and previous["evm_authorization_id"] != previous["operation_id"]
+                ) or (
+                    previous["status"] == "DENIED"
+                    and previous["evm_authorization_id"] is not None
+                ):
+                    raise RuntimeError("Stored EVM operation and authorization records are inconsistent.")
+                operation = self._gateway_operation(previous)
+                connection.commit()
+                return operation
+
+            policy = self._policy(policy_row)
+            if policy.chain_id != transaction.chain_ref:
+                raise ValueError("EVM transaction chain does not match the stored policy chain.")
+
+            usage = connection.execute(
+                """SELECT reservations.amount, reservations.request_id
+                FROM daily_reservations AS reservations
+                WHERE reservations.policy_id = ? AND reservations.utc_day = ?
+                  AND reservations.allowed = 1
+                  AND reservations.reservation_status IN ('RESERVED', 'SETTLED')""",
+                (parsed_policy_id, utc_day),
+            ).fetchall()
+            daily_reserved = Decimal("0")
+            with localcontext() as context:
+                context.prec = EXACT_ARITHMETIC_PRECISION
+                for reservation in usage:
+                    request_id = reservation["request_id"]
+                    if not request_id.startswith("gateway:"):
+                        raise ValueError(
+                            "Legacy non-EVM reservations exist for this EVM policy and UTC day; refusing ambiguous wei accounting."
+                        )
+                    prior_operation = connection.execute(
+                        """SELECT operations.canonical_intent,
+                                  authorizations.operation_id AS authorization_id
+                        FROM gateway_operations AS operations
+                        LEFT JOIN evm_authorizations AS authorizations
+                          ON authorizations.operation_id = operations.operation_id
+                        WHERE operations.operation_id = ?""",
+                        (request_id[len("gateway:"):],),
+                    ).fetchone()
+                    if prior_operation is None or prior_operation["authorization_id"] is None:
+                        raise ValueError("EVM daily reservation is missing its authorization binding.")
+                    try:
+                        prior_intent = json.loads(prior_operation["canonical_intent"])
+                    except (TypeError, json.JSONDecodeError) as error:
+                        raise ValueError("EVM daily reservation has an invalid canonical intent.") from error
+                    if not isinstance(prior_intent, dict) or "evm_transaction" not in prior_intent:
+                        raise ValueError(
+                            "Legacy non-EVM reservations exist for this EVM policy and UTC day; refusing ambiguous wei accounting."
+                        )
+                    daily_reserved += Decimal(reservation["amount"])
+
+            decision = check_evm_transaction(transaction, policy, daily_reserved)
+            operation_id = str(uuid.uuid4())
+            reservation_id = f"gateway:{operation_id}"
+            status_value = "APPROVED" if decision.allowed else "DENIED"
+            connection.execute(
+                """INSERT INTO daily_reservations
+                (policy_id, request_id, utc_day, amount, recipient, allowed, reason_code, reason, reservation_status)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    parsed_policy_id,
+                    reservation_id,
+                    utc_day,
+                    str(maximum_debit),
+                    transaction.to,
+                    int(decision.allowed),
+                    decision.reason_code.value,
+                    decision.reason,
+                    "RESERVED" if decision.allowed else "NOT_RESERVED",
+                ),
+            )
+            connection.execute(
+                """INSERT INTO gateway_operations (
+                    operation_id, policy_id, idempotency_key, canonical_intent,
+                    status, allowed, reason_code, reason, result, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)""",
+                (
+                    operation_id,
+                    parsed_policy_id,
+                    idempotency_key,
+                    canonical_intent,
+                    status_value,
+                    int(decision.allowed),
+                    decision.reason_code.value,
+                    decision.reason,
+                    timestamp,
+                    timestamp,
+                ),
+            )
+
+            if decision.allowed:
+                binding = EVMAuthorizationBinding(
+                    operation_id, parsed_policy_id, transaction, decision
+                )
+                self._insert_evm_authorization(connection, binding, timestamp)
+
+            row = connection.execute(
+                """SELECT operations.*, reservations.reservation_status AS reservation_status,
+                          jobs.status AS execution_status
+                FROM gateway_operations AS operations
+                LEFT JOIN daily_reservations AS reservations
+                  ON reservations.policy_id = operations.policy_id
+                 AND reservations.request_id = 'gateway:' || operations.operation_id
+                LEFT JOIN gateway_execution_jobs AS jobs
+                  ON jobs.operation_id = operations.operation_id
+                WHERE operations.operation_id = ?""",
+                (operation_id,),
+            ).fetchone()
+            self._insert_gateway_event(
+                connection,
+                operation_id,
+                None,
+                status_value,
+                "OPERATION_CREATED",
+                "system",
+                "evm-gateway",
+                "EVM policy approved the transaction." if decision.allowed
+                else "EVM policy denied the transaction.",
                 timestamp,
             )
             connection.commit()
@@ -1284,7 +1536,9 @@ class SQLitePolicyStore:
                 FROM gateway_execution_jobs AS jobs
                 JOIN gateway_operations AS operations
                   ON operations.operation_id = jobs.operation_id
+                JOIN policies ON policies.policy_id = operations.policy_id
                 WHERE operations.status = 'APPROVED'
+                  AND (policies.chain_id IS NULL OR policies.chain_id NOT LIKE 'eip155:%')
                   AND (
                     jobs.status = 'QUEUED'
                     OR (jobs.status = 'LEASED'
@@ -1379,10 +1633,20 @@ class SQLitePolicyStore:
                 connection.commit()
                 return False
             operation = connection.execute(
-                "SELECT status FROM gateway_operations WHERE operation_id = ?",
+                """SELECT operations.status, policies.chain_id
+                FROM gateway_operations AS operations
+                JOIN policies ON policies.policy_id = operations.policy_id
+                WHERE operations.operation_id = ?""",
                 (operation_id,),
             ).fetchone()
-            if operation is None or operation["status"] != "APPROVED":
+            if (
+                operation is None
+                or operation["status"] != "APPROVED"
+                or (
+                    operation["chain_id"] is not None
+                    and operation["chain_id"].startswith("eip155:")
+                )
+            ):
                 connection.commit()
                 return False
             job_cursor = connection.execute(
@@ -1557,7 +1821,7 @@ class SQLitePolicyStore:
             connection.execute("BEGIN IMMEDIATE")
             row = connection.execute(
                 """SELECT gateway_operations.status, policies.agent_token_hash,
-                          jobs.status AS job_status
+                          policies.chain_id, jobs.status AS job_status
                 FROM gateway_operations
                 JOIN policies ON policies.policy_id = gateway_operations.policy_id
                 LEFT JOIN gateway_execution_jobs AS jobs
@@ -1575,6 +1839,10 @@ class SQLitePolicyStore:
                 return None
             if (
                 row["status"] != "APPROVED"
+                or (
+                    row["chain_id"] is not None
+                    and row["chain_id"].startswith("eip155:")
+                )
                 or (row["job_status"] is not None and row["job_status"] != "QUEUED")
             ):
                 connection.commit()
@@ -2015,6 +2283,8 @@ class SQLitePolicyStore:
                     connection.commit()
                     return None
             policy = self._policy(policy_row)
+            if policy.chain_id is not None and policy.chain_id.startswith("eip155:"):
+                raise ValueError("EVM policies must use EVM transaction evaluation.")
             normalised_recipient = normalize_recipient(recipient, policy.chain_id)
 
             previous = connection.execute(

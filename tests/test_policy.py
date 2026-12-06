@@ -230,16 +230,13 @@ def test_rejects_nonfinite_decimal_values(value: Decimal | str, field: str) -> N
             TransactionRequest(amount, "0xABC", daily_spent)
 
 
-def test_evm_policy_normalizes_allowed_and_requested_addresses():
+def test_evm_policy_requires_evm_specific_evaluator():
     allowed = "0xAbCdEf0123456789AbCdEf0123456789AbCdEf01"
     policy = Policy("50", "200", [allowed], chain_id="eip155:1")
 
-    decision = check_transaction(
-        TransactionRequest("10", allowed.lower(), "0"),
-        policy,
-    )
+    with pytest.raises(ValueError, match="use check_evm_transaction"):
+        check_transaction(TransactionRequest("10", allowed.lower(), "0"), policy)
 
-    assert decision.allowed is True
     assert policy.chain_id == "eip155:1"
     assert policy.allowed_recipients == frozenset({allowed.lower()})
 
