@@ -131,6 +131,7 @@ class EVMAuthorizationBinding:
         payload = {
             "operation_id": self.operation_id,
             "policy_id": self.policy_id,
+            "decision": self.decision.to_dict(),
             "transaction": _transaction_snapshot(self.transaction),
             "tx_digest": self.tx_digest,
             "version": self.version,
