@@ -888,7 +888,7 @@ class SQLitePolicyStore:
             ):
                 raise ValueError("EVM authorization does not match the canonical gateway intent.")
         except (TypeError, ValueError, KeyError, json.JSONDecodeError) as error:
-            raise ValueError("Gateway operation does not contain a valid canonical EVM intent or reservation.") from error
+            raise ValueError("Gateway operation does not contain a valid canonical gateway intent or reservation.") from error
 
         expected_chain_id = f"eip155:{binding.chain_id}"
         expected_debit = Decimal(binding.maximum_debit_wei)
