@@ -90,6 +90,7 @@ def test_binding_canonical_json_binds_operation_policy_sender_and_digest():
     assert payload["version"] == 1
     assert payload["operation_id"] == OPERATION_ID
     assert payload["policy_id"] == POLICY_ID
+    assert payload["decision"] == allowed_decision().to_dict()
     assert payload["transaction"]["from_address"] == SENDER
     assert payload["tx_digest"] == binding.tx_digest
     assert binding.canonical_bytes == binding.canonical_json.encode("utf-8")
