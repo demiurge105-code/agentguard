@@ -11,6 +11,7 @@ from decimal import Decimal, localcontext
 from pathlib import Path
 
 from agentguard.chains import normalize_recipient
+from agentguard.authorization import EVMAuthorizationBinding
 from agentguard.policy import (
     EXACT_ARITHMETIC_PRECISION,
     Decision,
@@ -177,6 +178,37 @@ class SQLitePolicyStore:
                         UNIQUE (idempotency_key),
                         FOREIGN KEY (policy_id) REFERENCES policies(policy_id)
                     )"""
+                )
+                connection.execute(
+                    """CREATE TABLE IF NOT EXISTS evm_authorizations (
+                        operation_id TEXT PRIMARY KEY,
+                        policy_id TEXT NOT NULL,
+                        version INTEGER NOT NULL CHECK (version = 1),
+                        chain_id TEXT NOT NULL,
+                        sender TEXT NOT NULL,
+                        recipient TEXT NOT NULL,
+                        tx_digest TEXT NOT NULL CHECK (length(tx_digest) = 66),
+                        value_wei TEXT NOT NULL CHECK (
+                            value_wei <> '' AND value_wei NOT GLOB '*[^0-9]*'
+                            AND (value_wei = '0' OR substr(value_wei, 1, 1) <> '0')
+                        ),
+                        maximum_gas_cost_wei TEXT NOT NULL CHECK (
+                            maximum_gas_cost_wei <> '' AND maximum_gas_cost_wei NOT GLOB '*[^0-9]*'
+                            AND (maximum_gas_cost_wei = '0' OR substr(maximum_gas_cost_wei, 1, 1) <> '0')
+                        ),
+                        maximum_debit_wei TEXT NOT NULL CHECK (
+                            maximum_debit_wei <> '' AND maximum_debit_wei NOT GLOB '*[^0-9]*'
+                            AND (maximum_debit_wei = '0' OR substr(maximum_debit_wei, 1, 1) <> '0')
+                        ),
+                        canonical_json TEXT NOT NULL,
+                        created_at TEXT NOT NULL,
+                        FOREIGN KEY (operation_id) REFERENCES gateway_operations(operation_id),
+                        FOREIGN KEY (policy_id) REFERENCES policies(policy_id)
+                    )"""
+                )
+                connection.execute(
+                    """CREATE INDEX IF NOT EXISTS idx_evm_authorizations_policy
+                    ON evm_authorizations(policy_id, created_at)"""
                 )
                 connection.execute(
                     """CREATE INDEX IF NOT EXISTS idx_gateway_operations_status
@@ -783,6 +815,116 @@ class SQLitePolicyStore:
         )
         if updated.rowcount != 1:
             raise RuntimeError("Gateway audit head changed while appending an event.")
+
+    @staticmethod
+    def _insert_evm_authorization(
+        connection: sqlite3.Connection,
+        binding: EVMAuthorizationBinding,
+        created_at: str,
+    ) -> None:
+        """Insert a binding inside the operation/reservation write transaction.
+
+        This helper deliberately does not open or commit a transaction. The
+        caller must invoke it in the same transaction that creates the
+        gateway operation and its RESERVED daily-budget row.
+        """
+        if not isinstance(binding, EVMAuthorizationBinding):
+            raise ValueError("binding must be a validated EVMAuthorizationBinding.")
+        if not isinstance(created_at, str) or not created_at:
+            raise ValueError("created_at must be a non-empty timestamp.")
+
+        operation = connection.execute(
+            """SELECT operations.policy_id, operations.status, operations.allowed,
+                      operations.reason_code, operations.reason, operations.canonical_intent,
+                      reservations.amount, reservations.recipient,
+                      reservations.reservation_status
+            FROM gateway_operations AS operations
+            LEFT JOIN daily_reservations AS reservations
+              ON reservations.policy_id = operations.policy_id
+             AND reservations.request_id = 'gateway:' || operations.operation_id
+            WHERE operations.operation_id = ?""",
+            (binding.operation_id,),
+        ).fetchone()
+        if operation is None:
+            raise ValueError("EVM authorization requires an existing gateway operation.")
+        if operation["policy_id"] != binding.policy_id:
+            raise ValueError("EVM authorization policy_id does not match the operation.")
+        if operation["status"] != "APPROVED" or operation["allowed"] != 1:
+            raise ValueError("EVM authorization requires an approved gateway operation.")
+        expected_decision = {
+            "allowed": True,
+            "reason_code": operation["reason_code"],
+            "reason": operation["reason"],
+        }
+        if (
+            operation["reason_code"] != DecisionReason.ALLOWED.value
+            or binding.decision.to_dict() != expected_decision
+        ):
+            raise ValueError("EVM authorization decision does not match the operation.")
+
+        try:
+            intent = json.loads(operation["canonical_intent"])
+            intent_amount = Decimal(intent["amount"])
+            intent_chain_id = intent["chain_id"]
+        except (TypeError, ValueError, KeyError, json.JSONDecodeError) as error:
+            raise ValueError("Gateway operation does not contain a valid canonical EVM intent.") from error
+
+        expected_chain_id = f"eip155:{binding.chain_id}"
+        expected_debit = Decimal(binding.maximum_debit_wei)
+        if (
+            not isinstance(intent, dict)
+            or intent.get("version") != 1
+            or intent.get("policy_id") != binding.policy_id
+            or intent.get("recipient") != binding.recipient
+            or intent_chain_id != expected_chain_id
+            or intent_amount != expected_debit
+        ):
+            raise ValueError("EVM authorization does not match the canonical gateway intent.")
+        if (
+            operation["reservation_status"] != "RESERVED"
+            or operation["recipient"] != binding.recipient
+            or Decimal(operation["amount"]) != expected_debit
+        ):
+            raise ValueError("EVM authorization does not match the active maximum-debit reservation.")
+
+        connection.execute(
+            """INSERT INTO evm_authorizations (
+                operation_id, policy_id, version, chain_id, sender, recipient,
+                tx_digest, value_wei, maximum_gas_cost_wei, maximum_debit_wei,
+                canonical_json, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                binding.operation_id,
+                binding.policy_id,
+                binding.version,
+                str(binding.chain_id),
+                binding.sender,
+                binding.recipient,
+                binding.tx_digest,
+                str(binding.value_wei),
+                str(binding.maximum_gas_cost_wei),
+                str(binding.maximum_debit_wei),
+                binding.canonical_json,
+                created_at,
+            ),
+        )
+
+    def get_evm_authorization(self, operation_id: str) -> dict[str, object] | None:
+        """Return the persisted EVM authorization snapshot for one operation."""
+        if not isinstance(operation_id, str) or not operation_id:
+            raise ValueError("operation_id must be a non-empty string.")
+        connection = self._connect()
+        try:
+            row = connection.execute(
+                """SELECT operation_id, policy_id, version, chain_id, sender,
+                          recipient, tx_digest, value_wei, maximum_gas_cost_wei,
+                          maximum_debit_wei, canonical_json, created_at
+                FROM evm_authorizations WHERE operation_id = ?""",
+                (operation_id,),
+            ).fetchone()
+        finally:
+            connection.close()
+        return None if row is None else dict(row)
 
     def begin_gateway_operation(
         self,
