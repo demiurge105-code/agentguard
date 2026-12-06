@@ -128,6 +128,8 @@ def check_transaction(request: TransactionRequest, policy: Policy) -> Decision:
     """
 
     recipient = normalize_recipient(request._raw_recipient, policy.chain_id)
+    if policy.chain_id is not None and policy.chain_id.startswith("eip155:"):
+        raise ValueError("EVM policies must use check_evm_transaction.")
     if request.amount > policy.max_transaction:
         return _deny(
             DecisionReason.AMOUNT_EXCEEDS_MAXIMUM,
