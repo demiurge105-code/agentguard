@@ -6,7 +6,9 @@ from agentguard import (
     Policy,
     TransactionRequest,
     check_transaction,
+    check_evm_transaction,
 )
+from agentguard.chains.transactions import EVMTransaction
 
 
 @pytest.fixture
@@ -334,3 +336,142 @@ def test_transaction_request_accepts_exact_daily_aggregate_with_129_digits():
 def test_transaction_request_rejects_daily_aggregate_above_supported_bound():
     with pytest.raises(ValueError, match="supported Decimal precision or exponent range"):
         TransactionRequest("1", "Alice", Decimal("9" * 385))
+
+
+
+def _evm_transaction(*, value=100, gas_limit=21_000, max_fee_per_gas=10):
+    return EVMTransaction(
+        from_address="0x" + "22" * 20,
+        to="0x" + "11" * 20,
+        nonce=1,
+        max_priority_fee_per_gas=1,
+        max_fee_per_gas=max_fee_per_gas,
+        gas_limit=gas_limit,
+        value=value,
+    )
+
+
+def _evm_policy(*, max_transaction="100", daily_limit="210100", recipients=None):
+    return Policy(
+        max_transaction,
+        daily_limit,
+        recipients or ["0x" + "11" * 20],
+        chain_id="eip155:11155111",
+    )
+
+
+def test_evm_policy_allows_transaction_using_value_and_maximum_debit_wei():
+    transaction = _evm_transaction()
+    policy = _evm_policy()
+
+    decision = check_evm_transaction(transaction, policy)
+
+    assert decision.allowed is True
+    assert decision.reason_code is DecisionReason.ALLOWED
+    assert transaction.maximum_debit == 210_100
+
+
+def test_evm_per_transaction_limit_applies_to_value_not_gas():
+    transaction = _evm_transaction(value=100, gas_limit=21_000, max_fee_per_gas=100)
+    policy = _evm_policy(max_transaction="100", daily_limit="3000000")
+
+    decision = check_evm_transaction(transaction, policy)
+
+    assert decision.allowed is True
+
+
+def test_evm_daily_limit_includes_maximum_gas_cost():
+    transaction = _evm_transaction(value=100, gas_limit=21_000, max_fee_per_gas=10)
+    policy = _evm_policy(max_transaction="100", daily_limit="210099")
+
+    decision = check_evm_transaction(transaction, policy)
+
+    assert decision.allowed is False
+    assert decision.reason_code is DecisionReason.DAILY_LIMIT_EXCEEDED
+
+
+def test_evm_daily_limit_allows_exact_maximum_debit_boundary():
+    transaction = _evm_transaction()
+    policy = _evm_policy(max_transaction="100", daily_limit=str(transaction.maximum_debit))
+
+    decision = check_evm_transaction(transaction, policy)
+
+    assert decision.allowed is True
+
+
+def test_evm_daily_limit_includes_previously_reserved_wei():
+    transaction = _evm_transaction()
+    policy = _evm_policy(max_transaction="100", daily_limit="210100")
+
+    decision = check_evm_transaction(transaction, policy, daily_spent_wei="1")
+
+    assert decision.allowed is False
+    assert decision.reason_code is DecisionReason.DAILY_LIMIT_EXCEEDED
+
+
+def test_evm_policy_rejects_value_above_max_transaction():
+    transaction = _evm_transaction(value=101)
+    policy = _evm_policy(max_transaction="100", daily_limit="1000000")
+
+    decision = check_evm_transaction(transaction, policy)
+
+    assert decision.allowed is False
+    assert decision.reason_code is DecisionReason.AMOUNT_EXCEEDS_MAXIMUM
+
+
+def test_evm_policy_rejects_recipient_outside_allowlist():
+    transaction = _evm_transaction()
+    policy = _evm_policy(recipients=["0x" + "33" * 20])
+
+    decision = check_evm_transaction(transaction, policy)
+
+    assert decision.allowed is False
+    assert decision.reason_code is DecisionReason.RECIPIENT_NOT_ALLOWED
+
+
+def test_evm_policy_rejects_chain_mismatch():
+    transaction = _evm_transaction()
+    policy = Policy("100", "300000", ["0x" + "11" * 20], chain_id="eip155:1")
+
+    with pytest.raises(ValueError, match="does not match the policy chain"):
+        check_evm_transaction(transaction, policy)
+
+
+def test_evm_policy_allows_zero_value_but_still_reserves_maximum_gas():
+    transaction = _evm_transaction(value=0)
+    policy = _evm_policy(max_transaction="0", daily_limit=str(transaction.maximum_debit))
+
+    decision = check_evm_transaction(transaction, policy)
+
+    assert decision.allowed is True
+    assert transaction.maximum_debit == transaction.maximum_gas_cost
+
+
+@pytest.mark.parametrize("daily_spent_wei", [-1, "-1", "NaN", "Infinity", "1.5", 1.5, True])
+def test_evm_policy_rejects_invalid_daily_spent_wei(daily_spent_wei):
+    transaction = _evm_transaction()
+    policy = _evm_policy()
+
+    with pytest.raises(ValueError):
+        check_evm_transaction(transaction, policy, daily_spent_wei=daily_spent_wei)
+
+
+def test_evm_policy_rejects_non_evm_transaction():
+    with pytest.raises(ValueError, match="validated EVMTransaction"):
+        check_evm_transaction(object(), _evm_policy())
+
+
+
+@pytest.mark.parametrize(
+    ("max_transaction", "daily_limit"),
+    [("1.5", "1000000"), ("100", "210100.1")],
+)
+def test_evm_policy_rejects_fractional_wei_limits(max_transaction, daily_limit):
+    transaction = _evm_transaction()
+    policy = _evm_policy(
+        max_transaction=max_transaction,
+        daily_limit=daily_limit,
+    )
+
+    with pytest.raises(ValueError, match="whole numbers of wei"):
+        check_evm_transaction(transaction, policy)
