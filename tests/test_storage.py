@@ -1395,3 +1395,30 @@ def test_evm_authorization_insert_requires_active_sqlite_transaction(tmp_path):
             )
     finally:
         connection.close()
+
+
+
+def test_evm_authorization_rejects_boolean_intent_version(tmp_path):
+    store = SQLitePolicyStore(tmp_path / "evm-authorization-version.db")
+    operation, binding = _create_evm_operation_for_storage(store)
+    connection = store._connect()
+    try:
+        connection.execute(
+            "UPDATE gateway_operations SET canonical_intent = ? WHERE operation_id = ?",
+            (
+                '{"amount":"' + str(binding.maximum_debit_wei)
+                + '","chain_id":"eip155:11155111","policy_id":"'
+                + binding.policy_id + '","recipient":"' + binding.recipient
+                + '","version":true}',
+                operation["operation_id"],
+            ),
+        )
+        connection.commit()
+        connection.execute("BEGIN IMMEDIATE")
+        with pytest.raises(ValueError, match="canonical gateway intent"):
+            store._insert_evm_authorization(
+                connection, binding, "2026-12-06T12:00:00+00:00"
+            )
+        connection.rollback()
+    finally:
+        connection.close()
