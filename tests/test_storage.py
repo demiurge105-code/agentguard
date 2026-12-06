@@ -1621,3 +1621,54 @@ def test_evm_gateway_rejects_ambiguous_legacy_reservations(tmp_path):
             policy_id, transaction, token, "new-evm-request",
             now=datetime(2026, 12, 6, tzinfo=timezone.utc),
         )
+
+
+
+def test_evm_gateway_rolls_back_operation_and_reservation_if_binding_insert_fails(
+    tmp_path, monkeypatch
+):
+    store = SQLitePolicyStore(tmp_path / "evm-gateway-rollback.db")
+    token = "evm-rollback-token"
+    recipient = "0x" + "11" * 20
+    transaction = EVMTransaction(
+        from_address="0x" + "22" * 20,
+        to=recipient,
+        nonce=1,
+        max_priority_fee_per_gas=1,
+        max_fee_per_gas=10,
+        gas_limit=21_000,
+        value=100,
+    )
+    policy_id = store.create_policy(
+        Policy("100", str(transaction.maximum_debit), [recipient], "eip155:11155111"),
+        hashlib.sha256(token.encode()).hexdigest(),
+    )
+
+    def fail_insert(*args, **kwargs):
+        raise RuntimeError("simulated binding persistence failure")
+
+    monkeypatch.setattr(store, "_insert_evm_authorization", fail_insert)
+    with pytest.raises(RuntimeError, match="simulated binding persistence failure"):
+        store.begin_evm_gateway_operation(
+            policy_id, transaction, token, "evm-rollback"
+        )
+
+    connection = store._connect()
+    try:
+        assert connection.execute(
+            "SELECT COUNT(*) FROM gateway_operations WHERE policy_id = ?",
+            (policy_id,),
+        ).fetchone()[0] == 0
+        assert connection.execute(
+            "SELECT COUNT(*) FROM daily_reservations WHERE policy_id = ?",
+            (policy_id,),
+        ).fetchone()[0] == 0
+        assert connection.execute(
+            "SELECT COUNT(*) FROM evm_authorizations WHERE policy_id = ?",
+            (policy_id,),
+        ).fetchone()[0] == 0
+        assert connection.execute(
+            "SELECT COUNT(*) FROM gateway_operation_events"
+        ).fetchone()[0] == 0
+    finally:
+        connection.close()
