@@ -1536,7 +1536,9 @@ class SQLitePolicyStore:
                 FROM gateway_execution_jobs AS jobs
                 JOIN gateway_operations AS operations
                   ON operations.operation_id = jobs.operation_id
+                JOIN policies ON policies.policy_id = operations.policy_id
                 WHERE operations.status = 'APPROVED'
+                  AND (policies.chain_id IS NULL OR policies.chain_id NOT LIKE 'eip155:%')
                   AND (
                     jobs.status = 'QUEUED'
                     OR (jobs.status = 'LEASED'
@@ -1631,10 +1633,20 @@ class SQLitePolicyStore:
                 connection.commit()
                 return False
             operation = connection.execute(
-                "SELECT status FROM gateway_operations WHERE operation_id = ?",
+                """SELECT operations.status, policies.chain_id
+                FROM gateway_operations AS operations
+                JOIN policies ON policies.policy_id = operations.policy_id
+                WHERE operations.operation_id = ?""",
                 (operation_id,),
             ).fetchone()
-            if operation is None or operation["status"] != "APPROVED":
+            if (
+                operation is None
+                or operation["status"] != "APPROVED"
+                or (
+                    operation["chain_id"] is not None
+                    and operation["chain_id"].startswith("eip155:")
+                )
+            ):
                 connection.commit()
                 return False
             job_cursor = connection.execute(
@@ -1809,7 +1821,7 @@ class SQLitePolicyStore:
             connection.execute("BEGIN IMMEDIATE")
             row = connection.execute(
                 """SELECT gateway_operations.status, policies.agent_token_hash,
-                          jobs.status AS job_status
+                          policies.chain_id, jobs.status AS job_status
                 FROM gateway_operations
                 JOIN policies ON policies.policy_id = gateway_operations.policy_id
                 LEFT JOIN gateway_execution_jobs AS jobs
@@ -1827,6 +1839,10 @@ class SQLitePolicyStore:
                 return None
             if (
                 row["status"] != "APPROVED"
+                or (
+                    row["chain_id"] is not None
+                    and row["chain_id"].startswith("eip155:")
+                )
                 or (row["job_status"] is not None and row["job_status"] != "QUEUED")
             ):
                 connection.commit()
