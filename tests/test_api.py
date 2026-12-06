@@ -476,7 +476,7 @@ async def test_check_evm_policy_rejects_malformed_recipient(app, admin_token):
                     "max_transaction": "100",
                     "daily_limit": "500",
                     "allowed_recipients": [address],
-                    "chain_id": "eip155:1",
+                    "chain_id": "eip155:11155111",
                 },
             )
         ).json()
