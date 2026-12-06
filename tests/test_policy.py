@@ -6,6 +6,7 @@ from agentguard import (
     Policy,
     TransactionRequest,
     check_transaction,
+    check_evm_transaction,
 )
 
 
@@ -338,7 +339,6 @@ def test_transaction_request_rejects_daily_aggregate_above_supported_bound():
 
 
 from agentguard.chains.transactions import EVMTransaction
-from agentguard.policy import check_evm_transaction
 
 
 def _evm_transaction(*, value=100, gas_limit=21_000, max_fee_per_gas=10):
