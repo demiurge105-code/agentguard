@@ -1380,3 +1380,18 @@ def test_evm_authorization_is_unique_per_operation(tmp_path):
         connection.close()
 
     assert store.get_evm_authorization(operation["operation_id"]) is None
+
+
+
+def test_evm_authorization_insert_requires_active_sqlite_transaction(tmp_path):
+    store = SQLitePolicyStore(tmp_path / "evm-authorization-no-transaction.db")
+    _, binding = _create_evm_operation_for_storage(store)
+
+    connection = store._connect()
+    try:
+        with pytest.raises(RuntimeError, match="inside the caller's SQLite transaction"):
+            store._insert_evm_authorization(
+                connection, binding, "2026-12-06T12:00:00+00:00"
+            )
+    finally:
+        connection.close()
