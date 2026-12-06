@@ -864,18 +864,25 @@ class SQLitePolicyStore:
 
         try:
             intent = json.loads(operation["canonical_intent"])
+            if (
+                not isinstance(intent, dict)
+                or set(intent) != {"amount", "chain_id", "policy_id", "recipient", "version"}
+                or not isinstance(intent["amount"], str)
+                or not isinstance(intent["chain_id"], str)
+            ):
+                raise ValueError("Unexpected canonical intent shape.")
             intent_amount = Decimal(intent["amount"])
             intent_chain_id = intent["chain_id"]
+            reservation_amount = Decimal(operation["amount"])
         except (TypeError, ValueError, KeyError, json.JSONDecodeError) as error:
-            raise ValueError("Gateway operation does not contain a valid canonical EVM intent.") from error
+            raise ValueError("Gateway operation does not contain a valid canonical EVM intent or reservation.") from error
 
         expected_chain_id = f"eip155:{binding.chain_id}"
         expected_debit = Decimal(binding.maximum_debit_wei)
         if (
-            not isinstance(intent, dict)
-            or intent.get("version") != 1
-            or intent.get("policy_id") != binding.policy_id
-            or intent.get("recipient") != binding.recipient
+            intent["version"] != 1
+            or intent["policy_id"] != binding.policy_id
+            or intent["recipient"] != binding.recipient
             or intent_chain_id != expected_chain_id
             or intent_amount != expected_debit
         ):
@@ -883,7 +890,7 @@ class SQLitePolicyStore:
         if (
             operation["reservation_status"] != "RESERVED"
             or operation["recipient"] != binding.recipient
-            or Decimal(operation["amount"]) != expected_debit
+            or reservation_amount != expected_debit
         ):
             raise ValueError("EVM authorization does not match the active maximum-debit reservation.")
 
