@@ -401,17 +401,17 @@ def test_injected_store_does_not_create_default_database(tmp_path, monkeypatch):
 
 
 @pytest.mark.anyio
-async def test_create_evm_policy_and_check_canonical_address(app, admin_token):
-    address = "0xAbCdEf0123456789AbCdEf0123456789AbCdEf01"
+async def test_create_evm_policy_and_reject_legacy_check_endpoint(app, admin_token):
+    address = "0x" + "11" * 20
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         created_response = await create_policy(
             client,
             admin_token,
             {
                 "max_transaction": "100",
-                "daily_limit": "500",
+                "daily_limit": "1000000",
                 "allowed_recipients": [address],
-                "chain_id": "eip155:8453",
+                "chain_id": "eip155:11155111",
             },
         )
         created = created_response.json()
@@ -420,14 +420,14 @@ async def test_create_evm_policy_and_check_canonical_address(app, admin_token):
             created["policy_id"],
             "evm-case",
             created["agent_token"],
-            recipient=address.lower(),
+            recipient=address,
         )
 
     assert created_response.status_code == 201
-    assert created["chain_id"] == "eip155:8453"
-    assert created["allowed_recipients"] == [address.lower()]
-    assert response.status_code == 200
-    assert response.json()["allowed"] is True
+    assert created["chain_id"] == "eip155:11155111"
+    assert created["allowed_recipients"] == [address]
+    assert response.status_code == 422
+    assert "check_evm_transaction" in response.json()["detail"]
 
 
 @pytest.mark.anyio
@@ -623,13 +623,14 @@ async def submit_evm_gateway(
     nonce=1,
     value=100,
     max_fee_per_gas=10,
+    recipient=None,
 ):
     return await client.post(
         "/gateway/evm/operations",
         json={
             "policy_id": policy_id,
             "from_address": "0x" + "22" * 20,
-            "to": "0x" + "11" * 20,
+            "to": recipient or ("0x" + "11" * 20),
             "nonce": nonce,
             "max_priority_fee_per_gas": 1,
             "max_fee_per_gas": max_fee_per_gas,
@@ -876,28 +877,28 @@ async def test_gateway_endpoint_rejects_caller_overrides(app, admin_token, extra
 
 
 @pytest.mark.anyio
-async def test_gateway_endpoint_uses_stored_evm_chain_context(app, admin_token):
-    address = "0xAbCdEf0123456789AbCdEf0123456789AbCdEf01"
+async def test_evm_gateway_uses_policy_chain_context_and_validates_recipient(app, admin_token):
+    address = "0x" + "11" * 20
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         created_response = await create_policy(
             client,
             admin_token,
             {
                 "max_transaction": "100",
-                "daily_limit": "500",
+                "daily_limit": "210100",
                 "allowed_recipients": [address],
-                "chain_id": "eip155:8453",
+                "chain_id": "eip155:11155111",
             },
         )
         created = created_response.json()
-        valid = await submit_gateway(
+        valid = await submit_evm_gateway(
             client,
             created["policy_id"],
             "evm-valid",
             created["agent_token"],
-            recipient=address.lower(),
+            recipient=address,
         )
-        invalid = await submit_gateway(
+        invalid = await submit_evm_gateway(
             client,
             created["policy_id"],
             "evm-invalid",
@@ -907,7 +908,7 @@ async def test_gateway_endpoint_uses_stored_evm_chain_context(app, admin_token):
 
     assert valid.status_code == 200
     assert valid.json()["status"] == "APPROVED"
-    assert valid.json()["execution_status"] == "QUEUED"
+    assert valid.json()["execution_status"] == "NOT_QUEUED"
     assert invalid.status_code == 422
 
 
