@@ -1,0 +1,44 @@
+# EVM Gateway Integration v1
+
+**Network scope:** Ethereum Sepolia native ETH transfers only
+
+## Endpoint
+
+`POST /gateway/evm/operations` accepts a policy ID and the unsigned transaction fields (`from_address`, `to`, `nonce`, `max_priority_fee_per_gas`, `max_fee_per_gas`, `gas_limit`, and `value`). It requires the policy's agent Bearer token and an `Idempotency-Key` header.
+
+All numeric transaction fields must be JSON integers. Floats, booleans, strings, negative values, and values outside uint256 are rejected by the transaction model. The encoder currently supports empty calldata and an empty access list only.
+
+## Atomic decision and persistence
+
+Within one SQLite `BEGIN IMMEDIATE` transaction, the Gateway:
+
+1. Loads the policy and verifies the agent token using a constant-time hash comparison.
+2. Binds the idempotency key to a canonical intent containing every EVM transaction field.
+3. Loads the current UTC day's active EVM reservations and refuses to mix them with legacy non-EVM reservations whose units are ambiguous.
+4. Evaluates the transaction using the wei-aware EVM Policy Engine.
+5. Stores the operation, maximum-debit reservation, audit event, and (only when allowed) the EVM authorization binding.
+6. Commits all records together or rolls them all back.
+
+The per-transaction policy limit applies to `value` in wei. The daily limit reserves `value + gas_limit * max_fee_per_gas` in wei. A denied operation is recorded without an active reservation or authorization binding.
+
+## Execution boundary
+
+EVM operations are deliberately **not** inserted into the generic execution queue. The existing worker accepts `ActionIntent` and is not an EVM executor. This endpoint does not sign, broadcast, or execute transactions, and `APPROVED` means only that the policy approved the immutable transaction snapshot.
+
+The sender address is supplied by the caller and retained in the binding. It is not authenticated against a wallet in this version. Any future signer must independently bind it to the wallet that will sign.
+
+Generic `/gateway/operations` and `/check-transaction` reservation paths reject EVM policies so they cannot bypass EVM-specific gas accounting.
+
+## Idempotency and migration safety
+
+Changing any transaction field while reusing an idempotency key returns a conflict. Exact retries return the original operation.
+
+Legacy reservations created before EVM-specific accounting cannot safely be interpreted as wei. If such an active reservation exists for the current UTC day, EVM submission fails closed and requires reconciliation rather than guessing its unit.
+
+## Not included
+
+- Private-key custody or signing
+- RPC access, broadcasting, receipts, or finality checks
+- Mainnet, ERC-20, contract calls, calldata, or access lists
+- A configurable standalone gas cap
+- Cryptographic protection against an attacker with write access to the local SQLite database
