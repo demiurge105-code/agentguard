@@ -109,36 +109,83 @@ def test_evm_chain_id_and_canonical_allowlist_persist(tmp_path):
 
 def test_evm_idempotency_compares_canonical_addresses(tmp_path):
     store = SQLitePolicyStore(tmp_path / "evm.db")
-    address = "0xAbCdEf0123456789AbCdEf0123456789AbCdEf01"
+    address = "0x" + "ab" * 20
+    token = "evm-canonical-address-token"
     policy_id = store.create_policy(
-        Policy("100", "100", [address], chain_id="eip155:1")
+        Policy("60", "42109", [address], chain_id="eip155:11155111"),
+        hashlib.sha256(token.encode()).hexdigest(),
     )
 
-    first = store.evaluate_and_reserve(policy_id, "60", address, "same")
-    replay = store.evaluate_and_reserve(policy_id, "60", address.lower(), "same")
-    next_request = store.evaluate_and_reserve(
-        policy_id, "50", address, "after-replay"
+    def make_transaction(recipient):
+        return EVMTransaction(
+            from_address="0x" + "cd" * 20,
+            to=recipient,
+            nonce=1,
+            max_priority_fee_per_gas=1,
+            max_fee_per_gas=1,
+            gas_limit=21_000,
+            value=60,
+        )
+
+    first = store.begin_evm_gateway_operation(
+        policy_id, make_transaction(address), token, "same"
+    )
+    replay = store.begin_evm_gateway_operation(
+        policy_id, make_transaction("0x" + "AB" * 20), token, "same"
+    )
+    next_tx = EVMTransaction(
+        from_address="0x" + "cd" * 20,
+        to=address,
+        nonce=2,
+        max_priority_fee_per_gas=1,
+        max_fee_per_gas=1,
+        gas_limit=21_000,
+        value=50,
+    )
+    next_request = store.begin_evm_gateway_operation(
+        policy_id, next_tx, token, "after-replay"
     )
 
-    assert first == replay
-    assert first.allowed is True
-    assert next_request.allowed is False
-    assert next_request.reason_code is DecisionReason.DAILY_LIMIT_EXCEEDED
+    assert first is not None and replay is not None and next_request is not None
+    assert first["operation_id"] == replay["operation_id"]
+    assert first["allowed"] is True
+    assert next_request["allowed"] is False
+    assert next_request["reason_code"] == DecisionReason.DAILY_LIMIT_EXCEEDED.value
 
 
-def test_evm_storage_rejects_malformed_recipient_before_reserving(tmp_path):
+def test_evm_transaction_rejects_malformed_recipient_before_reserving(tmp_path):
     store = SQLitePolicyStore(tmp_path / "evm.db")
-    address = "0xAbCdEf0123456789AbCdEf0123456789AbCdEf01"
+    address = "0x" + "ab" * 20
+    token = "evm-malformed-recipient-token"
     policy_id = store.create_policy(
-        Policy("100", "200", [address], chain_id="eip155:1")
+        Policy("100", "1000000", [address], chain_id="eip155:11155111"),
+        hashlib.sha256(token.encode()).hexdigest(),
     )
 
     with pytest.raises(ValueError, match="20-byte hexadecimal"):
-        store.evaluate_and_reserve(policy_id, "10", "Alice", "invalid")
+        EVMTransaction(
+            from_address="0x" + "cd" * 20,
+            to="Alice",
+            nonce=1,
+            max_priority_fee_per_gas=1,
+            max_fee_per_gas=1,
+            gas_limit=21_000,
+            value=10,
+        )
 
-    # The rejected input did not create an idempotency record.
-    allowed = store.evaluate_and_reserve(policy_id, "10", address, "invalid")
-    assert allowed.allowed is True
+    valid = EVMTransaction(
+        from_address="0x" + "cd" * 20,
+        to=address,
+        nonce=1,
+        max_priority_fee_per_gas=1,
+        max_fee_per_gas=1,
+        gas_limit=21_000,
+        value=10,
+    )
+    allowed = store.begin_evm_gateway_operation(
+        policy_id, valid, token, "invalid"
+    )
+    assert allowed is not None and allowed["allowed"] is True
 
 
 def test_existing_schema_migrates_chain_id_as_legacy(tmp_path):
