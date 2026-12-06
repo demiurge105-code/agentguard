@@ -183,6 +183,8 @@ class PolicyInput(BaseModel):
         for recipient in self.allowed_recipients:
             normalize_recipient(recipient, self.chain_id)
         if self.chain_id is not None and self.chain_id.startswith("eip155:"):
+            if self.chain_id != "eip155:11155111":
+                raise ValueError("Only Ethereum Sepolia (eip155:11155111) is supported for EVM policies.")
             if (
                 self.max_transaction != self.max_transaction.to_integral_value()
                 or self.daily_limit != self.daily_limit.to_integral_value()
