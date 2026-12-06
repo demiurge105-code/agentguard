@@ -6,8 +6,10 @@ import uuid
 import hashlib
 from threading import Event
 import pytest
+from agentguard.authorization import EVMAuthorizationBinding
+from agentguard.chains.transactions import EVMTransaction
 from agentguard.intent import ActionIntent
-from agentguard.policy import DecisionReason, Policy
+from agentguard.policy import Decision, DecisionReason, Policy
 from agentguard.storage import IdempotencyConflict, SQLitePolicyStore
 
 def make_policy(daily_limit="500.75"):
@@ -1231,3 +1233,150 @@ def test_missing_installation_metadata_table_fails_closed(tmp_path):
     with pytest.raises(RuntimeError, match="metadata table is missing"):
         SQLitePolicyStore(path)
 
+
+
+def _create_evm_operation_for_storage(store, *, token="evm-storage-agent-token", max_fee_per_gas=10**15):
+    recipient = "0x" + "11" * 20
+    sender = "0x" + "22" * 20
+    chain_id = "eip155:11155111"
+    transaction = EVMTransaction(
+        from_address=sender,
+        to=recipient,
+        nonce=3,
+        max_priority_fee_per_gas=1,
+        max_fee_per_gas=max_fee_per_gas,
+        gas_limit=21_000,
+        value=100,
+    )
+    policy = Policy(
+        str(transaction.maximum_debit),
+        str(transaction.maximum_debit),
+        [recipient],
+        chain_id=chain_id,
+    )
+    token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    policy_id = store.create_policy(policy, token_hash)
+    intent = ActionIntent(
+        policy_id,
+        str(transaction.maximum_debit),
+        recipient,
+        chain_id=chain_id,
+    )
+    operation = store.begin_gateway_operation(
+        intent, token, "evm-storage-idempotency-key"
+    )
+    assert operation is not None and operation["allowed"] is True
+    decision = Decision(
+        True,
+        DecisionReason.ALLOWED,
+        "Transaction is allowed by the policy.",
+    )
+    binding = EVMAuthorizationBinding(
+        operation["operation_id"], policy_id, transaction, decision
+    )
+    return operation, binding
+
+
+def test_evm_authorization_is_persisted_with_uint256_values_as_text(tmp_path):
+    store = SQLitePolicyStore(tmp_path / "evm-authorization.db")
+    operation, binding = _create_evm_operation_for_storage(store)
+
+    connection = store._connect()
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        store._insert_evm_authorization(
+            connection, binding, "2026-12-06T12:00:00+00:00"
+        )
+        connection.commit()
+        raw = connection.execute(
+            """SELECT value_wei, maximum_gas_cost_wei, maximum_debit_wei
+            FROM evm_authorizations WHERE operation_id = ?""",
+            (operation["operation_id"],),
+        ).fetchone()
+        assert all(isinstance(value, str) for value in raw)
+    finally:
+        connection.close()
+
+    stored = store.get_evm_authorization(operation["operation_id"])
+    assert stored is not None
+    assert stored["policy_id"] == binding.policy_id
+    assert stored["chain_id"] == "11155111"
+    assert stored["sender"] == binding.sender
+    assert stored["recipient"] == binding.recipient
+    assert stored["tx_digest"] == binding.tx_digest
+    assert stored["value_wei"] == str(binding.value_wei)
+    assert stored["maximum_gas_cost_wei"] == str(binding.maximum_gas_cost_wei)
+    assert stored["maximum_debit_wei"] == str(binding.maximum_debit_wei)
+    assert stored["canonical_json"] == binding.canonical_json
+    assert int(stored["maximum_debit_wei"]) > 2**63 - 1
+
+
+def test_evm_authorization_insert_rejects_mismatched_reservation(tmp_path):
+    store = SQLitePolicyStore(tmp_path / "evm-authorization-mismatch.db")
+    operation, binding = _create_evm_operation_for_storage(store)
+    changed_transaction = EVMTransaction(
+        from_address=binding.sender,
+        to=binding.recipient,
+        nonce=4,
+        max_priority_fee_per_gas=1,
+        max_fee_per_gas=10**15,
+        gas_limit=21_000,
+        value=101,
+    )
+    changed_binding = EVMAuthorizationBinding(
+        operation["operation_id"],
+        binding.policy_id,
+        changed_transaction,
+        binding.decision,
+    )
+
+    connection = store._connect()
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        with pytest.raises(ValueError, match="maximum-debit reservation"):
+            store._insert_evm_authorization(
+                connection, changed_binding, "2026-12-06T12:00:00+00:00"
+            )
+        connection.rollback()
+    finally:
+        connection.close()
+
+    assert store.get_evm_authorization(operation["operation_id"]) is None
+
+
+def test_evm_authorization_insert_is_rolled_back_with_caller_transaction(tmp_path):
+    store = SQLitePolicyStore(tmp_path / "evm-authorization-rollback.db")
+    operation, binding = _create_evm_operation_for_storage(store)
+
+    connection = store._connect()
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        store._insert_evm_authorization(
+            connection, binding, "2026-12-06T12:00:00+00:00"
+        )
+        connection.rollback()
+    finally:
+        connection.close()
+
+    assert store.get_evm_authorization(operation["operation_id"]) is None
+
+
+def test_evm_authorization_is_unique_per_operation(tmp_path):
+    store = SQLitePolicyStore(tmp_path / "evm-authorization-unique.db")
+    operation, binding = _create_evm_operation_for_storage(store)
+
+    connection = store._connect()
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        store._insert_evm_authorization(
+            connection, binding, "2026-12-06T12:00:00+00:00"
+        )
+        with pytest.raises(sqlite3.IntegrityError):
+            store._insert_evm_authorization(
+                connection, binding, "2026-12-06T12:01:00+00:00"
+            )
+        connection.rollback()
+    finally:
+        connection.close()
+
+    assert store.get_evm_authorization(operation["operation_id"]) is None
