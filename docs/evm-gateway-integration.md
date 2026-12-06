@@ -23,7 +23,7 @@ The per-transaction policy limit applies to `value` in wei. The daily limit rese
 
 ## Execution boundary
 
-EVM operations are deliberately **not** inserted into the generic execution queue. The existing worker accepts `ActionIntent` and is not an EVM executor. This endpoint does not sign, broadcast, or execute transactions, and `APPROVED` means only that the policy approved the immutable transaction snapshot.
+EVM operations are deliberately **not** inserted into the generic execution queue. The existing worker accepts `ActionIntent` and is not an EVM executor. Generic worker lease and dispatch methods also reject EVM policies, preventing legacy queued or leased EVM operations from crossing the dispatch boundary after this version is deployed. Already-dispatched work cannot be retroactively reversed and requires separate operational inspection. This endpoint does not sign, broadcast, or execute transactions, and `APPROVED` means only that the policy approved the immutable transaction snapshot.
 
 The sender address is supplied by the caller and retained in the binding. It is not authenticated against a wallet in this version. Any future signer must independently bind it to the wallet that will sign.
 
