@@ -91,6 +91,12 @@ def test_revocation_releases_budget_and_records_audit_event(tmp_path):
 
     # The released maximum-debit reservation no longer blocks the next valid
     # transaction in the same UTC day.
+    retry = submit(store, policy_id)
+    assert retry is not None
+    assert retry["operation_id"] == operation["operation_id"]
+    assert retry["authorization_status"] == "REVOKED"
+    assert retry["reservation_status"] == "RELEASED"
+
     next_operation = submit(store, policy_id, "after-revoke")
     assert next_operation is not None and next_operation["allowed"] is True
 

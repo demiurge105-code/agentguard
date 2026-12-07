@@ -599,6 +599,9 @@ def create_app(
             "reason_code": operation["reason_code"],
             "reason": operation["reason"],
             "tx_digest": transaction.tx_digest,
+            "authorization_status": operation.get("authorization_status") or (
+                "ACTIVE" if operation["allowed"] else "NOT_ISSUED"
+            ),
             "maximum_gas_cost_wei": str(transaction.maximum_gas_cost),
             "maximum_debit_wei": str(transaction.maximum_debit),
             "created_at": operation["created_at"],

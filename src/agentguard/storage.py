@@ -716,6 +716,13 @@ class SQLitePolicyStore:
             "execution_status": (
                 row["execution_status"] if "execution_status" in row.keys() else None
             ),
+            "authorization_status": (
+                "REVOKED"
+                if row["evm_authorization_revoked_at"] is not None
+                else "ACTIVE"
+                if row["evm_authorization_id"] is not None
+                else "NOT_ISSUED"
+            ) if "evm_authorization_id" in row.keys() else None,
         }
 
     @staticmethod
@@ -993,7 +1000,8 @@ class SQLitePolicyStore:
             reference_time = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
             timestamp = reference_time.isoformat()
             row = connection.execute(
-                """SELECT authorizations.revoked_at,
+                """SELECT authorizations.policy_id,
+                          authorizations.revoked_at,
                           operations.status AS operation_status,
                           reservations.reservation_status
                 FROM evm_authorizations AS authorizations
@@ -1038,9 +1046,9 @@ class SQLitePolicyStore:
             reservation_cursor = connection.execute(
                 """UPDATE daily_reservations
                 SET reservation_status = 'RELEASED'
-                WHERE request_id = ? AND allowed = 1
+                WHERE policy_id = ? AND request_id = ? AND allowed = 1
                   AND reservation_status = 'RESERVED'""",
-                (f"gateway:{parsed_operation_id}",),
+                (row["policy_id"], f"gateway:{parsed_operation_id}"),
             )
             if reservation_cursor.rowcount != 1:
                 raise RuntimeError(
@@ -1356,7 +1364,8 @@ class SQLitePolicyStore:
             previous = connection.execute(
                 """SELECT operations.*, reservations.reservation_status AS reservation_status,
                           jobs.status AS execution_status,
-                          authorizations.operation_id AS evm_authorization_id
+                          authorizations.operation_id AS evm_authorization_id,
+                          authorizations.revoked_at AS evm_authorization_revoked_at
                 FROM gateway_operations AS operations
                 LEFT JOIN daily_reservations AS reservations
                   ON reservations.policy_id = operations.policy_id
@@ -1484,6 +1493,8 @@ class SQLitePolicyStore:
                  AND reservations.request_id = 'gateway:' || operations.operation_id
                 LEFT JOIN gateway_execution_jobs AS jobs
                   ON jobs.operation_id = operations.operation_id
+                LEFT JOIN evm_authorizations AS authorizations
+                  ON authorizations.operation_id = operations.operation_id
                 WHERE operations.operation_id = ?""",
                 (operation_id,),
             ).fetchone()
