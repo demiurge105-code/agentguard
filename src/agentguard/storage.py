@@ -1248,13 +1248,17 @@ class SQLitePolicyStore:
                 )
             row = connection.execute(
                 """SELECT operations.*, reservations.reservation_status AS reservation_status,
-                       jobs.status AS execution_status
+                       jobs.status AS execution_status,
+                       authorizations.operation_id AS evm_authorization_id,
+                       authorizations.revoked_at AS evm_authorization_revoked_at
                 FROM gateway_operations AS operations
                 LEFT JOIN daily_reservations AS reservations
                   ON reservations.policy_id = operations.policy_id
                  AND reservations.request_id = 'gateway:' || operations.operation_id
                 LEFT JOIN gateway_execution_jobs AS jobs
                   ON jobs.operation_id = operations.operation_id
+                LEFT JOIN evm_authorizations AS authorizations
+                  ON authorizations.operation_id = operations.operation_id
                 WHERE operations.operation_id = ?""",
                 (operation_id,),
             ).fetchone()

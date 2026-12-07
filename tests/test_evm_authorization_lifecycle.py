@@ -191,12 +191,19 @@ async def test_evm_authorization_revocation_endpoint_is_owner_only_and_idempoten
             f"/gateway/operations/{operation['operation_id']}/events",
             headers=owner_headers,
         )
+        inspected = await client.get(
+            f"/gateway/operations/{operation['operation_id']}",
+            headers=owner_headers,
+        )
 
     assert agent.status_code == 401
     assert first.status_code == retry.status_code == 200
     assert first.json()["authorization_status"] == "REVOKED"
     assert first.json()["already_revoked"] is False
     assert retry.json()["already_revoked"] is True
+    assert inspected.status_code == 200
+    assert inspected.json()["authorization_status"] == "REVOKED"
+    assert inspected.json()["reservation_status"] == "RELEASED"
     assert sum(
         event["event_type"] == "EVM_AUTHORIZATION_REVOKED"
         for event in events.json()["events"]

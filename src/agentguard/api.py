@@ -657,8 +657,9 @@ def create_app(
         response = {
             key: operation[key]
             for key in (
-                "operation_id", "policy_id", "status", "reservation_status", "allowed",
-                "reason_code", "reason", "result", "created_at", "updated_at",
+                "operation_id", "policy_id", "status", "reservation_status",
+                "authorization_status", "allowed", "reason_code", "reason",
+                "result", "created_at", "updated_at",
             )
         }
         response["execution_status"] = operation["execution_status"] or "NOT_QUEUED"
