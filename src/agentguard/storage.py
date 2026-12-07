@@ -208,10 +208,21 @@ class SQLitePolicyStore:
                         ),
                         canonical_json TEXT NOT NULL,
                         created_at TEXT NOT NULL,
+                        revoked_at TEXT,
                         FOREIGN KEY (operation_id) REFERENCES gateway_operations(operation_id),
                         FOREIGN KEY (policy_id) REFERENCES policies(policy_id)
                     )"""
                 )
+                authorization_columns = {
+                    row["name"]
+                    for row in connection.execute(
+                        "PRAGMA table_info(evm_authorizations)"
+                    ).fetchall()
+                }
+                if "revoked_at" not in authorization_columns:
+                    connection.execute(
+                        "ALTER TABLE evm_authorizations ADD COLUMN revoked_at TEXT"
+                    )
                 connection.execute(
                     """CREATE INDEX IF NOT EXISTS idx_evm_authorizations_policy
                     ON evm_authorizations(policy_id, created_at)"""
@@ -939,13 +950,135 @@ class SQLitePolicyStore:
             row = connection.execute(
                 """SELECT operation_id, policy_id, version, chain_id, sender,
                           recipient, tx_digest, value_wei, maximum_gas_cost_wei,
-                          maximum_debit_wei, canonical_json, created_at
+                          maximum_debit_wei, canonical_json, created_at, revoked_at
                 FROM evm_authorizations WHERE operation_id = ?""",
                 (operation_id,),
             ).fetchone()
         finally:
             connection.close()
         return None if row is None else dict(row)
+
+    def revoke_evm_authorization(
+        self,
+        operation_id: str,
+        reason: str,
+        now: datetime | None = None,
+    ) -> dict[str, object] | None:
+        """Revoke one active EVM authorization and release its reservation atomically.
+
+        The policy decision remains historical APPROVED; revocation changes the
+        authorization's usability and appends an audit event. This method does
+        not sign, execute, or cryptographically protect the local database.
+        """
+        if not isinstance(operation_id, str):
+            raise ValueError("operation_id must be a UUID string.")
+        try:
+            parsed_operation_id = str(uuid.UUID(operation_id))
+        except (ValueError, TypeError, AttributeError) as error:
+            raise ValueError("operation_id must be a valid UUID.") from error
+        if operation_id.lower() != parsed_operation_id:
+            raise ValueError("operation_id must use the canonical UUID format.")
+        if not isinstance(reason, str) or not reason.strip() or len(reason) > 500:
+            raise ValueError("Revocation reason must contain 1-500 non-whitespace characters.")
+        if now is not None and (
+            not isinstance(now, datetime)
+            or now.tzinfo is None
+            or now.utcoffset() is None
+        ):
+            raise ValueError("now must be a timezone-aware datetime.")
+
+        connection = self._connect()
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            reference_time = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+            timestamp = reference_time.isoformat()
+            row = connection.execute(
+                """SELECT authorizations.revoked_at,
+                          operations.status AS operation_status,
+                          reservations.reservation_status
+                FROM evm_authorizations AS authorizations
+                JOIN gateway_operations AS operations
+                  ON operations.operation_id = authorizations.operation_id
+                LEFT JOIN daily_reservations AS reservations
+                  ON reservations.policy_id = authorizations.policy_id
+                 AND reservations.request_id = 'gateway:' || authorizations.operation_id
+                WHERE authorizations.operation_id = ?""",
+                (parsed_operation_id,),
+            ).fetchone()
+            if row is None:
+                connection.commit()
+                return None
+
+            if row["revoked_at"] is not None:
+                result = {
+                    "operation_id": parsed_operation_id,
+                    "revoked_at": row["revoked_at"],
+                    "already_revoked": True,
+                }
+                connection.commit()
+                return result
+
+            if (
+                row["operation_status"] != "APPROVED"
+                or row["reservation_status"] != "RESERVED"
+            ):
+                raise RuntimeError(
+                    "EVM authorization is not in an active revocable state."
+                )
+
+            authorization_cursor = connection.execute(
+                """UPDATE evm_authorizations
+                SET revoked_at = ?
+                WHERE operation_id = ? AND revoked_at IS NULL""",
+                (timestamp, parsed_operation_id),
+            )
+            if authorization_cursor.rowcount != 1:
+                raise RuntimeError("EVM authorization changed during revocation.")
+
+            reservation_cursor = connection.execute(
+                """UPDATE daily_reservations
+                SET reservation_status = 'RELEASED'
+                WHERE request_id = ? AND allowed = 1
+                  AND reservation_status = 'RESERVED'""",
+                (f"gateway:{parsed_operation_id}",),
+            )
+            if reservation_cursor.rowcount != 1:
+                raise RuntimeError(
+                    "EVM authorization has no active reservation to release."
+                )
+
+            operation_cursor = connection.execute(
+                """UPDATE gateway_operations
+                SET updated_at = ?
+                WHERE operation_id = ? AND status = 'APPROVED'""",
+                (timestamp, parsed_operation_id),
+            )
+            if operation_cursor.rowcount != 1:
+                raise RuntimeError("EVM operation changed during authorization revocation.")
+
+            self._insert_gateway_event(
+                connection,
+                parsed_operation_id,
+                "APPROVED",
+                "APPROVED",
+                "EVM_AUTHORIZATION_REVOKED",
+                "owner",
+                "owner-api",
+                reason.strip(),
+                timestamp,
+            )
+            connection.commit()
+            return {
+                "operation_id": parsed_operation_id,
+                "revoked_at": timestamp,
+                "already_revoked": False,
+            }
+        except Exception:
+            if connection.in_transaction:
+                connection.rollback()
+            raise
+        finally:
+            connection.close()
 
     def begin_gateway_operation(
         self,

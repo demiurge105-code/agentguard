@@ -283,6 +283,19 @@ class GatewayReconciliationInput(BaseModel):
         return value.strip()
 
 
+class EVMAuthorizationRevocationInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    reason: str = Field(min_length=1, max_length=500)
+
+    @field_validator("reason")
+    @classmethod
+    def validate_reason(cls, value: str) -> str:
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError("Revocation reason must not be empty or whitespace.")
+        return value.strip()
+
+
 class GatewayCheckpointExportInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -590,6 +603,39 @@ def create_app(
             "maximum_debit_wei": str(transaction.maximum_debit),
             "created_at": operation["created_at"],
             "updated_at": operation["updated_at"],
+        }
+
+
+    @application.post("/gateway/evm/operations/{operation_id}/revoke-authorization")
+    def revoke_evm_gateway_authorization(
+        operation_id: str,
+        data: EVMAuthorizationRevocationInput,
+        credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+    ) -> dict[str, object]:
+        require_admin(credentials)
+        try:
+            result = get_store().revoke_evm_authorization(
+                operation_id,
+                data.reason,
+            )
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+        except RuntimeError as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+        except sqlite3.Error as error:
+            raise HTTPException(
+                status_code=503,
+                detail="Gateway storage is temporarily unavailable.",
+            ) from error
+
+        if result is None:
+            raise HTTPException(status_code=404, detail="EVM authorization not found.")
+
+        return {
+            "operation_id": result["operation_id"],
+            "authorization_status": "REVOKED",
+            "revoked_at": result["revoked_at"],
+            "already_revoked": result["already_revoked"],
         }
 
 

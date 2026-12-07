@@ -1,0 +1,224 @@
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+from datetime import datetime, timezone
+import uuid
+
+import pytest
+from httpx import ASGITransport, AsyncClient
+
+from agentguard.api import create_app
+from agentguard.policy import Policy
+from agentguard.storage import SQLitePolicyStore
+
+
+RECIPIENT = "0x" + "11" * 20
+SENDER = "0x" + "22" * 20
+ADMIN_TOKEN = "test-admin-token"
+AGENT_TOKEN = "evm-lifecycle-agent-token"
+
+
+def make_store(path):
+    store = SQLitePolicyStore(path)
+    policy_id = store.create_policy(
+        Policy(
+            "200",
+            "500000",
+            [RECIPIENT],
+            chain_id="eip155:11155111",
+        ),
+        hashlib.sha256(AGENT_TOKEN.encode("utf-8")).hexdigest(),
+    )
+    return store, policy_id
+
+
+def make_transaction(**overrides):
+    from agentguard.chains.transactions import EVMTransaction
+
+    values = {
+        "from_address": SENDER,
+        "to": RECIPIENT,
+        "nonce": 1,
+        "max_priority_fee_per_gas": 1,
+        "max_fee_per_gas": 10,
+        "gas_limit": 21_000,
+        "value": 100,
+    }
+    values.update(overrides)
+    return EVMTransaction(**values)
+
+
+def submit(store, policy_id, key="lifecycle"):
+    return store.begin_evm_gateway_operation(
+        policy_id,
+        make_transaction(),
+        AGENT_TOKEN,
+        key,
+        now=datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc),
+    )
+
+
+def test_revocation_releases_budget_and_records_audit_event(tmp_path):
+    store, policy_id = make_store(tmp_path / "revoke.db")
+    operation = submit(store, policy_id)
+
+    assert operation is not None and operation["allowed"] is True
+    assert operation["reservation_status"] == "RESERVED"
+
+    result = store.revoke_evm_authorization(
+        operation["operation_id"],
+        "Owner cancelled the pending transaction.",
+        now=datetime(2026, 12, 7, 12, 1, tzinfo=timezone.utc),
+    )
+
+    assert result == {
+        "operation_id": operation["operation_id"],
+        "revoked_at": "2026-12-07T12:01:00+00:00",
+        "already_revoked": False,
+    }
+    authorization = store.get_evm_authorization(operation["operation_id"])
+    assert authorization is not None
+    assert authorization["revoked_at"] == result["revoked_at"]
+
+    inspected = store.get_gateway_operation_by_id(operation["operation_id"])
+    assert inspected["status"] == "APPROVED"
+    assert inspected["reservation_status"] == "RELEASED"
+
+    events = store.list_gateway_operation_events(operation["operation_id"])
+    assert events[-1]["event_type"] == "EVM_AUTHORIZATION_REVOKED"
+    assert events[-1]["reason"] == "Owner cancelled the pending transaction."
+    integrity = store.verify_gateway_operation_events(operation["operation_id"])
+    assert integrity is not None and integrity["valid"] is True
+
+    # The released maximum-debit reservation no longer blocks the next valid
+    # transaction in the same UTC day.
+    next_operation = submit(store, policy_id, "after-revoke")
+    assert next_operation is not None and next_operation["allowed"] is True
+
+
+def test_revocation_is_idempotent_and_concurrent_calls_append_one_event(tmp_path):
+    store, policy_id = make_store(tmp_path / "revoke-race.db")
+    operation = submit(store, policy_id)
+
+    def revoke(index):
+        return store.revoke_evm_authorization(
+            operation["operation_id"],
+            f"Owner revocation request {index}.",
+        )
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(revoke, range(8)))
+
+    assert sum(result["already_revoked"] is False for result in results) == 1
+    assert sum(result["already_revoked"] is True for result in results) == 7
+    events = store.list_gateway_operation_events(operation["operation_id"])
+    assert sum(event["event_type"] == "EVM_AUTHORIZATION_REVOKED" for event in events) == 1
+
+
+def test_revocation_audit_failure_rolls_back_authorization_and_reservation(
+    tmp_path, monkeypatch
+):
+    store, policy_id = make_store(tmp_path / "revoke-rollback.db")
+    operation = submit(store, policy_id)
+
+    def fail_audit(*args, **kwargs):
+        raise RuntimeError("audit write failed")
+
+    monkeypatch.setattr(store, "_insert_gateway_event", fail_audit)
+    with pytest.raises(RuntimeError, match="audit write failed"):
+        store.revoke_evm_authorization(
+            operation["operation_id"],
+            "Owner requested revocation.",
+        )
+
+    authorization = store.get_evm_authorization(operation["operation_id"])
+    inspected = store.get_gateway_operation_by_id(operation["operation_id"])
+    assert authorization["revoked_at"] is None
+    assert inspected["reservation_status"] == "RESERVED"
+    assert len(store.list_gateway_operation_events(operation["operation_id"])) == 1
+
+
+def test_revocation_rejects_invalid_reason_and_unknown_authorization(tmp_path):
+    store, policy_id = make_store(tmp_path / "revoke-validation.db")
+
+    with pytest.raises(ValueError, match="Revocation reason"):
+        store.revoke_evm_authorization(str(uuid.uuid4()), "   ")
+
+    assert store.revoke_evm_authorization(
+        str(uuid.uuid4()),
+        "No such authorization.",
+    ) is None
+
+
+@pytest.mark.anyio
+async def test_evm_authorization_revocation_endpoint_is_owner_only_and_idempotent(
+    tmp_path,
+):
+    store, policy_id = make_store(tmp_path / "revoke-api.db")
+    app = create_app(store, ADMIN_TOKEN)
+    operation = submit(store, policy_id)
+
+    async with AsyncClient(
+        transport=ASGITransport(app=app),
+        base_url="http://test",
+    ) as client:
+        path = (
+            f"/gateway/evm/operations/{operation['operation_id']}"
+            "/revoke-authorization"
+        )
+        agent = await client.post(
+            path,
+            json={"reason": "Owner cancelled this operation."},
+            headers={"Authorization": f"Bearer {AGENT_TOKEN}"},
+        )
+        owner_headers = {"Authorization": f"Bearer {ADMIN_TOKEN}"}
+        first = await client.post(
+            path,
+            json={"reason": "Owner cancelled this operation."},
+            headers=owner_headers,
+        )
+        retry = await client.post(
+            path,
+            json={"reason": "Repeated owner request."},
+            headers=owner_headers,
+        )
+        events = await client.get(
+            f"/gateway/operations/{operation['operation_id']}/events",
+            headers=owner_headers,
+        )
+
+    assert agent.status_code == 401
+    assert first.status_code == retry.status_code == 200
+    assert first.json()["authorization_status"] == "REVOKED"
+    assert first.json()["already_revoked"] is False
+    assert retry.json()["already_revoked"] is True
+    assert sum(
+        event["event_type"] == "EVM_AUTHORIZATION_REVOKED"
+        for event in events.json()["events"]
+    ) == 1
+
+
+@pytest.mark.anyio
+async def test_evm_authorization_revocation_endpoint_validates_reason_and_not_found(
+    tmp_path,
+):
+    store, policy_id = make_store(tmp_path / "revoke-api-validation.db")
+    app = create_app(store, ADMIN_TOKEN)
+    headers = {"Authorization": f"Bearer {ADMIN_TOKEN}"}
+
+    async with AsyncClient(
+        transport=ASGITransport(app=app),
+        base_url="http://test",
+    ) as client:
+        invalid = await client.post(
+            f"/gateway/evm/operations/{uuid.uuid4()}/revoke-authorization",
+            json={"reason": "   "},
+            headers=headers,
+        )
+        missing = await client.post(
+            f"/gateway/evm/operations/{uuid.uuid4()}/revoke-authorization",
+            json={"reason": "No such authorization."},
+            headers=headers,
+        )
+
+    assert invalid.status_code == 422
+    assert missing.status_code == 404

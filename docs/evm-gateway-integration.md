@@ -42,3 +42,23 @@ Legacy reservations created before EVM-specific accounting cannot safely be inte
 - Mainnet, ERC-20, contract calls, calldata, or access lists
 - A configurable standalone gas cap
 - Cryptographic protection against an attacker with write access to the local SQLite database
+
+## EVM authorization revocation
+
+An owner can revoke an active EVM authorization with
+`POST /gateway/evm/operations/{operation_id}/revoke-authorization`
+and a non-empty audit reason. Revocation runs in one SQLite write transaction:
+it marks the authorization as revoked, releases its active maximum-debit
+reservation, updates the operation timestamp, and appends a hash-chained audit
+event. If any step fails, all changes roll back.
+
+The operation's `APPROVED` status remains the historical Policy Engine
+decision; the separate authorization status is `REVOKED`. Repeating the same
+revocation is idempotent and does not append another event. Only the owner/admin
+credential may invoke this endpoint.
+
+This is an application-level state change, not cryptographic revocation. It
+does not protect against an attacker who can rewrite the local SQLite database.
+Authorization expiry and one-time consumption are intentionally deferred until
+a signer integration defines the required lifetime and atomic consumption
+boundary. No signer or EVM execution is included.
