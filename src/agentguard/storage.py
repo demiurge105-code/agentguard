@@ -648,7 +648,7 @@ class SQLitePolicyStore:
             stored_hash = row["policy_hash"]
             if (
                 type(version) is not int
-                or version < 1
+                or version != 1
                 or not isinstance(stored_hash, str)
                 or len(stored_hash) != 64
                 or not hmac.compare_digest(stored_hash, policy_fingerprint(policy))
