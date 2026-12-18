@@ -290,3 +290,106 @@ def test_revoked_prior_day_evm_reservation_does_not_reduce_new_day_budget(tmp_pa
     assert second is not None and second["allowed"] is True
     assert second["reservation_status"] == "RESERVED"
 
+
+
+def test_authorization_expires_at_exact_boundary_and_releases_reservation(tmp_path):
+    store, policy_id = make_store(tmp_path / "expiry-boundary.db")
+    issued_at = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
+    operation = submit(store, policy_id, now=issued_at)
+
+    authorization = store.get_evm_authorization(operation["operation_id"])
+    assert authorization["expires_at"] == "2026-12-07T12:05:00+00:00"
+    assert authorization["expired_at"] is None
+    assert store.expire_evm_authorizations(
+        datetime(2026, 12, 7, 12, 4, 59, 999999, tzinfo=timezone.utc)
+    ) == 0
+    assert store.get_gateway_operation_by_id(operation["operation_id"])["reservation_status"] == "RESERVED"
+
+    assert store.expire_evm_authorizations(
+        datetime(2026, 12, 7, 12, 5, tzinfo=timezone.utc)
+    ) == 1
+    expired = store.get_evm_authorization(operation["operation_id"])
+    inspected = store.get_gateway_operation_by_id(operation["operation_id"])
+    assert expired["expired_at"] == "2026-12-07T12:05:00+00:00"
+    assert inspected["authorization_status"] == "EXPIRED"
+    assert inspected["reservation_status"] == "RELEASED"
+    events = store.list_gateway_operation_events(operation["operation_id"])
+    assert [event["event_type"] for event in events].count("EVM_AUTHORIZATION_EXPIRED") == 1
+    integrity = store.verify_gateway_operation_events(operation["operation_id"])
+    assert integrity is not None and integrity["valid"] is True
+
+
+def test_expiry_is_idempotent_under_concurrent_calls(tmp_path):
+    store, policy_id = make_store(tmp_path / "expiry-race.db")
+    operation = submit(store, policy_id)
+    expiry_time = datetime(2026, 12, 7, 12, 5, tzinfo=timezone.utc)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(lambda _: store.expire_evm_authorizations(expiry_time), range(8)))
+
+    assert sum(results) == 1
+    events = store.list_gateway_operation_events(operation["operation_id"])
+    assert sum(event["event_type"] == "EVM_AUTHORIZATION_EXPIRED" for event in events) == 1
+    assert store.get_gateway_operation_by_id(operation["operation_id"])["reservation_status"] == "RELEASED"
+
+
+def test_expiry_audit_failure_rolls_back_expiration_and_reservation(tmp_path, monkeypatch):
+    store, policy_id = make_store(tmp_path / "expiry-rollback.db")
+    operation = submit(store, policy_id)
+
+    def fail_audit(*args, **kwargs):
+        raise RuntimeError("audit write failed")
+
+    monkeypatch.setattr(store, "_insert_gateway_event", fail_audit)
+    with pytest.raises(RuntimeError, match="audit write failed"):
+        store.expire_evm_authorizations(
+            datetime(2026, 12, 7, 12, 5, tzinfo=timezone.utc)
+        )
+
+    authorization = store.get_evm_authorization(operation["operation_id"])
+    inspected = store.get_gateway_operation_by_id(operation["operation_id"])
+    assert authorization["expired_at"] is None
+    assert inspected["reservation_status"] == "RESERVED"
+    assert len(store.list_gateway_operation_events(operation["operation_id"])) == 1
+
+
+def test_claimed_authorization_is_not_expired_or_released(tmp_path):
+    store, policy_id = make_store(tmp_path / "claimed-expiry.db")
+    operation = submit(store, policy_id)
+    connection = store._connect()
+    try:
+        connection.execute(
+            "UPDATE evm_authorizations SET claimed_at = ? WHERE operation_id = ?",
+            ("2026-12-07T12:01:00+00:00", operation["operation_id"]),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    assert store.expire_evm_authorizations(
+        datetime(2026, 12, 7, 12, 10, tzinfo=timezone.utc)
+    ) == 0
+    authorization = store.get_evm_authorization(operation["operation_id"])
+    inspected = store.get_gateway_operation_by_id(operation["operation_id"])
+    assert authorization["expired_at"] is None
+    assert inspected["authorization_status"] == "CLAIMED"
+    assert inspected["reservation_status"] == "RESERVED"
+
+
+def test_expired_idempotent_retry_does_not_reissue_or_extend_authorization(tmp_path):
+    store, policy_id = make_store(tmp_path / "expiry-idempotency.db")
+    operation = submit(store, policy_id)
+    original = store.get_evm_authorization(operation["operation_id"])
+
+    retry = submit(
+        store,
+        policy_id,
+        now=datetime(2026, 12, 7, 12, 6, tzinfo=timezone.utc),
+    )
+    current = store.get_evm_authorization(operation["operation_id"])
+
+    assert retry["operation_id"] == operation["operation_id"]
+    assert retry["authorization_status"] == "EXPIRED"
+    assert current["expires_at"] == original["expires_at"]
+    assert current["expired_at"] == "2026-12-07T12:06:00+00:00"
+    assert retry["reservation_status"] == "RELEASED"
