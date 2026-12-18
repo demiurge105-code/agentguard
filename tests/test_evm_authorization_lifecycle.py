@@ -539,6 +539,9 @@ def test_legacy_authorization_migration_fails_closed_and_preserves_legacy_row(
         connection.close()
 
 
+CLAIM_NOW = datetime(2026, 12, 7, 12, 1, tzinfo=timezone.utc)
+
+
 def test_claim_persists_identity_audit_and_retains_reservation(tmp_path):
     store, policy_id = make_store(tmp_path / "claim-success.db")
     operation = submit(store, policy_id)
@@ -610,12 +613,14 @@ def test_claim_rejects_different_claim_or_signer_identity(
     store, policy_id = make_store(tmp_path / f"claim-conflict-{retry_signer}-{retry_claim_id}.db")
     operation = submit(store, policy_id)
     claim_id = str(uuid.uuid4())
-    store.claim_evm_authorization(operation["operation_id"], claim_id, "signer-a")
+    store.claim_evm_authorization(
+        operation["operation_id"], claim_id, "signer-a", now=CLAIM_NOW
+    )
 
     requested_claim_id = claim_id if retry_claim_id == "same" else str(uuid.uuid4())
     with pytest.raises(RuntimeError, match="already been claimed"):
         store.claim_evm_authorization(
-            operation["operation_id"], requested_claim_id, retry_signer
+            operation["operation_id"], requested_claim_id, retry_signer, now=CLAIM_NOW
         )
 
     assert len(store.list_gateway_operation_events(operation["operation_id"])) == 2
@@ -627,9 +632,9 @@ def test_claim_id_cannot_be_reused_for_another_authorization(tmp_path):
     second = submit(store, policy_id, "claim-two")
     claim_id = str(uuid.uuid4())
 
-    store.claim_evm_authorization(first["operation_id"], claim_id, "signer-a")
+    store.claim_evm_authorization(first["operation_id"], claim_id, "signer-a", now=CLAIM_NOW)
     with pytest.raises(RuntimeError, match="claim_id has already been used"):
-        store.claim_evm_authorization(second["operation_id"], claim_id, "signer-a")
+        store.claim_evm_authorization(second["operation_id"], claim_id, "signer-a", now=CLAIM_NOW)
 
     assert store.get_evm_authorization(second["operation_id"])["claimed_at"] is None
 
@@ -641,7 +646,7 @@ def test_claim_is_idempotent_under_concurrent_same_signer_retries(tmp_path):
 
     def claim(_):
         return store.claim_evm_authorization(
-            operation["operation_id"], claim_id, "signer-a"
+            operation["operation_id"], claim_id, "signer-a", now=CLAIM_NOW
         )
 
     with ThreadPoolExecutor(max_workers=8) as pool:
@@ -661,7 +666,7 @@ def test_claim_racing_with_revoke_has_one_winner(tmp_path):
     def do_claim():
         try:
             return store.claim_evm_authorization(
-                operation["operation_id"], claim_id, "signer-a"
+                operation["operation_id"], claim_id, "signer-a", now=CLAIM_NOW
             )
         except RuntimeError:
             return None
@@ -669,7 +674,7 @@ def test_claim_racing_with_revoke_has_one_winner(tmp_path):
     def do_revoke():
         try:
             return store.revoke_evm_authorization(
-                operation["operation_id"], "Owner cancelled the authorization."
+                operation["operation_id"], "Owner cancelled the authorization.", now=CLAIM_NOW
             )
         except RuntimeError:
             return None
@@ -723,7 +728,7 @@ def test_claim_audit_failure_rolls_back_claim_and_keeps_reservation(tmp_path, mo
     monkeypatch.setattr(store, "_insert_gateway_event", fail_audit)
     with pytest.raises(RuntimeError, match="audit write failed"):
         store.claim_evm_authorization(
-            operation["operation_id"], str(uuid.uuid4()), "signer-a"
+            operation["operation_id"], str(uuid.uuid4()), "signer-a", now=CLAIM_NOW
         )
 
     authorization = store.get_evm_authorization(operation["operation_id"])
@@ -749,7 +754,7 @@ def test_claim_rejects_policy_revision_mismatch(tmp_path):
         connection.close()
 
     result = store.claim_evm_authorization(
-        operation["operation_id"], str(uuid.uuid4()), "signer-a"
+        operation["operation_id"], str(uuid.uuid4()), "signer-a", now=CLAIM_NOW
     )
     assert result == {"operation_id": operation["operation_id"], "status": "POLICY_STALE"}
     authorization = store.get_evm_authorization(operation["operation_id"])
