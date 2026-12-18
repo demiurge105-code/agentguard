@@ -221,6 +221,7 @@ Proposed states:
 - `EXPIRED`: validity window ended before claim.
 - `FAILED`: a pre-signing failure only; a trusted Signer proves that no signing operation was invoked and no signed bytes exist.
 - `UNKNOWN`: a signing, broadcast, or chain side effect may have occurred, but the system cannot establish the outcome safely. This state must never be automatically reset to `ACTIVE` or trigger another signature.
+- `REORGED`: a previously confirmed transaction's receipt is no longer in the canonical chain; reservation and nonce occupancy are restored/retained pending reconciliation.
 
 Allowed transitions:
 
@@ -236,10 +237,13 @@ Allowed transitions:
 | `SIGNED` | `UNKNOWN` | Broadcast outcome is ambiguous |
 | `BROADCAST` | `CONFIRMED` | Chain Tracker verifies a canonical receipt and configured confirmation threshold |
 | `BROADCAST` | `UNKNOWN` | Chain outcome cannot be established safely |
+| `CONFIRMED` | `REORGED` | Chain Tracker detects that the previously settled receipt is no longer canonical |
+| `REORGED` | `CONFIRMED` | Same signed transaction is re-included and independently meets the confirmation threshold |
+| `REORGED` | `UNKNOWN` | Competing nonce consumption or chain outcome remains ambiguous |
 
 There is deliberately no transition from `SIGNED` to `FAILED`: once signed raw bytes exist, they may still be broadcast. A Broadcaster transport error is not proof that the transaction cannot later be submitted. A dropped transaction, replacement transaction, provider disagreement, or chain reorganization must not be treated as proof of non-execution; unresolved cases remain reserved and require reconciliation.
 
-Terminal states must not be reopened automatically. In particular, `UNKNOWN` must not return to `ACTIVE` or trigger another signing attempt. Any exceptional reconciliation must be an explicit, authenticated, audited operation; it must not silently manufacture a new authorization or signature.
+Terminal states must not be reopened automatically. In particular, `UNKNOWN` must not return to `ACTIVE` or trigger another signing attempt. `REORGED` is a reconciliation state, not permission to reuse the authorization or nonce. Its only normal exits are re-confirmation of the same signed transaction or transition to `UNKNOWN`. Any exceptional reconciliation must be an explicit, authenticated, audited operation; it must not silently manufacture a new authorization or signature.
 
 ### 7.1 Lifecycle transition authority
 
@@ -256,7 +260,10 @@ Every transition must be checked against the authenticated actor's role. An endp
 | `SIGNED -> BROADCAST` | Authenticated Broadcaster identity | Submission result for the exact transaction hash/raw bytes |
 | `SIGNED -> UNKNOWN` | Authenticated Broadcaster identity or Gateway recovery logic | Ambiguous submission outcome |
 | `BROADCAST -> CONFIRMED` | Chain Tracker service identity only | Verified receipt, canonical block check, transaction hash match, and configured confirmation threshold |
-| `BROADCAST -> UNKNOWN` | Chain Tracker service identity or Gateway recovery logic | Reorg, provider disagreement, dropped/replaced transaction ambiguity, or unavailable chain evidence |
+| `BROADCAST -> UNKNOWN` | Chain Tracker service identity or Gateway recovery logic | Provider disagreement, dropped/replaced transaction ambiguity, or unavailable chain evidence |
+| `CONFIRMED -> REORGED` | Chain Tracker service identity only | Previously settled receipt/block is no longer canonical; append reversal and restore reservation atomically |
+| `REORGED -> CONFIRMED` | Chain Tracker service identity only | Same signed transaction re-included with a newly verified canonical receipt and confirmation threshold |
+| `REORGED -> UNKNOWN` | Chain Tracker service identity or Gateway recovery logic | Competing nonce consumption or unresolved chain evidence |
 | Exceptional `UNKNOWN` reconciliation | Explicitly authorized operator workflow | Independent evidence, reason, actor, before/after state, and audit record; never automatic re-signing |
 
 The Signer must not report `BROADCAST` or `CONFIRMED`. The Broadcaster must not report `SIGNED` or `CONFIRMED`. The Chain Tracker is the only component allowed to establish `CONFIRMED`; it must not rely solely on a Signer/Broadcaster callback. The owner may revoke only an `ACTIVE` authorization; after claim, revocation cannot promise to stop signing.
@@ -277,7 +284,9 @@ Expiry is checked using server-generated UTC timestamps, not an agent-provided c
 
 ### 7.4 Reservation accounting
 
-The Gateway reserves `maximum_debit_wei` when it creates an allowed authorization. Reservation accounting is separate from the authorization lifecycle: changing an authorization state must not implicitly release funds unless the rule below explicitly permits it. Reservation changes, lifecycle changes, and their audit events must be committed atomically.
+The Gateway reserves `maximum_debit_wei` when it creates an allowed authorization. A reservation is a policy-budget hold, not proof that the wallet has sufficient on-chain balance. Reservation accounting is separate from authorization lifecycle: changing an authorization state must not implicitly release funds unless this section explicitly permits it. Reservation-ledger changes, lifecycle changes, and their audit events must be committed atomically.
+
+**Budget-day rule:** every reservation is assigned to the UTC calendar day on which the authorization is created (`reservation_utc_day`). That day never changes, including when signing, broadcast, confirmation, settlement, or reorganization occurs on a later day. The daily limit is evaluated against the sum of active maximum reservations plus settled actual debits assigned to that same day. A later settlement corrects the original day's accounting; it does not move the debit into the settlement day or create additional budget in a later day. The daily limit is a policy spending limit, not a wallet-balance or available-funds calculation.
 
 | Authorization state | Reservation rule |
 |---|---|
@@ -286,31 +295,81 @@ The Gateway reserves `maximum_debit_wei` when it creates an allowed authorizatio
 | `SIGNED` | Hold the full `maximum_debit_wei` |
 | `BROADCAST` | Hold the full `maximum_debit_wei`; submission is not confirmation |
 | `UNKNOWN` | Hold the full `maximum_debit_wei` until explicit reconciliation |
+| `REORGED` | Restore and hold the full original `maximum_debit_wei`; freeze new spending for the affected wallet/policy until reconciled |
 | `REVOKED` | Release only because revocation won before claim |
 | `EXPIRED` | Release only because expiry occurred before claim |
-| `FAILED` | Release only with authenticated Signer evidence that the key facility was never invoked and no signed bytes exist |
-| `CONFIRMED` | Reconcile actual on-chain debit, then release the unused portion of the reservation |
+| `FAILED` | Release only with authenticated Signer evidence that the wallet-key facility was never invoked and no signed bytes exist |
+| `CONFIRMED` | Settle the verified actual debit against the original reservation day, then release only the unused remainder |
 
-For a confirmed Sepolia native ETH transaction, calculate actual debit from the verified receipt and transaction:
+For a confirmed Sepolia native ETH transaction, calculate actual debit from the verified transaction and receipt:
 
-- If the transaction succeeded: `value_wei + (gas_used * effective_gas_price_wei)`.
-- If the transaction reverted: `gas_used * effective_gas_price_wei`; the transferred `value_wei` is not debited on a reverted execution, but gas is still charged.
-- Do not estimate actual gas cost from the original gas limit or maximum fee when a verified receipt provides the actual values.
-- Ensure the receipt belongs to the expected transaction hash and chain, verify its block is canonical, and wait for the configured confirmation threshold before settlement.
+- If execution succeeded: `value_wei + (gas_used * effective_gas_price_wei)`.
+- If execution reverted: `gas_used * effective_gas_price_wei`; the transferred `value_wei` is not debited on a reverted execution, but gas is still charged.
+- Use the receipt's actual `gas_used` and `effective_gas_price`; do not estimate from the original gas limit or maximum fee.
+- Verify the receipt's chain, transaction hash, sender, nonce, and block hash against the approved transaction and canonical chain data. Verify the transaction is included in the referenced block and wait for the configured confirmation threshold.
+- Validate `gas_used <= gas_limit`, `effective_gas_price <= max_fee_per_gas`, and that the resulting actual debit does not exceed `maximum_debit_wei`. Any violation is an accounting/security incident: do not clamp values or release funds; freeze further spending for the affected wallet/policy pending investigation.
 
-The reservation ledger must record the original maximum, reconciled actual debit, released remainder, receipt/block reference, and settlement timestamp. The actual debit must not exceed the approved maximum debit; if it does, do not silently clamp the value or release the reservation—raise an accounting/security incident and freeze further spending for the affected wallet/policy pending investigation.
+The ledger must preserve the original maximum, actual debit, released remainder, `reservation_utc_day`, transaction hash, receipt/block reference, settlement timestamp, and a unique settlement identifier. Settlement must be idempotent: processing the same authorization and canonical receipt more than once must not double-charge or double-release. Corrections must be append-only reversal/adjustment entries linked to the original settlement; do not erase settlement history.
 
-A `BROADCAST` state alone never releases a reservation. If a transaction is dropped, replaced, or its status becomes uncertain, keep the reservation held. Release after `UNKNOWN` requires an explicit reconciliation procedure with evidence that the transaction cannot execute and that no signed bytes remain capable of broadcast. A timeout, missing transaction from one RPC provider, or operator assumption is insufficient. If a previously settled transaction is later found to have been reorganized out, freeze new spending for the affected wallet and require audited reconciliation before further authorization; do not automatically treat the old settlement as final or issue a replacement signature.
+A `BROADCAST` state alone never releases a reservation. A timeout, missing transaction from one RPC provider, or operator assumption is not evidence that a signed transaction can no longer execute. A reservation in `UNKNOWN` or `REORGED` may be released only through the explicit reconciliation procedure in Section 7.7, after nonce occupancy and any actual external debit have also been reconciled.
 
 ### 7.5 Nonce uniqueness and conflicts
 
-The current Gateway accepts a caller-provided nonce, so multiple active authorizations could otherwise be issued for the same wallet and nonce. Per-wallet serialization inside one Signer is necessary but is not sufficient if multiple agents or Signer processes can obtain permits concurrently.
+The Gateway must enforce atomic uniqueness for outstanding nonce claims keyed by `(chain_id, sender, nonce)`. This is a durable database invariant, not merely an application-level check or in-process mutex. The first implementation should use a dedicated nonce-occupancy table with a database `UNIQUE(chain_id, sender, nonce)` constraint and a foreign key/reference to the authorization. Occupancy rows are created, updated, and released in the same SQLite write transaction as the corresponding authorization and reservation changes.
 
-Before enabling a real Signer, the Gateway must enforce an atomic uniqueness rule for outstanding authorizations keyed by `(chain_id, sender, nonce)`. At most one authorization for a wallet nonce may remain in a state that can still lead to signing (`ACTIVE`, `CLAIMED`, or `UNKNOWN`); signed/broadcast transactions must also remain tracked as occupying that nonce until chain reconciliation establishes the outcome. This should be enforced in the authoritative store, not only by an in-process mutex.
+The occupancy record must distinguish at least: reserved-before-claim, claimed/signing-possible, signed/broadcast, confirmed-consumed, and unresolved/reorged. A row remains unique while the nonce may still be used by the approved signed transaction or while the outcome is uncertain.
 
-Immediately before invoking the wallet-key facility, the Signer must compare the approved nonce with the authoritative pending nonce and its durable wallet journal. If the approved nonce is stale, consumed, or conflicts with another known local operation **and no key invocation has occurred**, the Signer may report `FAILED`; the reservation can then be released under Section 7.4. It must never silently replace the nonce. If the key facility has been invoked and the result is uncertain, report `UNKNOWN` and retain the reservation. If the transaction was signed, preserve the nonce occupancy until the chain outcome is reconciled, even if the transaction later reverts (a mined reverted transaction still consumes its nonce).
+| Authorization state | Nonce rule |
+|---|---|
+| `ACTIVE` | Occupied; prevents another authorization for the same wallet nonce |
+| `CLAIMED` | Occupied |
+| `SIGNED` | Occupied; signed bytes may still be broadcast |
+| `BROADCAST` | Occupied |
+| `UNKNOWN` | Occupied until reconciliation |
+| `REORGED` | Occupied until the transaction is re-included or a competing canonical transaction consumes the nonce and is reconciled |
+| `CONFIRMED` | Mark consumed; retain the historical occupancy record so the nonce cannot be issued again |
+| `REVOKED` / `EXPIRED` | Release only if the transition wins while still `ACTIVE`, before claim |
+| `FAILED` | Release only with authenticated proof that the key facility was never invoked and no signed bytes exist |
 
-External wallets or applications using the same key can still race the Signer. Detect such conflicts and require reconciliation; do not assume exclusive wallet control.
+The unique constraint must serialize concurrent attempts from multiple agents or Signer processes. On conflict, the new authorization must fail closed and must not create a second reservation or authorization. Do not rely on querying the table and inserting later without a single `BEGIN IMMEDIATE` transaction and database constraint.
+
+Immediately before invoking the wallet-key facility, the Signer must compare the approved nonce with the configured authoritative Sepolia pending nonce and its durable wallet journal. If the approved nonce is stale, consumed, or conflicts with another known local operation, and no key invocation has occurred, it may report `FAILED`. It must never silently substitute a nonce. If the key facility has been invoked and the result is uncertain, report `UNKNOWN` and retain both reservation and nonce occupancy.
+
+A confirmed transaction consumes its nonce even if execution reverted. A reorg of that transaction does not make the nonce immediately reusable: the original signed transaction may become executable again, and a competing transaction may also have consumed the nonce. Keep the nonce occupied in `REORGED` until canonical chain evidence and the Signer's/Broadcaster's durable records establish which transaction, if any, consumed it. If an external application using the same wallet key consumes the nonce, reconcile that transaction and its debit; do not silently treat the AgentGuard authorization as a successful spend or release its reservation without accounting for the external transaction.
+
+Per-wallet serialization inside one Signer remains necessary, but it is not sufficient by itself because multiple agents, Signer processes, or external wallet applications can race. The Gateway's database constraint is the cross-process serialization boundary. Use one configured authoritative RPC endpoint per wallet in the first release; fail closed on unavailable or contradictory nonce evidence. Provider failover must not silently change nonce conclusions.
+
+### 7.6 Reorganization handling
+
+A receipt that has reached the configured confirmation threshold may later be removed from the canonical chain. The lifecycle must represent this explicitly rather than silently rewriting a prior settlement.
+
+- Add `REORGED` as a lifecycle state.
+- Only the Chain Tracker may transition `CONFIRMED -> REORGED`, based on a previously recorded receipt/block reference no longer being canonical and independently verified canonical-chain evidence.
+- On this transition, atomically freeze new spending for the affected wallet/policy, append a settlement-reversal entry linked to the original settlement, restore the full original `maximum_debit_wei` reservation to its original `reservation_utc_day`, and retain nonce occupancy. Do not delete or overwrite the original settlement record.
+- The reorganization event must record the old receipt/block hash, detection time, chain evidence/source, original settlement ID, reversal ID, actor, and reason.
+- If the same signed transaction is later re-included, the Chain Tracker may transition `REORGED -> CONFIRMED` only after independently verifying the new canonical receipt and confirmation threshold. Create a new settlement linked to the reorg event; do not mutate the old receipt record.
+- If a different canonical transaction consumes the nonce, or chain evidence remains ambiguous, transition `REORGED -> UNKNOWN` and follow Section 7.7. Reconcile the competing transaction's actual debit before releasing any hold.
+- Do not transition `REORGED` back to `ACTIVE`, `CLAIMED`, or `SIGNED`, and do not create a replacement signature automatically.
+
+The wallet/policy spending freeze remains in force while the reorg is unresolved. It may be lifted only by the explicit audited reconciliation workflow after nonce occupancy, reservation accounting, and canonical chain outcome are consistent. Confirmation thresholds reduce reorg risk; they do not make reorganization impossible.
+
+### 7.7 UNKNOWN and exceptional reconciliation
+
+`UNKNOWN` means the system cannot safely prove whether an external side effect occurred. It is not a timeout state and must never be cleared merely because time passed, one RPC provider does not show a transaction, or a process restarted.
+
+Reconciliation must be an explicit, authenticated, audited operator workflow. It must record the authorization and operation IDs, wallet/chain/nonce, permit and transaction digests, prior and resulting lifecycle state, reservation and nonce-ledger changes, evidence references, actor, timestamp, and reason. The operator workflow must not accept a caller-supplied assertion such as "not signed" as sufficient evidence.
+
+Evidence and outcomes:
+
+1. **Proven pre-signing failure:** a trusted Signer journal establishes that the key facility was never invoked, the durable attempt record is still in the pre-invocation state, and no signed bytes were produced or released. The Signer identity bound to the claim may report `FAILED`; release the reservation and nonce atomically. If the journal is missing, corrupt, or ambiguous, this condition is not met.
+2. **Signed transaction found:** verify its signature, sender, chain, nonce, and transaction digest against the permit. Restore/retain the full reservation and nonce occupancy, then resume only the broadcast/chain-reconciliation path for those exact bytes. Never request another signature.
+3. **Canonical transaction consumed the nonce:** independently identify the canonical transaction that consumed the wallet nonce, verify its receipt and actual debit, and account for that debit as an external/conflicting spend where applicable. Do not claim it was the AgentGuard-authorized transaction unless its hash and signed bytes match. Release or adjust the original hold only after the original signed transaction is provably no longer executable and the competing debit has been accounted for.
+4. **No transaction currently visible, but signing may have occurred:** this is insufficient to prove non-execution. Keep `UNKNOWN`, retain the full reservation and nonce occupancy, and keep the wallet/policy frozen as appropriate.
+5. **Evidence remains inconclusive:** retain `UNKNOWN`; no automatic state reset, reservation release, nonce release, or re-signing is permitted.
+
+If the Signer cannot prove that the key facility was never invoked, it cannot report `FAILED`. A hardware wallet or remote key facility may have produced a signature even if the calling process crashed before receiving it. Absence of signed bytes in the local journal is not proof that no signature exists.
+
+A reconciliation operator cannot manufacture a new authorization or alter the original permit. Any exceptional release must be based on independently verifiable evidence that the original transaction cannot execute, and must account for any competing transaction that consumed the nonce. Where such evidence cannot be obtained, the safe result is to keep the hold and require explicit wallet/policy recovery rather than guess.
 
 ## 8. Signer verification requirements
 
