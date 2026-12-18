@@ -159,13 +159,27 @@ def check_transaction(request: TransactionRequest, policy: Policy) -> Decision:
 
 
 
+def _canonical_decimal(value: Decimal) -> str:
+    """Encode a finite Decimal without context rounding or scale ambiguity."""
+    parts = value.as_tuple()
+    digits = list(parts.digits)
+    exponent = parts.exponent
+    if not any(digits):
+        return "0"
+    while len(digits) > 1 and digits[-1] == 0:
+        digits.pop()
+        exponent += 1
+    exact_value = Decimal((parts.sign, tuple(digits), exponent))
+    return format(exact_value, "f")
+
+
 def policy_fingerprint(policy: Policy) -> str:
     """Return a stable SHA-256 fingerprint for decision-relevant policy rules.
 
     The versioned domain separator prevents this digest from being confused
     with hashes used for other AgentGuard objects. Decimal values are encoded
-    as normalized fixed-point strings; recipients are already chain-normalized
-    by Policy and are sorted to make set iteration order irrelevant.
+    without context rounding; recipients are normalized by Policy and sorted
+    so set iteration order is irrelevant.
     """
     if not isinstance(policy, Policy):
         raise ValueError("policy must be a Policy.")
@@ -173,8 +187,8 @@ def policy_fingerprint(policy: Policy) -> str:
     canonical = {
         "allowed_recipients": sorted(policy.allowed_recipients),
         "chain_id": policy.chain_id,
-        "daily_limit": format(policy.daily_limit.normalize(), "f"),
-        "max_transaction": format(policy.max_transaction.normalize(), "f"),
+        "daily_limit": _canonical_decimal(policy.daily_limit),
+        "max_transaction": _canonical_decimal(policy.max_transaction),
     }
     payload = json.dumps(
         canonical,
@@ -182,8 +196,7 @@ def policy_fingerprint(policy: Policy) -> str:
         separators=(",", ":"),
         sort_keys=True,
     ).encode("utf-8")
-    return hashlib.sha256(b"agentguard.policy-rules.v1\\x00" + payload).hexdigest()
-
+    return hashlib.sha256(b"agentguard.policy-rules.v1\x00" + payload).hexdigest()
 
 def _deny(reason_code: DecisionReason, reason: str) -> Decision:
     return Decision(False, reason_code, reason)
