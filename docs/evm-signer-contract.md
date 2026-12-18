@@ -1,7 +1,7 @@
 # RFC: EVM Gateway ↔ External Signer Contract
 
 - **Status:** Proposed — local MVP decisions recorded; Claim v1 contract documented; awaiting review
-- **Version:** 0.6
+- **Version:** 0.7
 - **Scope:** Sepolia native ETH transfers only
 - **Related implementation:** `docs/evm-gateway-integration.md`, `src/agentguard/authorization/evm.py`
 - **Decision required:** Review this contract before implementing signer lifecycle or signing code
@@ -12,7 +12,7 @@ This RFC defines a future boundary between the AgentGuard EVM Gateway and a sepa
 
 **AgentGuard must never receive, store, or manage a user's wallet private key.** The user controls the Signer and its wallet keys. AgentGuard evaluates policy and issues a narrowly scoped authorization for one immutable transaction. The Signer independently verifies that authorization and signs only the exact approved transaction. A separate Broadcaster submits signed bytes.
 
-This document is a design proposal. It does not claim that a Signer, permit format, claim endpoint, cryptographic permit signature, or broadcast flow currently exists. Authorization expiry and policy version/hash persistence are implemented in the Gateway; Signer authentication, Claim execution, permit signing, and policy-change invalidation are not.
+This document is a design proposal. Authorization expiry, policy revision snapshots, and the internal storage-level Claim primitive are implemented. The authenticated Signer boundary, Claim IPC/API, permit format and signing, permit retrieval, and policy-change invalidation are not implemented.
 
 ## 2. Current implementation vs. proposed contract
 
@@ -22,17 +22,20 @@ This document is a design proposal. It does not claim that a Signer, permit form
 - The Gateway authenticates the agent token, applies the EVM Policy Engine, and atomically stores the operation, maximum-debit reservation, audit event, and allowed authorization binding.
 - The authorization binding stores the full canonical transaction snapshot, including `from_address`; the EIP-1559 signing digest itself does **not** include the sender.
 - The owner can revoke an active authorization. Revocation, reservation release, operation timestamp update, and audit event are committed in one SQLite write transaction.
-- Operation inspection exposes the authorization state as `ACTIVE`, `REVOKED`, or `NOT_ISSUED`.
+- The internal `SQLitePolicyStore.claim_evm_authorization()` storage primitive atomically records `claimed_at`, `claim_id`, and `claimed_by`, appends `EVM_AUTHORIZATION_CLAIMED`, and retains the reservation.
+- EVM authorizations persist the policy version/hash snapshot used at issuance; the storage-level Claim rejects a mismatched current policy revision.
+- Operation inspection exposes `ACTIVE`, `CLAIMED`, `REVOKED`, `EXPIRED`, or `NOT_ISSUED` authorization status.
 - EVM operations are not placed in the generic execution queue.
 
 ### Not implemented today
 
-- External Signer authentication or API.
-- A cryptographically signed permit.
-- Reservation settlement/release across the full authorization lifecycle.
-- One-time claim/consumption.
+- Authentication of a Signer identity or verification of a permit audience.
+- A protected local IPC channel or Signer API.
+- A cryptographically signed permit or permit retrieval.
+- The complete authenticated Claim protocol that returns the exact stored permit.
 - Policy-change invalidation of outstanding authorizations.
-- Signer-side durable idempotency.
+- Reservation settlement/release across the full authorization lifecycle.
+- Signer-side durable idempotency and recovery journal.
 - Wallet ownership verification, live nonce checks, or signing.
 - Broadcasting, receipt tracking, or finality checks.
 
@@ -178,20 +181,20 @@ The following credentials are not interchangeable:
 
 ### 6.2 Fetch and claim authorization
 
-**Implementation status:** Claim is not implemented. The database currently has `claimed_at`, but no Claim operation, `claim_id`, `claimed_by`, Signer identity, or Claim endpoint/IPC. The following is the normative Claim v1 contract for a future implementation.
+**Implementation status after PR #91:** the storage-level Claim primitive is implemented, but the complete Signer Claim protocol is not. `SQLitePolicyStore.claim_evm_authorization()` atomically persists claim identity and timestamp, checks the stored policy revision/hash against the current policy fingerprint, records the audit event, and preserves the reservation. It accepts `signer_id` as a trusted internal argument; it does not authenticate that identity, verify a permit audience, expose an HTTP/IPC endpoint, or return a signed permit. Only a future authenticated IPC adapter may call it with an identity derived from OS peer credentials.
 
 The Signer requests a claim using `authorization_id`, a cryptographically random `claim_id` generated once and durably recorded by the Signer before the first claim request, and its authenticated installation identity. The same `claim_id` must be reused for every retry of that logical claim.
 
-The Gateway must, in one SQLite `BEGIN IMMEDIATE` transaction:
+The complete Gateway ↔ Signer operation must use one SQLite `BEGIN IMMEDIATE` transaction:
 
-1. Authenticate and authorize the Signer identity for this installation.
+1. Authenticate and authorize the Signer identity for this installation. **Not implemented:** this must be supplied by the future IPC adapter.
 2. Load the authorization and its operation/policy context.
-3. Verify that the authorization is `ACTIVE`, not revoked, and not expired.
-4. Verify that the permit audience matches this Signer.
-5. Verify that the policy revision/hash is still current.
-6. Atomically transition `ACTIVE -> CLAIMED`, recording the Signer identity, `claim_id`, and claim timestamp.
-7. Append the corresponding audit event.
-8. Commit before returning the exact stored signed permit and canonical transaction snapshot.
+3. Verify that the authorization is `ACTIVE`, not revoked, and not expired. **Implemented by the storage primitive.**
+4. Verify that the permit audience matches this Signer. **Not implemented:** no permit audience exists yet.
+5. Verify that the policy revision/hash is still current. **The storage primitive compares the persisted issuance snapshot with the current policy fingerprint.**
+6. Atomically transition `ACTIVE -> CLAIMED`, recording the Signer identity, `claim_id`, and claim timestamp. **Implemented by the storage primitive.**
+7. Append the corresponding audit event. **Implemented by the storage primitive.**
+8. Commit before returning the exact stored signed permit and canonical transaction snapshot. **Not implemented:** no signed permit is currently issued or returned.
 
 Claim idempotency rules are strict:
 - Same authorization + same authenticated Signer + same `claim_id`: return the same persisted claim result and byte-identical permit. This recovers a lost claim response and does not create a new claim.
@@ -205,9 +208,24 @@ The claim operation is the single serialization point for claim-vs-revoke. A sep
 
 #### Claim v1 persistence and transaction requirements
 
-Add nullable `claim_id` and `claimed_by` columns to `evm_authorizations`; retain the existing `claimed_at` column. Enforce the invariant that all three fields are either NULL (unclaimed) or populated (claimed). Add a unique constraint/index for non-NULL `claim_id` values. `claimed_by` must come from the authenticated IPC peer identity and must never be trusted from request JSON.
+**Implemented by PR #91:**
 
-The Gateway must use `BEGIN IMMEDIATE` for Claim and perform validation, conditional state transition, and audit insertion in one transaction. The conditional update must require `claimed_at IS NULL`, `revoked_at IS NULL`, and `expired_at IS NULL`; exactly one row must be updated. Any validation or audit failure rolls back the entire operation. If the authorization is already due for expiry, expiry and reservation release must be committed atomically before returning `EXPIRED`; a failed Claim must not leave a due reservation active indefinitely.
+- Nullable `claim_id` and `claimed_by` columns were added; `claimed_at` is retained.
+- A database invariant enforces all three claim fields as either NULL or populated. Once claimed, the claim identity fields cannot be changed.
+- A partial unique index makes non-NULL `claim_id` values globally unique.
+- Authorization rows persist the policy version/hash captured at issuance. Existing rows are backfilled during the atomic migration.
+- The storage primitive uses `BEGIN IMMEDIATE`, validates lifecycle and policy revision, performs a conditional one-row update, and appends the audit event in the same transaction.
+- If an authorization is due for expiry, expiry and reservation release are committed atomically before Claim returns `EXPIRED`.
+- Audit failure rolls back the Claim and leaves the reservation held.
+- Same authorization + same Signer ID + same `claim_id` is idempotent; different claim IDs or Signer IDs conflict.
+- A claimed authorization retains its full reservation and cannot be expired or revoked.
+
+**Still required before Signer integration:**
+
+- The future IPC adapter must authenticate the peer and supply the verified Signer identity. The storage method does not authenticate `signer_id`.
+- The future permit must bind an audience to the intended Signer; audience verification is not yet possible.
+- No public HTTP Claim endpoint or local IPC endpoint is exposed.
+- The storage primitive returns the persisted claim metadata only; it does not return a signed permit or transaction payload.
 
 Claim idempotency is scoped to the authorization: the same authenticated Signer and same `claim_id` return the existing persisted claim result without another audit event; the same Signer with a different `claim_id`, or any different Signer, receives a conflict. No takeover or reset to ACTIVE is permitted. The successful Claim retains the full reservation. Expiry and owner revocation must not release it after Claim.
 
@@ -514,7 +532,7 @@ No automatic fallback may bypass the Gateway or policy checks. No generic worker
 The recommended sequence is:
 
 1. **Review and accept this RFC.** The first-release architecture decisions are recorded in Section 16; do not implement until the remaining gates are reviewed.
-2. **Claim v1 storage and lifecycle.** Add `claim_id`/`claimed_by`, an atomic Claim primitive, idempotency rules, audit event, and Claim/revoke/expiry race tests. Expiry and policy version/hash persistence already exist; policy-change invalidation and Claim-time policy checks remain to be implemented.
+2. **Claim v1 storage and lifecycle — storage stage implemented in PR #91.** The migration, policy revision snapshot, atomic Claim primitive, idempotency rules, audit event, and Claim/revoke/expiry tests are in place. Authenticated IPC, permit audience validation, policy-change invalidation, and permit retrieval remain.
 3. **Authorization accounting.** Add reservation settlement/release rules, nonce uniqueness, and reconciliation without real keys.
 4. **Signed permit envelope.** Define canonical encoding, key storage/rotation, and cross-language test vectors.
 5. **Mock Signer.** Verify permits and lifecycle behavior without wallet keys or real signing.
@@ -543,8 +561,9 @@ Each stage should be a small, independently reviewed change. Do not implement a 
 - Define JCS/Ed25519 test vectors and strict parser behavior.
 - Add atomic wallet/nonce uniqueness in the Gateway store and define reconciliation for externally consumed or replaced nonces.
 - Implement reservation settlement from verified receipts, including reverted transactions and reorg handling; retain reservations for unresolved `UNKNOWN` outcomes.
-- Implement policy-change invalidation and atomic Claim-time policy version/hash validation before any Signer integration.
-- Add the `claim_id`/`claimed_by` schema migration and atomic Claim storage primitive, including idempotent retries, audit rollback, and Claim/revoke/expiry concurrency tests.
+- Implement policy-change invalidation for outstanding unclaimed authorizations; Claim-time policy version/hash comparison is implemented, but policy updates and invalidation are not.
+- Define and verify permit audience binding to the authenticated Signer identity.
 - Implement platform-specific IPC authentication (Unix peer credentials and Windows named-pipe security) before exposing Claim to a Signer.
+- Add an authenticated Claim adapter that returns the exact persisted signed permit after the storage transaction commits.
 
 These are implementation gates, not permission to make silent assumptions. The RFC remains **Proposed** until reviewed and accepted.
