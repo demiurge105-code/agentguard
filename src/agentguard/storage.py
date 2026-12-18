@@ -1417,6 +1417,7 @@ class SQLitePolicyStore:
             if not stored_hash or not hmac.compare_digest(stored_hash, supplied_hash):
                 connection.commit()
                 return None
+            policy = self._policy(policy_row)
 
             previous = connection.execute(
                 """SELECT operations.*, reservations.reservation_status AS reservation_status,
