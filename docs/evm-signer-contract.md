@@ -1,7 +1,7 @@
 # RFC: EVM Gateway ↔ External Signer Contract
 
-- **Status:** Proposed — local MVP decisions recorded; awaiting review
-- **Version:** 0.5
+- **Status:** Proposed — local MVP decisions recorded; Claim v1 contract documented; awaiting review
+- **Version:** 0.6
 - **Scope:** Sepolia native ETH transfers only
 - **Related implementation:** `docs/evm-gateway-integration.md`, `src/agentguard/authorization/evm.py`
 - **Decision required:** Review this contract before implementing signer lifecycle or signing code
@@ -12,7 +12,7 @@ This RFC defines a future boundary between the AgentGuard EVM Gateway and a sepa
 
 **AgentGuard must never receive, store, or manage a user's wallet private key.** The user controls the Signer and its wallet keys. AgentGuard evaluates policy and issues a narrowly scoped authorization for one immutable transaction. The Signer independently verifies that authorization and signs only the exact approved transaction. A separate Broadcaster submits signed bytes.
 
-This document is a design proposal. It does not claim that a Signer, permit format, expiry, claim endpoint, cryptographic permit signature, or broadcast flow currently exists.
+This document is a design proposal. It does not claim that a Signer, permit format, claim endpoint, cryptographic permit signature, or broadcast flow currently exists. Authorization expiry and policy version/hash persistence are implemented in the Gateway; Signer authentication, Claim execution, permit signing, and policy-change invalidation are not.
 
 ## 2. Current implementation vs. proposed contract
 
@@ -29,15 +29,14 @@ This document is a design proposal. It does not claim that a Signer, permit form
 
 - External Signer authentication or API.
 - A cryptographically signed permit.
-- Authorization expiry.
 - Reservation settlement/release across the full authorization lifecycle.
 - One-time claim/consumption.
-- Policy versioning or policy-change invalidation.
+- Policy-change invalidation of outstanding authorizations.
 - Signer-side durable idempotency.
 - Wallet ownership verification, live nonce checks, or signing.
 - Broadcasting, receipt tracking, or finality checks.
 
-The current `EVMAuthorizationBinding` is an application data model, not a signed permit and not a signer-ready capability.
+The current `EVMAuthorizationBinding` is an application data model, not a signed permit and not a signer-ready capability. The authorization row currently persists `expires_at`, `expired_at`, and `claimed_at`; `claimed_at` is only a lifecycle guard and is not a functioning Claim implementation. The proposed `claim_id` and `claimed_by` fields do not exist yet.
 
 ## 3. Goals and non-goals
 
@@ -179,6 +178,8 @@ The following credentials are not interchangeable:
 
 ### 6.2 Fetch and claim authorization
 
+**Implementation status:** Claim is not implemented. The database currently has `claimed_at`, but no Claim operation, `claim_id`, `claimed_by`, Signer identity, or Claim endpoint/IPC. The following is the normative Claim v1 contract for a future implementation.
+
 The Signer requests a claim using `authorization_id`, a cryptographically random `claim_id` generated once and durably recorded by the Signer before the first claim request, and its authenticated installation identity. The same `claim_id` must be reused for every retry of that logical claim.
 
 The Gateway must, in one SQLite `BEGIN IMMEDIATE` transaction:
@@ -201,6 +202,18 @@ Claim idempotency rules are strict:
 If any initial check fails, no claim is created and no permit is returned. The Signer must durably store `claim_id` and its local claim state before sending the request. If the response is lost, it may retry with the same `claim_id`. If the Signer later cannot determine whether it invoked the wallet key facility, its local state becomes `UNKNOWN` and it must not sign again even though the Gateway can return the same claim response.
 
 The claim operation is the single serialization point for claim-vs-revoke. A separate read followed by a later claim is unsafe because it creates a time-of-check/time-of-use race.
+
+#### Claim v1 persistence and transaction requirements
+
+Add nullable `claim_id` and `claimed_by` columns to `evm_authorizations`; retain the existing `claimed_at` column. Enforce the invariant that all three fields are either NULL (unclaimed) or populated (claimed). Add a unique constraint/index for non-NULL `claim_id` values. `claimed_by` must come from the authenticated IPC peer identity and must never be trusted from request JSON.
+
+The Gateway must use `BEGIN IMMEDIATE` for Claim and perform validation, conditional state transition, and audit insertion in one transaction. The conditional update must require `claimed_at IS NULL`, `revoked_at IS NULL`, and `expired_at IS NULL`; exactly one row must be updated. Any validation or audit failure rolls back the entire operation. If the authorization is already due for expiry, expiry and reservation release must be committed atomically before returning `EXPIRED`; a failed Claim must not leave a due reservation active indefinitely.
+
+Claim idempotency is scoped to the authorization: the same authenticated Signer and same `claim_id` return the existing persisted claim result without another audit event; the same Signer with a different `claim_id`, or any different Signer, receives a conflict. No takeover or reset to ACTIVE is permitted. The successful Claim retains the full reservation. Expiry and owner revocation must not release it after Claim.
+
+Append `EVM_AUTHORIZATION_CLAIMED` to the operation audit history in the same transaction, with actor type `signer`, authenticated Signer ID, authorization/operation IDs, claim ID, and server timestamp. Do not include credentials or secrets.
+
+A crash after the Claim commit leaves the authorization CLAIMED. The Gateway must not automatically clear the claim or release its reservation: the Signer may have invoked the wallet-key facility. Recovery is an explicit, audited reconciliation workflow, not a TTL reset.
 
 ### 6.3 Status updates
 
@@ -280,7 +293,9 @@ Once claim succeeds, the Signer may already be about to use the wallet key. A la
 
 ### 7.3 Expiry
 
-Expiry is checked using server-generated UTC timestamps, not an agent-provided clock. For the first release, use a **5-minute default TTL** and a **15-minute maximum TTL**. These are conservative starting defaults, not cryptographic guarantees; keep them configurable only within the enforced bound. Expiry prevents a new claim after `expires_at`. It does not cancel an authorization already in `CLAIMED`, and it cannot invalidate a signature that already exists.
+**Implemented today:** the Gateway assigns a fixed 5-minute TTL using server-side UTC time. The expiry migration backfills legacy authorizations from their original `created_at` without renewing the deadline on restart. `expire_evm_authorizations()` expires due, unclaimed, unrevoked authorizations atomically, releases their `RESERVED` daily reservation, updates the operation timestamp, and appends an audit event. New EVM operation creation also performs lazy expiry inside its write transaction. There is no background scheduler, configurable TTL, or implemented 15-minute maximum.
+
+The existing `claimed_at` guard prevents expiry and revocation from acting on a claimed row, but there is not yet a real Claim operation that sets it. Under the proposed contract, expiry must prevent a new Claim at or after `expires_at`; it must not cancel an authorization already claimed or invalidate a signature that may already exist.
 
 ### 7.4 Reservation accounting
 
@@ -453,9 +468,9 @@ Threats and expected handling:
 
 ## 12. Policy versioning and invalidation
 
-The current policy model has no explicit revision field and no policy-update endpoint in the inspected implementation. This must be addressed before Signer integration.
+The current policy store already persists a monotonic `policy_version` and a canonical `policy_hash` fingerprint for policy rules. This is implemented policy metadata, not proof that the full Signer invalidation contract exists.
 
-The future policy model should have a monotonic `policy_version` and a canonical `policy_hash` covering every rule relevant to the decision, including limits, chain, and recipient allowlist.
+Still required before Signer integration: define and implement how policy changes invalidate outstanding unclaimed authorizations, and verify the stored policy version/hash atomically at Claim time. The Claim implementation must bind the authorization to the exact policy revision used for the original decision. Do not imply that policy-change invalidation or Claim-time enforcement is already implemented.
 
 When a policy changes:
 - increment its version;
@@ -499,8 +514,8 @@ No automatic fallback may bypass the Gateway or policy checks. No generic worker
 The recommended sequence is:
 
 1. **Review and accept this RFC.** The first-release architecture decisions are recorded in Section 16; do not implement until the remaining gates are reviewed.
-2. **Policy revision and invalidation.** Add explicit versioning before any signer consumes permits.
-3. **Authorization lifecycle and accounting.** Add expiry, actor-restricted atomic transitions, reservation settlement/release rules, nonce uniqueness, and claim/revoke race tests without real keys.
+2. **Claim v1 storage and lifecycle.** Add `claim_id`/`claimed_by`, an atomic Claim primitive, idempotency rules, audit event, and Claim/revoke/expiry race tests. Expiry and policy version/hash persistence already exist; policy-change invalidation and Claim-time policy checks remain to be implemented.
+3. **Authorization accounting.** Add reservation settlement/release rules, nonce uniqueness, and reconciliation without real keys.
 4. **Signed permit envelope.** Define canonical encoding, key storage/rotation, and cross-language test vectors.
 5. **Mock Signer.** Verify permits and lifecycle behavior without wallet keys or real signing.
 6. **User-controlled Sepolia Signer.** Add wallet binding, nonce coordination, signing journal, and sender recovery.
@@ -528,6 +543,8 @@ Each stage should be a small, independently reviewed change. Do not implement a 
 - Define JCS/Ed25519 test vectors and strict parser behavior.
 - Add atomic wallet/nonce uniqueness in the Gateway store and define reconciliation for externally consumed or replaced nonces.
 - Implement reservation settlement from verified receipts, including reverted transactions and reorg handling; retain reservations for unresolved `UNKNOWN` outcomes.
-- Add policy versioning before any Signer integration.
+- Implement policy-change invalidation and atomic Claim-time policy version/hash validation before any Signer integration.
+- Add the `claim_id`/`claimed_by` schema migration and atomic Claim storage primitive, including idempotent retries, audit rollback, and Claim/revoke/expiry concurrency tests.
+- Implement platform-specific IPC authentication (Unix peer credentials and Windows named-pipe security) before exposing Claim to a Signer.
 
 These are implementation gates, not permission to make silent assumptions. The RFC remains **Proposed** until reviewed and accepted.
