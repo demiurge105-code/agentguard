@@ -169,6 +169,9 @@ class SQLitePolicyStore:
                         "UPDATE policies SET policy_hash = ? WHERE policy_id = ? AND policy_hash IS NULL",
                         (policy_fingerprint(legacy_policy), legacy_row["policy_id"]),
                     )
+                # Commit this migration unit before the later job-table migration,
+                # which opens its own explicit BEGIN IMMEDIATE transaction.
+                connection.commit()
 
                 connection.execute(
                     """CREATE TABLE IF NOT EXISTS daily_reservations (
