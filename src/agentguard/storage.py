@@ -212,6 +212,10 @@ class SQLitePolicyStore:
                         FOREIGN KEY (policy_id) REFERENCES policies(policy_id)
                     )"""
                 )
+                # Keep EVM authorization schema changes and timestamp backfill in
+                # one explicit transaction. SQLite DDL must roll back together
+                # with the data migration when a legacy timestamp is invalid.
+                connection.execute("BEGIN IMMEDIATE")
                 connection.execute(
                     """CREATE TABLE IF NOT EXISTS evm_authorizations (
                         operation_id TEXT PRIMARY KEY,
@@ -295,6 +299,8 @@ class SQLitePolicyStore:
                     """CREATE INDEX IF NOT EXISTS idx_evm_authorizations_expiry
                     ON evm_authorizations(expires_at, expired_at, revoked_at, claimed_at)"""
                 )
+                connection.commit()
+
                 connection.execute(
                     """CREATE INDEX IF NOT EXISTS idx_gateway_operations_status
                     ON gateway_operations(status, updated_at)"""
