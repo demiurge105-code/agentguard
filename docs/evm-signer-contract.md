@@ -167,6 +167,8 @@ Exact routes and wire schemas are implementation decisions for a later PR. The l
 
 The Signer uses a dedicated installation identity. The Gateway must authenticate the local peer using the strongest practical OS-supported peer-credential mechanism and verify that the identity is authorized for this AgentGuard installation. Agent tokens and owner/admin tokens are not acceptable Signer credentials. Do not fall back to unauthenticated localhost HTTP: loopback is not an identity boundary.
 
+This IPC boundary primarily protects against other OS users and accidental network exposure. It does **not** isolate mutually untrusted processes running as the same OS user: malware or another process with equivalent user privileges may be able to access the IPC endpoint or invoke the OS secret store. The local MVP must state this limitation clearly; stronger process isolation requires a separate OS account, sandbox, or hardware-backed user-confirmed signing boundary.
+
 Remote Signer deployments are out of scope for the first release. If introduced later, use mTLS or an equivalent short-lived workload identity with explicit audience, rotation, and revocation; do not simply expose the local IPC endpoint remotely.
 
 The following credentials are not interchangeable:
