@@ -12,6 +12,14 @@ import sys
 _PIPE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _SID_RE = re.compile(r"^S-1-(?:[0-9]+-){1,14}[0-9]+$")
 
+# Pipe-specific rights: FILE_READ_DATA | FILE_WRITE_DATA | READ_CONTROL |
+# SYNCHRONIZE. Deliberately omit FILE_CREATE_PIPE_INSTANCE, WRITE_DAC,
+# WRITE_OWNER, and DELETE from the client/owner access mask.
+_PIPE_CLIENT_ACCESS = "0x00120003"
+# The Gateway process also needs FILE_CREATE_PIPE_INSTANCE to create the
+# server endpoint. This right is never granted to a distinct owner/client SID.
+_PIPE_SERVER_ACCESS = "0x00120007"
+
 
 class WindowsPipeConfigurationError(ValueError):
     """Raised when the local Named Pipe configuration is invalid."""
@@ -57,18 +65,29 @@ def _validated_sids(
 
 
 def _security_attributes(owner_sid: str, gateway_service_sid: str | None):
-    """Build non-inheritable SECURITY_ATTRIBUTES with an explicit allowlist DACL."""
+    """Build a non-inheritable DACL with separate client and server rights."""
     if sys.platform != "win32":
         raise OSError("Windows Named Pipes are available only on Windows.")
 
     import win32security
 
     sids = _validated_sids(owner_sid, gateway_service_sid)
-    # Grant only the explicitly configured principals. No inherited/default
-    # DACL, Everyone, Users, Authenticated Users, or anonymous ACE is present.
-    sddl = "D:" + "".join(f"(A;;GA;;;{sid})" for sid in sids)
+    if gateway_service_sid is None:
+        # In a same-user local deployment, the owner is also the Gateway
+        # process identity and therefore needs the server-instance right.
+        aces = f"(A;;{_PIPE_SERVER_ACCESS};;;{owner_sid})"
+    else:
+        # The interactive owner can connect, but cannot create a competing
+        # server instance or modify the pipe's security descriptor.
+        aces = (
+            f"(A;;{_PIPE_CLIENT_ACCESS};;;{owner_sid})"
+            f"(A;;{_PIPE_SERVER_ACCESS};;;{gateway_service_sid})"
+        )
+
+    # No inherited/default DACL and no broad Everyone, Users,
+    # Authenticated Users, or Anonymous ACE.
     descriptor = win32security.ConvertStringSecurityDescriptorToSecurityDescriptor(
-        sddl, win32security.SDDL_REVISION_1
+        "D:" + aces, win32security.SDDL_REVISION_1
     )
     attributes = win32security.SECURITY_ATTRIBUTES()
     attributes.SECURITY_DESCRIPTOR = descriptor
