@@ -1,0 +1,533 @@
+# RFC: EVM Gateway ↔ External Signer Contract
+
+- **Status:** Proposed — local MVP decisions recorded; awaiting review
+- **Version:** 0.5
+- **Scope:** Sepolia native ETH transfers only
+- **Related implementation:** `docs/evm-gateway-integration.md`, `src/agentguard/authorization/evm.py`
+- **Decision required:** Review this contract before implementing signer lifecycle or signing code
+
+## 1. Summary
+
+This RFC defines a future boundary between the AgentGuard EVM Gateway and a separate, user-controlled EVM Signer.
+
+**AgentGuard must never receive, store, or manage a user's wallet private key.** The user controls the Signer and its wallet keys. AgentGuard evaluates policy and issues a narrowly scoped authorization for one immutable transaction. The Signer independently verifies that authorization and signs only the exact approved transaction. A separate Broadcaster submits signed bytes.
+
+This document is a design proposal. It does not claim that a Signer, permit format, expiry, claim endpoint, cryptographic permit signature, or broadcast flow currently exists.
+
+## 2. Current implementation vs. proposed contract
+
+### Implemented today
+
+- `POST /gateway/evm/operations` accepts a Sepolia native ETH transaction proposal.
+- The Gateway authenticates the agent token, applies the EVM Policy Engine, and atomically stores the operation, maximum-debit reservation, audit event, and allowed authorization binding.
+- The authorization binding stores the full canonical transaction snapshot, including `from_address`; the EIP-1559 signing digest itself does **not** include the sender.
+- The owner can revoke an active authorization. Revocation, reservation release, operation timestamp update, and audit event are committed in one SQLite write transaction.
+- Operation inspection exposes the authorization state as `ACTIVE`, `REVOKED`, or `NOT_ISSUED`.
+- EVM operations are not placed in the generic execution queue.
+
+### Not implemented today
+
+- External Signer authentication or API.
+- A cryptographically signed permit.
+- Authorization expiry.
+- Reservation settlement/release across the full authorization lifecycle.
+- One-time claim/consumption.
+- Policy versioning or policy-change invalidation.
+- Signer-side durable idempotency.
+- Wallet ownership verification, live nonce checks, or signing.
+- Broadcasting, receipt tracking, or finality checks.
+
+The current `EVMAuthorizationBinding` is an application data model, not a signed permit and not a signer-ready capability.
+
+## 3. Goals and non-goals
+
+### Goals
+
+1. Keep wallet private keys outside AgentGuard.
+2. Bind approval to one exact transaction, one policy revision, one chain, one sender, and one validity window.
+3. Ensure the Signer cannot substitute transaction fields supplied by an agent.
+4. Make claim and revocation mutually exclusive at one authoritative atomic boundary.
+5. Prevent automatic duplicate signing after an ambiguous failure.
+6. Keep signing and broadcasting separate.
+7. Preserve an auditable history of authorization and lifecycle transitions.
+
+### Initial non-goals
+
+- Mainnet.
+- ERC-20 transfers, contract calls, arbitrary calldata, or non-empty access lists.
+- AgentGuard wallet custody, wallet creation, key import, or key recovery.
+- AgentGuard signing or broadcasting transactions.
+- A guarantee against an attacker who controls the AgentGuard host, process, permit-signing key, or authoritative database.
+- Cross-chain support or a general-purpose transaction execution framework.
+
+The initial implementation remains restricted to Ethereum Sepolia native ETH transfers.
+
+## 4. Roles and trust boundaries
+
+### AI Agent
+
+- Proposes a transaction to the Gateway.
+- Holds only its scoped AgentGuard agent token.
+- Never receives wallet private keys or Signer credentials.
+- Cannot provide a replacement transaction to the Signer after approval.
+
+### AgentGuard Gateway
+
+- Authenticates the agent and evaluates the configured policy.
+- Creates the immutable authorization snapshot and reserves the maximum debit.
+- Issues a signed authorization permit after an allowed decision.
+- Exposes authenticated authorization inspection and an atomic claim operation to the Signer.
+- Serializes claim, expiry, and revocation transitions through the authoritative store.
+- Does not sign the Ethereum transaction.
+
+### Permit issuer key
+
+A dedicated AgentGuard key may sign authorization permits. It is **not** a wallet key and must never be reused for Ethereum transaction signing.
+
+The private permit-issuer key must not be stored in the SQLite database beside the records it protects. For the local first release, generate a separate Ed25519 installation key and store it in the operating system's protected credential/secret store (for example, Windows Credential Manager/DPAPI-backed storage, macOS Keychain, or a Linux secret service where available). Do not write the private key to SQLite, a plaintext config file, repository, or logs. If a supported OS secret store is unavailable or locked, fail closed rather than silently falling back to plaintext storage. The Signer pins the corresponding public key and accepted `key_id` for that installation.
+
+Key backup, recovery, and rotation must be explicit. Losing the issuer key may make existing permits unverifiable; key rotation must retain old public keys for verification of still-valid permits while preventing new issuance under retired keys. A future hosted deployment may use a KMS/HSM, but that is not part of the local MVP.
+
+### External Signer
+
+- Is installed, operated, and controlled by the user.
+- Holds or accesses the user's wallet private key in a local secure keystore, hardware wallet, or other user-controlled signing facility.
+- Authenticates to the Gateway using a dedicated service identity, not the agent token or owner/admin token.
+- Retrieves the canonical permit and transaction from the Gateway by authorization ID.
+- Verifies the permit, wallet binding, chain, nonce, and exact transaction before signing.
+- Persists its own claim/signing journal and never silently signs again after an uncertain result.
+- Does not accept arbitrary transaction bytes or replacement fields from the AI Agent.
+
+### Broadcaster
+
+- Receives only a signed raw transaction from the Signer through a separately authenticated interface.
+- Submits those exact signed bytes to the configured Sepolia RPC provider.
+- Does not possess wallet private keys and cannot alter the signed transaction.
+- Tracks broadcast outcomes independently from authorization and signing.
+
+### Trust model
+
+The Gateway is the authority for policy decisions and authorization lifecycle. The Signer is the authority for wallet-key use and signature creation. The Broadcaster is responsible only for transport of already-signed bytes.
+
+A signed permit proves that the permit issuer approved a specific snapshot. It does not, by itself, prove that the authorization is still active or unconsumed. The Signer must perform an online atomic claim with the Gateway before signing.
+
+## 5. Proposed authorization permit
+
+The permit is a signed, short-lived, single-transaction capability. For the first local Signer release, the Gateway must persist the signed permit and make the authorization `ACTIVE` in the **same SQLite transaction** that commits the operation, reservation, audit event, and authorization binding. The Gateway must never commit an `ACTIVE` authorization without its exact signed permit durably stored.
+
+For this local MVP, permit signing uses a local Ed25519 installation key and is expected to be a short, bounded operation. The Gateway may prepare and sign the permit while constructing the write transaction, then insert the exact signed bytes before commit. If signing or persistence fails, the transaction rolls back and no active authorization is created. If the process crashes before commit, no active authorization exists; if it crashes after commit but before replying, an idempotent retry returns the same stored permit. Do not perform remote KMS/HSM calls inside the SQLite write transaction. If remote signing is introduced later, replace this with an explicit durable issuance workflow (for example `PENDING_ISSUANCE` plus an outbox); do not create an `ACTIVE` authorization first and sign it asynchronously.
+
+The permit should contain at least:
+
+| Field | Meaning |
+|---|---|
+| `permit_version` | Permit schema version |
+| `issuer` | Stable AgentGuard installation/issuer identifier |
+| `audience` | Intended Signer identity or installation |
+| `key_id` | Permit-issuer public key identifier |
+| `authorization_id` | Unique authorization identifier |
+| `operation_id` | Gateway operation UUID |
+| `policy_id` | Policy UUID |
+| `policy_version` | Monotonic policy revision |
+| `policy_hash` | Hash of the canonical policy snapshot used for evaluation |
+| `issued_at` | Server-generated UTC issue time |
+| `expires_at` | Server-generated UTC expiry time |
+| `jti` | Unique permit identifier for replay detection |
+| `chain_id` | Sepolia chain ID |
+| `sender` | Expected wallet address |
+| `transaction` | Complete canonical transaction fields |
+| `tx_digest` | EIP-1559 unsigned signing digest |
+| `maximum_gas_cost_wei` | Maximum gas debit |
+| `maximum_debit_wei` | Value plus maximum gas debit |
+| `decision` | Allowed decision and stable reason code |
+
+All EVM integer quantities in the signed representation should be encoded as canonical base-10 integer strings, not floating-point values. Addresses and hashes must have one canonical representation. UUIDs must use canonical lowercase formatting.
+
+**Decision for the first implementation:** use RFC 8785 JSON Canonicalization Scheme (JCS) and Ed25519 with a detached signature. Sign the byte sequence `ASCII("AGENTGUARD-EVM-PERMIT-V1") || 0x00 || JCS(permit)` with Ed25519. The separator is exactly one NUL byte (`0x00`), not the two printable characters backslash and zero. The JCS result is UTF-8 encoded canonical JSON. Implementations must use the same byte sequence and must not add a second separator or newline. The verifier uses only the configured algorithm; the permit cannot select or negotiate its own algorithm. Include `key_id` for controlled key rotation.
+
+All values that could exceed JavaScript's exact integer range, including wei quantities, nonce, chain ID, gas limit, and fee values, must be encoded as canonical decimal strings before JCS serialization. No JSON floating-point numbers are permitted. Reject duplicate keys, non-canonical encodings, unknown critical fields, malformed strings, and alternate representations. Publish cross-language test vectors covering canonical bytes, signature verification, invalid signatures, and altered fields before implementing the Signer.
+
+The signature covers the entire permit, including sender, audience, policy revision, expiry, and every transaction field.
+
+The current `tx_digest` is the hash of the unsigned EIP-1559 signing payload. It is **not** a signed transaction hash, and it omits `from_address`. Therefore, the Signer must:
+1. Verify the permit signature over the full permit.
+2. Reconstruct the transaction from the permit's complete fields.
+3. Recompute and compare `tx_digest`.
+4. Independently compare `sender` with the configured wallet address.
+5. Recover the sender from the produced signed transaction and compare it again before releasing the raw transaction to the Broadcaster.
+
+The agent must never be allowed to supply or override the transaction during the claim/signing flow.
+
+## 6. Gateway ↔ Signer API contract
+
+Exact routes and wire schemas are implementation decisions for a later PR. The logical contract is:
+
+### 6.1 Authenticate Signer
+
+**First-release deployment:** the Signer is a separate local process running on the user's computer alongside the AgentGuard Gateway. It communicates over a local protected IPC channel (prefer a Unix domain socket on supported Unix systems; use an equivalent local named pipe on Windows). The socket/pipe must be restricted to the intended OS user and protected with OS access controls. Do not expose the local Signer endpoint on a network interface by default.
+
+The Signer uses a dedicated installation identity. The Gateway must authenticate the local peer using the strongest practical OS-supported peer-credential mechanism and verify that the identity is authorized for this AgentGuard installation. Agent tokens and owner/admin tokens are not acceptable Signer credentials. Do not fall back to unauthenticated localhost HTTP: loopback is not an identity boundary.
+
+This IPC boundary primarily protects against other OS users and accidental network exposure. It does **not** isolate mutually untrusted processes running as the same OS user: malware or another process with equivalent user privileges may be able to access the IPC endpoint or invoke the OS secret store. The local MVP must state this limitation clearly; stronger process isolation requires a separate OS account, sandbox, or hardware-backed user-confirmed signing boundary.
+
+Remote Signer deployments are out of scope for the first release. If introduced later, use mTLS or an equivalent short-lived workload identity with explicit audience, rotation, and revocation; do not simply expose the local IPC endpoint remotely.
+
+The following credentials are not interchangeable:
+- agent token: authorizes agent proposal submission only;
+- owner/admin token: authorizes owner management operations;
+- signer service identity: authorizes Signer-only lifecycle operations.
+
+### 6.2 Fetch and claim authorization
+
+The Signer requests a claim using `authorization_id`, a cryptographically random `claim_id` generated once and durably recorded by the Signer before the first claim request, and its authenticated installation identity. The same `claim_id` must be reused for every retry of that logical claim.
+
+The Gateway must, in one SQLite `BEGIN IMMEDIATE` transaction:
+
+1. Authenticate and authorize the Signer identity for this installation.
+2. Load the authorization and its operation/policy context.
+3. Verify that the authorization is `ACTIVE`, not revoked, and not expired.
+4. Verify that the permit audience matches this Signer.
+5. Verify that the policy revision/hash is still current.
+6. Atomically transition `ACTIVE -> CLAIMED`, recording the Signer identity, `claim_id`, and claim timestamp.
+7. Append the corresponding audit event.
+8. Commit before returning the exact stored signed permit and canonical transaction snapshot.
+
+Claim idempotency rules are strict:
+- Same authorization + same authenticated Signer + same `claim_id`: return the same persisted claim result and byte-identical permit. This recovers a lost claim response and does not create a new claim.
+- Same authorization + same Signer + different `claim_id`: return a conflict; do not create another claim.
+- Same authorization + different Signer: return a conflict; no automatic takeover.
+- A retry must never change the permit, transaction snapshot, audience, or claim identity.
+
+If any initial check fails, no claim is created and no permit is returned. The Signer must durably store `claim_id` and its local claim state before sending the request. If the response is lost, it may retry with the same `claim_id`. If the Signer later cannot determine whether it invoked the wallet key facility, its local state becomes `UNKNOWN` and it must not sign again even though the Gateway can return the same claim response.
+
+The claim operation is the single serialization point for claim-vs-revoke. A separate read followed by a later claim is unsafe because it creates a time-of-check/time-of-use race.
+
+### 6.3 Status updates
+
+The Signer reports durable lifecycle outcomes using its authenticated service identity and the authorization ID. Updates must be authenticated, idempotent, and constrained to valid state transitions. The Signer must not be able to rewrite the policy decision, transaction snapshot, sender, chain, or permit.
+
+A callback or status update is evidence of the Signer's report, not proof that an external chain accepted or finalized a transaction.
+
+## 7. Authorization lifecycle
+
+Proposed states:
+
+- `ACTIVE`: allowed, issued, unexpired, and not yet claimed.
+- `CLAIMED`: atomically reserved for one Signer; signing may have started.
+- `SIGNED`: the Signer durably stored the exact signed raw transaction and reported it.
+- `BROADCAST`: the Broadcaster reports successful submission of those exact bytes. This is **not** proof of inclusion.
+- `CONFIRMED`: the Chain Tracker verified a canonical receipt and the configured confirmation threshold.
+- `REVOKED`: owner revoked before claim.
+- `EXPIRED`: validity window ended before claim.
+- `FAILED`: a pre-signing failure only; a trusted Signer proves that no signing operation was invoked and no signed bytes exist.
+- `UNKNOWN`: a signing, broadcast, or chain side effect may have occurred, but the system cannot establish the outcome safely. This state must never be automatically reset to `ACTIVE` or trigger another signature.
+- `REORGED`: a previously confirmed transaction's receipt is no longer in the canonical chain; reservation and nonce occupancy are restored/retained pending reconciliation.
+
+Allowed transitions:
+
+| From | To | Rule |
+|---|---|---|
+| `ACTIVE` | `CLAIMED` | Successful atomic Signer claim |
+| `ACTIVE` | `REVOKED` | Owner revokes before claim |
+| `ACTIVE` | `EXPIRED` | Gateway observes expiry before claim |
+| `CLAIMED` | `SIGNED` | Signer durably stored signed bytes and reports success |
+| `CLAIMED` | `FAILED` | Signer proves no signing call was invoked and no signature exists |
+| `CLAIMED` | `UNKNOWN` | Signing may have been invoked; outcome cannot be proven |
+| `SIGNED` | `BROADCAST` | Broadcaster reports submission of the exact signed bytes |
+| `SIGNED` | `UNKNOWN` | Broadcast outcome is ambiguous |
+| `BROADCAST` | `CONFIRMED` | Chain Tracker verifies a canonical receipt and configured confirmation threshold |
+| `BROADCAST` | `UNKNOWN` | Chain outcome cannot be established safely |
+| `CONFIRMED` | `REORGED` | Chain Tracker detects that the previously settled receipt is no longer canonical |
+| `REORGED` | `CONFIRMED` | Same signed transaction is re-included and independently meets the confirmation threshold |
+| `REORGED` | `UNKNOWN` | Competing nonce consumption or chain outcome remains ambiguous |
+
+There is deliberately no transition from `SIGNED` to `FAILED`: once signed raw bytes exist, they may still be broadcast. A Broadcaster transport error is not proof that the transaction cannot later be submitted. A dropped transaction, replacement transaction, provider disagreement, or chain reorganization must not be treated as proof of non-execution; unresolved cases remain reserved and require reconciliation.
+
+Do not reopen `REVOKED`, `EXPIRED`, or `FAILED`. `UNKNOWN` must not return to `ACTIVE` or trigger another signing attempt. `CONFIRMED` is normally settled, but it is not immutable: the Chain Tracker may move it to `REORGED` when canonical-chain evidence proves the receipt was removed. `REORGED` is a reconciliation state, not permission to reuse the authorization or nonce. Its only normal exits are re-confirmation of the same signed transaction or transition to `UNKNOWN`. Any exceptional reconciliation must be an explicit, authenticated, audited operation; it must not silently manufacture a new authorization or signature.
+
+### 7.1 Lifecycle transition authority
+
+Every transition must be checked against the authenticated actor's role. An endpoint that accepts arbitrary target states from a caller is prohibited.
+
+| Transition | Authorized actor | Required evidence |
+|---|---|---|
+| `ACTIVE -> CLAIMED` | Gateway, on behalf of an authenticated Signer | Valid Signer identity, audience match, active/unexpired authorization, current policy revision, atomic claim |
+| `ACTIVE -> REVOKED` | Owner through Gateway | Authenticated owner action; atomic update and audit event |
+| `ACTIVE -> EXPIRED` | Gateway expiry process | Server time at/after expiry; atomic update and audit event |
+| `CLAIMED -> SIGNED` | The Signer identity bound to the claim | Durable Signer journal entry and exact signed transaction bytes/digest |
+| `CLAIMED -> FAILED` | The Signer identity bound to the claim | Durable evidence that the wallet-key facility was never invoked and no signed bytes exist |
+| `CLAIMED -> UNKNOWN` | The Signer identity bound to the claim, or Gateway recovery logic based on missing/ambiguous state | Recorded signing attempt with unresolved outcome; never infer that no signature exists from a timeout alone |
+| `SIGNED -> BROADCAST` | Authenticated Broadcaster identity | Submission result for the exact transaction hash/raw bytes |
+| `SIGNED -> UNKNOWN` | Authenticated Broadcaster identity or Gateway recovery logic | Ambiguous submission outcome |
+| `BROADCAST -> CONFIRMED` | Chain Tracker service identity only | Verified receipt, canonical block check, transaction hash match, and configured confirmation threshold |
+| `BROADCAST -> UNKNOWN` | Chain Tracker service identity or Gateway recovery logic | Provider disagreement, dropped/replaced transaction ambiguity, or unavailable chain evidence |
+| `CONFIRMED -> REORGED` | Chain Tracker service identity only | Previously settled receipt/block is no longer canonical; append reversal and restore reservation atomically |
+| `REORGED -> CONFIRMED` | Chain Tracker service identity only | Same signed transaction re-included with a newly verified canonical receipt and confirmation threshold |
+| `REORGED -> UNKNOWN` | Chain Tracker service identity or Gateway recovery logic | Competing nonce consumption or unresolved chain evidence |
+| Exceptional `UNKNOWN` reconciliation | Explicitly authorized operator workflow | Independent evidence, reason, actor, before/after state, and audit record; never automatic re-signing |
+
+The Signer must not report `BROADCAST` or `CONFIRMED`. The Broadcaster must not report `SIGNED` or `CONFIRMED`. The Chain Tracker is the only component allowed to establish `CONFIRMED`; it must not rely solely on a Signer/Broadcaster callback. The owner may revoke only an `ACTIVE` authorization; after claim, revocation cannot promise to stop signing.
+
+### 7.2 Claim vs. revoke race
+
+Both operations must use the same authoritative SQLite database and transaction boundary:
+
+- If revocation commits first, the authorization becomes `REVOKED`; the Signer claim fails.
+- If claim commits first, the authorization becomes `CLAIMED`; revocation returns a conflict and cannot promise to stop signing.
+- No implementation may perform a non-atomic read/check and then update in a separate transaction.
+
+Once claim succeeds, the Signer may already be about to use the wallet key. A later revoke cannot reliably undo or prevent a signature. The API and UI must communicate this boundary honestly.
+
+### 7.3 Expiry
+
+Expiry is checked using server-generated UTC timestamps, not an agent-provided clock. For the first release, use a **5-minute default TTL** and a **15-minute maximum TTL**. These are conservative starting defaults, not cryptographic guarantees; keep them configurable only within the enforced bound. Expiry prevents a new claim after `expires_at`. It does not cancel an authorization already in `CLAIMED`, and it cannot invalidate a signature that already exists.
+
+### 7.4 Reservation accounting
+
+The Gateway reserves `maximum_debit_wei` when it creates an allowed authorization. A reservation is a policy-budget hold, not proof that the wallet has sufficient on-chain balance. Reservation accounting is separate from authorization lifecycle: changing an authorization state must not implicitly release funds unless this section explicitly permits it. Reservation-ledger changes, lifecycle changes, and their audit events must be committed atomically.
+
+**Implementation boundary:** this is a proposed future accounting model, not the current database behavior. Today `daily_reservations` stores one `amount`, `utc_day`, and `reservation_status` per policy/request; EVM rows currently hold the maximum debit as `RESERVED` and there is no settlement/reversal ledger, immutable `reservation_utc_day` field, or reorg freeze mechanism. Before Signer integration, add a durable ledger (or an equivalently auditable schema) that preserves the original reservation and appends idempotent reserve, settlement, release, and reversal entries. Treat the original reservation day as immutable. The ledger must be the defined source of truth for daily usage; do not overload the existing `amount` column with changing meanings or silently rewrite historical rows.
+
+**Budget-day rule:** every reservation is assigned to the UTC calendar day on which the authorization is created (`reservation_utc_day`). That day never changes, including when signing, broadcast, confirmation, settlement, or reorganization occurs on a later day. The daily limit is evaluated against the sum of active maximum reservations plus settled actual debits assigned to that same day. A later settlement corrects the original day's accounting; it does not move the debit into the settlement day or create additional budget in a later day. If a late settlement or reorg correction shows that a historical day's actual usage exceeded its limit, record a historical policy violation and freeze the originating policy for explicit review; do not transfer the excess into a later day's budget or silently alter later-day limits. The daily limit is a policy spending limit, not a wallet-balance or available-funds calculation.
+
+| Authorization state | Reservation rule |
+|---|---|
+| `ACTIVE` | Hold the full `maximum_debit_wei` |
+| `CLAIMED` | Hold the full `maximum_debit_wei` |
+| `SIGNED` | Hold the full `maximum_debit_wei` |
+| `BROADCAST` | Hold the full `maximum_debit_wei`; submission is not confirmation |
+| `UNKNOWN` | Hold the full `maximum_debit_wei` until explicit reconciliation |
+| `REORGED` | Restore and hold the full original `maximum_debit_wei`; freeze new spending for the affected wallet/policy until reconciled |
+| `REVOKED` | Release only because revocation won before claim |
+| `EXPIRED` | Release only because expiry occurred before claim |
+| `FAILED` | Release only with authenticated Signer evidence that the wallet-key facility was never invoked and no signed bytes exist |
+| `CONFIRMED` | Settle the verified actual debit against the original reservation day, then release only the unused remainder |
+
+For a confirmed Sepolia native ETH transaction, calculate actual debit from the verified transaction and receipt:
+
+- If execution succeeded: `value_wei + (gas_used * effective_gas_price_wei)`.
+- If execution reverted: `gas_used * effective_gas_price_wei`; the transferred `value_wei` is not debited on a reverted execution, but gas is still charged.
+- Use the receipt's actual `gas_used` and `effective_gas_price`; do not estimate from the original gas limit or maximum fee.
+- Fetch the transaction by hash and verify its chain, sender, nonce, and every approved transaction field against the permit. Separately verify that the receipt references that transaction hash and expected block hash, that the transaction is included in the referenced block, and that the block is canonical. A receipt does not itself carry the transaction sender or nonce. Wait for the configured confirmation threshold.
+- Validate `gas_used <= gas_limit`, `effective_gas_price <= max_fee_per_gas`, and that the resulting actual debit does not exceed `maximum_debit_wei`. Any violation is an accounting/security incident: do not clamp values or release funds; freeze further spending for the affected wallet/policy pending investigation.
+
+The ledger must preserve the original maximum, actual debit, released remainder, `reservation_utc_day`, transaction hash, receipt/block reference, settlement timestamp, and a unique settlement identifier. Settlement must be idempotent: processing the same authorization and canonical receipt more than once must not double-charge or double-release. Corrections must be append-only reversal/adjustment entries linked to the original settlement; do not erase settlement history. Define the ledger arithmetic explicitly: an initial reservation contributes `+maximum_debit_wei` to that day's reserved usage; confirmation replaces the hold with actual debit by appending `-maximum_debit_wei` and `+actual_debit_wei`; a reorg reverses that settlement and restores the full hold by appending the exact inverse entries; re-inclusion appends a new settlement pair linked to the reorg/reversal. Each entry has a unique idempotency key and references its authorization, original reservation day, and prior entry where applicable. Net daily usage must never count both the original hold and its settled debit.
+
+A `BROADCAST` state alone never releases a reservation. A timeout, missing transaction from one RPC provider, or operator assumption is not evidence that a signed transaction can no longer execute. A reservation in `UNKNOWN` or `REORGED` may be released only through the explicit reconciliation procedure in Section 7.7, after nonce occupancy and any actual external debit have also been reconciled.
+
+### 7.5 Nonce uniqueness and conflicts
+
+The Gateway must enforce atomic uniqueness for outstanding nonce claims keyed by `(chain_id, sender, nonce)`. This is a durable database invariant, not merely an application-level check or in-process mutex. The first implementation should use a dedicated nonce-occupancy table with a database `UNIQUE(chain_id, sender, nonce)` constraint and a foreign key/reference to the authorization. Occupancy rows are created, updated, and released in the same SQLite write transaction as the corresponding authorization and reservation changes.
+
+The occupancy record must distinguish at least: reserved-before-claim, claimed/signing-possible, signed/broadcast, confirmed-consumed, and unresolved/reorged. A row remains unique while the nonce may still be used by the approved signed transaction or while the outcome is uncertain.
+
+| Authorization state | Nonce rule |
+|---|---|
+| `ACTIVE` | Occupied; prevents another authorization for the same wallet nonce |
+| `CLAIMED` | Occupied |
+| `SIGNED` | Occupied; signed bytes may still be broadcast |
+| `BROADCAST` | Occupied |
+| `UNKNOWN` | Occupied until reconciliation |
+| `REORGED` | Occupied until the transaction is re-included or a competing canonical transaction consumes the nonce and is reconciled |
+| `CONFIRMED` | Mark consumed; retain the historical occupancy record so the nonce cannot be issued again |
+| `REVOKED` / `EXPIRED` | Release only if the transition wins while still `ACTIVE`, before claim |
+| `FAILED` | Release only with authenticated proof that the key facility was never invoked and no signed bytes exist |
+
+The unique constraint must serialize concurrent attempts from multiple agents or Signer processes. On conflict, the new authorization must fail closed and must not create a second reservation or authorization. Do not rely on querying the table and inserting later without a single `BEGIN IMMEDIATE` transaction and database constraint.
+
+Immediately before invoking the wallet-key facility, the Signer must compare the approved nonce with the configured authoritative Sepolia pending nonce and its durable wallet journal. If the approved nonce is stale, consumed, or conflicts with another known local operation, and no key invocation has occurred, it may report `FAILED`. It must never silently substitute a nonce. If the key facility has been invoked and the result is uncertain, report `UNKNOWN` and retain both reservation and nonce occupancy.
+
+A confirmed transaction consumes its nonce even if execution reverted. A reorg of that transaction does not make the nonce immediately reusable: the original signed transaction may become executable again, and a competing transaction may also have consumed the nonce. Keep the nonce occupied in `REORGED` until canonical chain evidence and the Signer's/Broadcaster's durable records establish which transaction, if any, consumed it. If an external application using the same wallet key consumes the nonce, reconcile that transaction and its debit; do not silently treat the AgentGuard authorization as a successful spend or release its reservation without accounting for the external transaction.
+
+Per-wallet serialization inside one Signer remains necessary, but it is not sufficient by itself because multiple agents, Signer processes, or external wallet applications can race. The Gateway's database constraint is the cross-process serialization boundary. Use one configured authoritative RPC endpoint per wallet in the first release; fail closed on unavailable or contradictory nonce evidence. Provider failover must not silently change nonce conclusions.
+
+### 7.6 Reorganization handling
+
+A receipt that has reached the configured confirmation threshold may later be removed from the canonical chain. The lifecycle must represent this explicitly rather than silently rewriting a prior settlement.
+
+- Add `REORGED` as a lifecycle state.
+- Only the Chain Tracker may transition `CONFIRMED -> REORGED`, based on a previously recorded receipt/block reference no longer being canonical and independently verified canonical-chain evidence.
+- On this transition, atomically freeze new spending for the affected wallet/policy, append a settlement-reversal entry linked to the original settlement, restore the full original `maximum_debit_wei` reservation to its original `reservation_utc_day`, and retain nonce occupancy. Do not delete or overwrite the original settlement record.
+- The reorganization event must record the old receipt/block hash, detection time, chain evidence/source, original settlement ID, reversal ID, actor, and reason.
+- If the same signed transaction is later re-included, the Chain Tracker may transition `REORGED -> CONFIRMED` only after independently verifying the new canonical receipt and confirmation threshold. Create a new settlement linked to the reorg event; do not mutate the old receipt record.
+- If a different canonical transaction consumes the nonce, or chain evidence remains ambiguous, transition `REORGED -> UNKNOWN` and follow Section 7.7. Reconcile the competing transaction's actual debit before releasing any hold.
+- Do not transition `REORGED` back to `ACTIVE`, `CLAIMED`, or `SIGNED`, and do not create a replacement signature automatically.
+
+The spending-freeze scope must be explicit: freeze the wallet globally for the affected `chain_id + sender` across all AgentGuard policies, because nonce occupancy is wallet-wide; also freeze the originating policy. A policy-level daily-limit violation freezes that policy, while a wallet-level nonce/reorg uncertainty blocks new AgentGuard authorizations for that wallet even if another policy would otherwise allow them. These freeze records and checks must be durable and atomic with the reorg/reconciliation events. The freeze remains in force while the reorg is unresolved. It may be lifted only by the explicit audited reconciliation workflow after nonce occupancy, reservation accounting, and canonical chain outcome are consistent. Confirmation thresholds reduce reorg risk; they do not make reorganization impossible.
+
+### 7.7 UNKNOWN and exceptional reconciliation
+
+`UNKNOWN` means the system cannot safely prove whether an external side effect occurred. It is not a timeout state and must never be cleared merely because time passed, one RPC provider does not show a transaction, or a process restarted.
+
+Reconciliation must be an explicit, authenticated, audited operator workflow. It must record the authorization and operation IDs, wallet/chain/nonce, permit and transaction digests, prior and resulting lifecycle state, reservation and nonce-ledger changes, evidence references, actor, timestamp, and reason. The operator workflow must not accept a caller-supplied assertion such as "not signed" as sufficient evidence.
+
+Evidence and outcomes:
+
+1. **Proven pre-signing failure:** a trusted Signer journal establishes that the key facility was never invoked, the durable attempt record is still in the pre-invocation state, and no signed bytes were produced or released. The Signer identity bound to the claim may report `FAILED`; release the reservation and nonce atomically. If the journal is missing, corrupt, or ambiguous, this condition is not met.
+2. **Signed transaction found:** verify its signature, sender, chain, nonce, and transaction digest against the permit. Restore/retain the full reservation and nonce occupancy, then resume only the broadcast/chain-reconciliation path for those exact bytes. Never request another signature.
+3. **Canonical transaction consumed the nonce:** independently identify the canonical transaction that consumed the wallet nonce, verify its receipt and actual debit, and account for that debit as an external/conflicting spend where applicable. Do not claim it was the AgentGuard-authorized transaction unless its hash and signed bytes match. Release or adjust the original hold only after the original signed transaction is provably no longer executable and the competing debit has been accounted for.
+4. **No transaction currently visible, but signing may have occurred:** this is insufficient to prove non-execution. Keep `UNKNOWN`, retain the full reservation and nonce occupancy, and keep the wallet/policy frozen as appropriate.
+5. **Evidence remains inconclusive:** retain `UNKNOWN`; no automatic state reset, reservation release, nonce release, or re-signing is permitted.
+
+If the Signer cannot prove that the key facility was never invoked, it cannot report `FAILED`. A hardware wallet or remote key facility may have produced a signature even if the calling process crashed before receiving it. Absence of signed bytes in the local journal is not proof that no signature exists.
+
+A reconciliation operator cannot manufacture a new authorization or alter the original permit. Any exceptional release must be based on independently verifiable evidence that the original transaction cannot execute, and must account for any competing transaction that consumed the nonce. Where such evidence cannot be obtained, the safe result is to keep the hold and require explicit wallet/policy recovery rather than guess.
+
+## 8. Signer verification requirements
+
+Before signing, the Signer must:
+
+1. Verify the permit signature against a trusted, pinned AgentGuard permit-issuer public key and accepted `key_id`.
+2. Verify issuer, audience, permit version, issue time, expiry, and unique `jti`.
+3. Complete the online atomic claim; a locally cached permit is insufficient.
+4. Verify the configured wallet address equals the permit sender.
+5. Verify the selected wallet/provider is connected to Sepolia (`chain_id = 11155111`).
+6. Reconstruct the exact native ETH EIP-1559 transaction from the permit only.
+7. Recompute the unsigned signing digest and compare it with `tx_digest`.
+8. Verify nonce availability against the Signer's configured chain source and serialize signing per wallet.
+9. Enforce fee and gas fields exactly as approved; do not silently raise fees, change nonce, change recipient, or replace the transaction.
+10. Sign through the user-controlled key facility.
+11. Recover and verify the sender from the signed transaction.
+12. Persist the signed result durably before reporting `SIGNED` or releasing bytes to the Broadcaster.
+
+The current Gateway accepts a caller-provided nonce. This is only an intent field, not proof that the nonce is available. The local Signer must serialize all signing attempts per wallet (including attempts across its own processes) and persist a wallet-scoped nonce/signing journal. Immediately before signing, it must query the configured Sepolia provider for the pending nonce and compare it with its durable journal and the approved nonce. If the approved nonce is stale, already consumed, conflicting with another local pending operation, or cannot be verified because providers disagree or are unavailable, fail closed; do not silently substitute a different nonce.
+
+The first release should support one configured authoritative RPC endpoint per wallet, with explicit chain-ID verification. Provider failover must not silently change nonce conclusions. External wallets or applications that can use the same key outside the Signer can still race the nonce; the Signer cannot fully prevent that. Detect conflicts and require reconciliation rather than assuming exclusive control.
+
+## 9. Signer persistence and idempotency
+
+The Signer needs its own durable journal, separate from AgentGuard's SQLite database. For every authorization, it must persist the generated `claim_id` before the first claim request and record enough state to recover safely after a process or machine crash. At minimum it records:
+
+- authorization ID and permit `jti`;
+- permit digest and transaction digest;
+- configured wallet identity;
+- claim result and timestamp;
+- signing attempt state;
+- signed raw transaction (if safely persisted) and its transaction hash;
+- last reported Gateway lifecycle state.
+
+The idempotency key for the Signer workflow is the authorization ID bound to the permit/transaction digest. Reusing an authorization ID with a different permit or transaction digest is a hard conflict.
+
+The Signer must persist an intent/attempt record before invoking the key facility. It must persist signed bytes before reporting success. If it crashes after invoking the key facility but before it can prove whether a signature was produced or durably stored, the result is `UNKNOWN`.
+
+**Never automatically retry signing an authorization whose signing outcome is ambiguous.** Do not release its reservation or reactivate the authorization merely because a timeout elapsed. Recovery requires reconciliation using the Signer's journal and, where relevant, the wallet/chain state. A human may need to decide how to proceed.
+
+This is deliberately conservative: it may require manual recovery after a crash, but it avoids turning uncertainty into an accidental second signing attempt.
+
+## 10. Broadcaster separation
+
+The Signer passes only the exact signed raw transaction to the Broadcaster. The Broadcaster:
+
+- has no wallet private key;
+- cannot change the transaction;
+- uses a separate service identity;
+- records the raw transaction hash and RPC submission outcome;
+- may safely retry submission of the **same signed bytes** according to an explicit broadcaster policy, but must never ask for a new signature as a retry mechanism.
+
+A broadcast timeout is not proof that the transaction was not accepted. The Broadcaster must reconcile by transaction hash and chain state before classifying the result. Confirmation/finality rules are outside the initial Signer contract.
+
+## 11. SQLite integrity and threat model
+
+The current hash-chained audit events and SQLite transaction boundaries improve consistency and make accidental or partial changes detectable in ordinary operation. They are not tamper-proof against an attacker with write access to the database: an attacker may rewrite records and recompute local hashes.
+
+The proposed permit signature protects the integrity of the approved transaction snapshot against later database-only modification, provided the permit-issuer private key is held outside the database and was not compromised. It does not independently protect mutable lifecycle state such as revocation, claim, or expiry.
+
+The online claim operation remains dependent on the integrity of the authoritative Gateway service and its state store. A database-write attacker may attempt to alter revocation/claim state. Stronger protection requires additional controls such as restrictive host/file permissions, external signed audit checkpoints, or an independently protected lifecycle/consumption journal. These controls are not implemented today and must not be implied by the permit signature.
+
+Threats and expected handling:
+
+| Threat | Required control / limitation |
+|---|---|
+| Agent changes transaction after approval | Signer fetches the immutable permit by ID; no transaction payload accepted from agent |
+| Agent replays a permit | Online atomic claim, unique `jti`, Signer durable journal |
+| Permit snapshot altered in SQLite | Verify permit signature with key stored outside SQLite |
+| Revocation races with claim | Same authoritative atomic transaction; first committed transition wins |
+| Policy changes after approval | Policy version/hash check at claim; invalidate outstanding active permits |
+| Sender spoofing | Compare permit sender to configured wallet and recover sender from signed bytes |
+| Wrong chain | Verify Sepolia chain ID at Signer and configured provider |
+| Nonce collision | Per-wallet serialization and independent chain-state check |
+| Signer crash during signing | Mark `UNKNOWN`; no automatic re-sign or reservation release |
+| Broadcaster timeout | Reconcile exact signed transaction hash; do not sign again |
+| SQLite write access | Permit signature protects snapshot only; lifecycle tampering remains a separate risk |
+| AgentGuard process or permit key compromise | Outside the protection provided by this design; requires host/key security and incident response |
+
+## 12. Policy versioning and invalidation
+
+The current policy model has no explicit revision field and no policy-update endpoint in the inspected implementation. This must be addressed before Signer integration.
+
+The future policy model should have a monotonic `policy_version` and a canonical `policy_hash` covering every rule relevant to the decision, including limits, chain, and recipient allowlist.
+
+When a policy changes:
+- increment its version;
+- compute the new canonical policy hash;
+- invalidate every unclaimed active authorization issued under the previous version;
+- release reservations only for authorizations that are safely invalidated before claim;
+- append audit events for policy change and authorization invalidation.
+
+A claimed authorization must not be silently reset or treated as unclaimed after a policy update. It follows the same conservative failure and reconciliation rules as other claimed work.
+
+If policy updates remain unsupported, policy records must remain immutable for the lifetime of active authorizations. This is a temporary constraint, not a substitute for versioning in a multi-user production system.
+
+## 13. Audit requirements
+
+Each lifecycle transition must record:
+- authorization and operation IDs;
+- prior and new state;
+- actor identity and actor type (owner, Gateway, Signer, Broadcaster, reconciliation operator);
+- server timestamp;
+- reason or stable event code;
+- permit/transaction digest where applicable;
+- Signer identity and claim ID where applicable.
+
+Do not log private keys, raw service credentials, or unnecessary secret material. Treat signed raw transactions and wallet metadata as access-controlled operational data.
+
+## 14. Failure behavior
+
+The system must fail closed when:
+- the permit signature or canonical encoding is invalid;
+- the Signer identity is unauthenticated or not the permit audience;
+- authorization is revoked, expired, already claimed, or policy-stale;
+- wallet, sender, chain, transaction digest, or nonce validation fails;
+- the Gateway cannot perform the atomic claim;
+- the Signer cannot durably record its attempt;
+- the Signer cannot determine whether signing occurred.
+
+No automatic fallback may bypass the Gateway or policy checks. No generic worker may dispatch EVM operations. No component may substitute a new transaction because the original transaction failed.
+
+## 15. Implementation sequence
+
+The recommended sequence is:
+
+1. **Review and accept this RFC.** The first-release architecture decisions are recorded in Section 16; do not implement until the remaining gates are reviewed.
+2. **Policy revision and invalidation.** Add explicit versioning before any signer consumes permits.
+3. **Authorization lifecycle and accounting.** Add expiry, actor-restricted atomic transitions, reservation settlement/release rules, nonce uniqueness, and claim/revoke race tests without real keys.
+4. **Signed permit envelope.** Define canonical encoding, key storage/rotation, and cross-language test vectors.
+5. **Mock Signer.** Verify permits and lifecycle behavior without wallet keys or real signing.
+6. **User-controlled Sepolia Signer.** Add wallet binding, nonce coordination, signing journal, and sender recovery.
+7. **Separate Broadcaster.** Submit only signed bytes and reconcile ambiguous outcomes.
+8. **Chain tracking.** Add receipt/confirmation handling only after the previous stages are reliable.
+
+Each stage should be a small, independently reviewed change. Do not implement a real Signer before the RFC, lifecycle, and permit verification contract are accepted.
+
+## 16. Open decisions before implementation
+
+### Resolved for the first local MVP
+
+1. **Deployment:** one local Signer process on the user's computer, alongside AgentGuard. Remote Signer is deferred.
+2. **Authentication:** local protected IPC with OS peer identity/access controls. No network listener by default. mTLS/workload identity is deferred until a remote deployment is justified.
+3. **Permit issuer key:** separate per-installation Ed25519 key in the OS-protected credential/secret store; never SQLite or plaintext configuration. Key rotation/recovery must be implemented before production use.
+4. **TTL:** 5-minute default, 15-minute maximum, enforced by the Gateway.
+5. **Encoding/signature:** RFC 8785 JCS canonical JSON + detached Ed25519 signature with fixed domain separation and no algorithm negotiation.
+6. **Nonce coordination:** serialize per wallet, persist a local nonce/signing journal, query pending nonce immediately before signing, and fail closed on stale/conflicting/unverifiable state. The first release uses one configured authoritative RPC endpoint per wallet; external use of the same wallet remains a race risk.
+7. **Lifecycle integrity:** retain SQLite as the first local authoritative store, enforce OS file permissions, and maintain an independent Signer journal. Explicitly do not claim protection against an attacker who can write the Gateway database or control the host. External signed checkpoints are deferred.
+
+### Remaining implementation gates
+
+- Define and test the exact IPC protocol and OS peer-credential checks for supported platforms.
+- Define permit key generation, OS secret-store adapters, rotation, and recovery behavior.
+- Define JCS/Ed25519 test vectors and strict parser behavior.
+- Add atomic wallet/nonce uniqueness in the Gateway store and define reconciliation for externally consumed or replaced nonces.
+- Implement reservation settlement from verified receipts, including reverted transactions and reorg handling; retain reservations for unresolved `UNKNOWN` outcomes.
+- Add policy versioning before any Signer integration.
+
+These are implementation gates, not permission to make silent assumptions. The RFC remains **Proposed** until reviewed and accepted.
