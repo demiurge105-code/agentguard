@@ -1,7 +1,7 @@
 # RFC: EVM Gateway ↔ External Signer Contract
 
 - **Status:** Proposed — local MVP decisions recorded; awaiting review
-- **Version:** 0.4
+- **Version:** 0.5
 - **Scope:** Sepolia native ETH transfers only
 - **Related implementation:** `docs/evm-gateway-integration.md`, `src/agentguard/authorization/evm.py`
 - **Decision required:** Review this contract before implementing signer lifecycle or signing code
