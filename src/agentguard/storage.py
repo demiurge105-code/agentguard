@@ -292,6 +292,10 @@ class SQLitePolicyStore:
                     ON evm_authorizations(policy_id, created_at)"""
                 )
                 connection.execute(
+                    """CREATE INDEX IF NOT EXISTS idx_evm_authorizations_expiry
+                    ON evm_authorizations(expires_at, expired_at, revoked_at, claimed_at)"""
+                )
+                connection.execute(
                     """CREATE INDEX IF NOT EXISTS idx_gateway_operations_status
                     ON gateway_operations(status, updated_at)"""
                 )
@@ -1164,6 +1168,8 @@ class SQLitePolicyStore:
             row = connection.execute(
                 """SELECT authorizations.policy_id,
                           authorizations.revoked_at,
+                          authorizations.expired_at,
+                          authorizations.claimed_at,
                           operations.status AS operation_status,
                           reservations.reservation_status
                 FROM evm_authorizations AS authorizations
@@ -1179,6 +1185,10 @@ class SQLitePolicyStore:
                 connection.commit()
                 return None
 
+            if row["claimed_at"] is not None:
+                raise RuntimeError("Claimed EVM authorization cannot be revoked.")
+            if row["expired_at"] is not None:
+                raise RuntimeError("Expired EVM authorization cannot be revoked.")
             if row["revoked_at"] is not None:
                 result = {
                     "operation_id": parsed_operation_id,
