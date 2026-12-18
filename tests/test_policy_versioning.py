@@ -31,6 +31,13 @@ def test_policy_fingerprint_changes_when_a_decision_rule_changes(changed):
     assert policy_fingerprint(changed) != policy_fingerprint(baseline)
 
 
+def test_policy_fingerprint_preserves_differences_beyond_default_decimal_precision():
+    first = Policy("123456789012345678901234567890", "25", ["alice"])
+    second = Policy("123456789012345678901234567891", "25", ["alice"])
+
+    assert policy_fingerprint(first) != policy_fingerprint(second)
+
+
 def test_policy_fingerprint_includes_chain_id():
     recipient = "0x" + "1" * 40
     legacy = Policy("10", "25", [recipient])
