@@ -1,7 +1,7 @@
 # RFC: EVM Gateway ↔ External Signer Contract
 
-- **Status:** Proposed
-- **Version:** 0.1
+- **Status:** Proposed — local MVP decisions recorded; awaiting review
+- **Version:** 0.2
 - **Scope:** Sepolia native ETH transfers only
 - **Related implementation:** `docs/evm-gateway-integration.md`, `src/agentguard/authorization/evm.py`
 - **Decision required:** Review this contract before implementing signer lifecycle or signing code
@@ -83,7 +83,9 @@ The initial implementation remains restricted to Ethereum Sepolia native ETH tra
 
 A dedicated AgentGuard key may sign authorization permits. It is **not** a wallet key and must never be reused for Ethereum transaction signing.
 
-The private permit-issuer key must not be stored in the SQLite database beside the records it protects. Its storage, rotation, backup, and recovery mechanism must be selected before implementation. The Signer pins or otherwise securely obtains the corresponding public key and accepted key identifiers.
+The private permit-issuer key must not be stored in the SQLite database beside the records it protects. For the local first release, generate a separate Ed25519 installation key and store it in the operating system's protected credential/secret store (for example, Windows Credential Manager/DPAPI-backed storage, macOS Keychain, or a Linux secret service where available). Do not write the private key to SQLite, a plaintext config file, repository, or logs. If a supported OS secret store is unavailable or locked, fail closed rather than silently falling back to plaintext storage. The Signer pins the corresponding public key and accepted `key_id` for that installation.
+
+Key backup, recovery, and rotation must be explicit. Losing the issuer key may make existing permits unverifiable; key rotation must retain old public keys for verification of still-valid permits while preventing new issuance under retired keys. A future hosted deployment may use a KMS/HSM, but that is not part of the local MVP.
 
 ### External Signer
 
@@ -110,7 +112,9 @@ A signed permit proves that the permit issuer approved a specific snapshot. It d
 
 ## 5. Proposed authorization permit
 
-The permit is a signed, short-lived, single-transaction capability. It is created only after the Policy Engine returns an allowed decision and the operation, reservation, audit event, and authorization are committed successfully.
+The permit is a signed, short-lived, single-transaction capability. For the first local Signer release, the Gateway must persist the signed permit and make the authorization `ACTIVE` in the **same SQLite transaction** that commits the operation, reservation, audit event, and authorization binding. The Gateway must never commit an `ACTIVE` authorization without its exact signed permit durably stored.
+
+For this local MVP, permit signing uses a local Ed25519 installation key and is expected to be a short, bounded operation. The Gateway may prepare and sign the permit while constructing the write transaction, then insert the exact signed bytes before commit. If signing or persistence fails, the transaction rolls back and no active authorization is created. If the process crashes before commit, no active authorization exists; if it crashes after commit but before replying, an idempotent retry returns the same stored permit. Do not perform remote KMS/HSM calls inside the SQLite write transaction. If remote signing is introduced later, replace this with an explicit durable issuance workflow (for example `PENDING_ISSUANCE` plus an outbox); do not create an `ACTIVE` authorization first and sign it asynchronously.
 
 The permit should contain at least:
 
@@ -138,9 +142,11 @@ The permit should contain at least:
 
 All EVM integer quantities in the signed representation should be encoded as canonical base-10 integer strings, not floating-point values. Addresses and hashes must have one canonical representation. UUIDs must use canonical lowercase formatting.
 
-The signed representation must use a specified canonical serialization. The existing Python `json.dumps(sort_keys=True)` representation is deterministic within the current implementation but must not be assumed to be a cross-language signing standard. Select and test a standard canonical encoding (for example, JSON Canonicalization Scheme or deterministic CBOR) before implementing signatures.
+**Decision for the first implementation:** use RFC 8785 JSON Canonicalization Scheme (JCS) and Ed25519 with a detached signature. Sign the exact canonical UTF-8 bytes with a fixed domain-separation prefix, for example `AGENTGUARD-EVM-PERMIT-V1\\0`, followed by the canonical permit bytes. The verifier uses only the configured algorithm; the permit cannot select or negotiate its own algorithm. Include `key_id` for controlled key rotation.
 
-The signature must cover the entire permit, including the sender, audience, policy revision, expiry, and every transaction field. Use a fixed algorithm and explicit domain separation; do not allow algorithm negotiation from untrusted permit content. Include `key_id` to support controlled key rotation.
+All values that could exceed JavaScript's exact integer range, including wei quantities, nonce, chain ID, gas limit, and fee values, must be encoded as canonical decimal strings before JCS serialization. No JSON floating-point numbers are permitted. Reject duplicate keys, non-canonical encodings, unknown critical fields, malformed strings, and alternate representations. Publish cross-language test vectors covering canonical bytes, signature verification, invalid signatures, and altered fields before implementing the Signer.
+
+The signature covers the entire permit, including sender, audience, policy revision, expiry, and every transaction field.
 
 The current `tx_digest` is the hash of the unsigned EIP-1559 signing payload. It is **not** a signed transaction hash, and it omits `from_address`. Therefore, the Signer must:
 1. Verify the permit signature over the full permit.
@@ -157,7 +163,11 @@ Exact routes and wire schemas are implementation decisions for a later PR. The l
 
 ### 6.1 Authenticate Signer
 
-The Signer authenticates with a dedicated service identity. Preferred direction: mutually authenticated TLS or an equivalent short-lived workload identity with explicit audience and rotation. A static shared secret may be used only as a documented initial deployment compromise with strict storage and rotation controls.
+**First-release deployment:** the Signer is a separate local process running on the user's computer alongside the AgentGuard Gateway. It communicates over a local protected IPC channel (prefer a Unix domain socket on supported Unix systems; use an equivalent local named pipe on Windows). The socket/pipe must be restricted to the intended OS user and protected with OS access controls. Do not expose the local Signer endpoint on a network interface by default.
+
+The Signer uses a dedicated installation identity. The Gateway must authenticate the local peer using the strongest practical OS-supported peer-credential mechanism and verify that the identity is authorized for this AgentGuard installation. Agent tokens and owner/admin tokens are not acceptable Signer credentials. Do not fall back to unauthenticated localhost HTTP: loopback is not an identity boundary.
+
+Remote Signer deployments are out of scope for the first release. If introduced later, use mTLS or an equivalent short-lived workload identity with explicit audience, rotation, and revocation; do not simply expose the local IPC endpoint remotely.
 
 The following credentials are not interchangeable:
 - agent token: authorizes agent proposal submission only;
@@ -166,7 +176,7 @@ The following credentials are not interchangeable:
 
 ### 6.2 Fetch and claim authorization
 
-The Signer requests a claim using only the `authorization_id` and its authenticated identity.
+The Signer requests a claim using `authorization_id`, a cryptographically random `claim_id` generated once and durably recorded by the Signer before the first claim request, and its authenticated installation identity. The same `claim_id` must be reused for every retry of that logical claim.
 
 The Gateway must, in one SQLite `BEGIN IMMEDIATE` transaction:
 
@@ -175,11 +185,17 @@ The Gateway must, in one SQLite `BEGIN IMMEDIATE` transaction:
 3. Verify that the authorization is `ACTIVE`, not revoked, and not expired.
 4. Verify that the permit audience matches this Signer.
 5. Verify that the policy revision/hash is still current.
-6. Atomically transition `ACTIVE -> CLAIMED`, recording the Signer identity and claim timestamp.
+6. Atomically transition `ACTIVE -> CLAIMED`, recording the Signer identity, `claim_id`, and claim timestamp.
 7. Append the corresponding audit event.
 8. Commit before returning the exact stored signed permit and canonical transaction snapshot.
 
-If any check fails, no claim is created and no permit is returned. A duplicate claim by the same Signer must return a stable already-claimed result or the previously persisted claim response; it must not create a second signing opportunity. A different Signer must not be able to take over a claimed authorization automatically.
+Claim idempotency rules are strict:
+- Same authorization + same authenticated Signer + same `claim_id`: return the same persisted claim result and byte-identical permit. This recovers a lost claim response and does not create a new claim.
+- Same authorization + same Signer + different `claim_id`: return a conflict; do not create another claim.
+- Same authorization + different Signer: return a conflict; no automatic takeover.
+- A retry must never change the permit, transaction snapshot, audience, or claim identity.
+
+If any initial check fails, no claim is created and no permit is returned. The Signer must durably store `claim_id` and its local claim state before sending the request. If the response is lost, it may retry with the same `claim_id`. If the Signer later cannot determine whether it invoked the wallet key facility, its local state becomes `UNKNOWN` and it must not sign again even though the Gateway can return the same claim response.
 
 The claim operation is the single serialization point for claim-vs-revoke. A separate read followed by a later claim is unsafe because it creates a time-of-check/time-of-use race.
 
@@ -200,8 +216,8 @@ Proposed states:
 - `CONFIRMED`: a later chain-tracking component verifies the required confirmation condition.
 - `REVOKED`: owner revoked before claim.
 - `EXPIRED`: validity window ended before claim.
-- `FAILED`: a trusted component can prove that no signature/broadcast side effect occurred for the failed stage.
-- `UNKNOWN`: an external side effect may have occurred, but the system cannot establish the outcome safely.
+- `FAILED`: a pre-signing failure only; a trusted Signer can prove that no signing operation was invoked and no signed bytes exist.
+- `UNKNOWN`: a signing or broadcast side effect may have occurred, but the system cannot establish the outcome safely. This state must never be automatically reset to `ACTIVE` or trigger another signature.
 
 Allowed transitions:
 
@@ -211,10 +227,12 @@ Allowed transitions:
 | `ACTIVE` | `REVOKED` | Owner revokes before claim |
 | `ACTIVE` | `EXPIRED` | Expiry observed before claim |
 | `CLAIMED` | `SIGNED` | Signer persisted signed bytes and reports success |
-| `CLAIMED` | `FAILED` | Signer proves signing did not occur |
+| `CLAIMED` | `FAILED` | Signer proves no signing call was made and no signature exists |
 | `CLAIMED` | `UNKNOWN` | Signing may have occurred; outcome cannot be proven |
 | `SIGNED` | `BROADCAST` | Broadcaster reports submission |
 | `SIGNED` | `UNKNOWN` | Broadcast outcome is ambiguous |
+
+There is deliberately no transition from `SIGNED` to `FAILED`: once signed raw bytes exist, they may still be broadcast. A Broadcaster transport error is not proof that the transaction cannot later be submitted.
 | `BROADCAST` | `CONFIRMED` | Chain tracker verifies required confirmation |
 | `BROADCAST` | `UNKNOWN` | Chain outcome cannot be established |
 
@@ -232,7 +250,7 @@ Once claim succeeds, the Signer may already be about to use the wallet key. A la
 
 ### 7.2 Expiry
 
-Expiry is checked using server-generated UTC timestamps, not an agent-provided clock. The TTL must be short and configurable within a bounded range. The default duration and maximum duration remain open decisions and must be chosen before implementation.
+Expiry is checked using server-generated UTC timestamps, not an agent-provided clock. For the first release, use a **5-minute default TTL** and a **15-minute maximum TTL**. These are conservative starting defaults, not cryptographic guarantees; keep them configurable only within the enforced bound. Expiry prevents a new claim after `expires_at`. It does not cancel an authorization already in `CLAIMED`, and it cannot invalidate a signature that already exists.
 
 Expiry prevents a new claim after `expires_at`. It does not cancel an authorization already in `CLAIMED`, and it cannot invalidate a signature that already exists.
 
@@ -253,11 +271,13 @@ Before signing, the Signer must:
 11. Recover and verify the sender from the signed transaction.
 12. Persist the signed result durably before reporting `SIGNED` or releasing bytes to the Broadcaster.
 
-The current Gateway accepts a caller-provided nonce. This is only an intent field, not proof that the nonce is available. The Signer must independently check chain state and coordinate concurrent operations for the same wallet. The exact pending-nonce policy, replacement behavior, and provider-failure handling remain open design decisions. The Signer must fail closed on stale, conflicting, or unverifiable nonce state.
+The current Gateway accepts a caller-provided nonce. This is only an intent field, not proof that the nonce is available. The local Signer must serialize all signing attempts per wallet (including attempts across its own processes) and persist a wallet-scoped nonce/signing journal. Immediately before signing, it must query the configured Sepolia provider for the pending nonce and compare it with its durable journal and the approved nonce. If the approved nonce is stale, already consumed, conflicting with another local pending operation, or cannot be verified because providers disagree or are unavailable, fail closed; do not silently substitute a different nonce.
+
+The first release should support one configured authoritative RPC endpoint per wallet, with explicit chain-ID verification. Provider failover must not silently change nonce conclusions. External wallets or applications that can use the same key outside the Signer can still race the nonce; the Signer cannot fully prevent that. Detect conflicts and require reconciliation rather than assuming exclusive control.
 
 ## 9. Signer persistence and idempotency
 
-The Signer needs its own durable journal, separate from AgentGuard's SQLite database. At minimum it records:
+The Signer needs its own durable journal, separate from AgentGuard's SQLite database. For every authorization, it must persist the generated `claim_id` before the first claim request and record enough state to recover safely after a process or machine crash. At minimum it records:
 
 - authorization ID and permit `jti`;
 - permit digest and transaction digest;
@@ -359,7 +379,7 @@ No automatic fallback may bypass the Gateway or policy checks. No generic worker
 
 The recommended sequence is:
 
-1. **Review and accept this RFC.** Resolve the open decisions below.
+1. **Review and accept this RFC.** The first-release architecture decisions are recorded in Section 16; do not implement until the remaining gates are reviewed.
 2. **Policy revision and invalidation.** Add explicit versioning before any signer consumes permits.
 3. **Authorization lifecycle.** Add expiry, atomic claim, terminal states, and claim/revoke race tests without real keys.
 4. **Signed permit envelope.** Define canonical encoding, key storage/rotation, and cross-language test vectors.
@@ -372,12 +392,22 @@ Each stage should be a small, independently reviewed change. Do not implement a 
 
 ## 16. Open decisions before implementation
 
-1. What deployment model should the first Signer support: same-machine local process, user-operated remote service, or both?
-2. Should Signer authentication use mTLS as the required baseline, or is a short-lived signed workload identity more practical for the first release?
-3. Where will the AgentGuard permit-issuer private key live, and how will key rotation/recovery work?
-4. What default and maximum authorization TTL are appropriate?
-5. What exact canonical encoding and signature standard will be adopted?
-6. How should the Signer coordinate pending nonces across multiple RPC providers and concurrent wallet operations?
-7. What external checkpoint or independently protected journal is feasible to strengthen lifecycle integrity against SQLite write access?
+### Resolved for the first local MVP
 
-These decisions should be resolved explicitly. They must not be silently guessed during implementation.
+1. **Deployment:** one local Signer process on the user's computer, alongside AgentGuard. Remote Signer is deferred.
+2. **Authentication:** local protected IPC with OS peer identity/access controls. No network listener by default. mTLS/workload identity is deferred until a remote deployment is justified.
+3. **Permit issuer key:** separate per-installation Ed25519 key in the OS-protected credential/secret store; never SQLite or plaintext configuration. Key rotation/recovery must be implemented before production use.
+4. **TTL:** 5-minute default, 15-minute maximum, enforced by the Gateway.
+5. **Encoding/signature:** RFC 8785 JCS canonical JSON + detached Ed25519 signature with fixed domain separation and no algorithm negotiation.
+6. **Nonce coordination:** serialize per wallet, persist a local nonce/signing journal, query pending nonce immediately before signing, and fail closed on stale/conflicting/unverifiable state. The first release uses one configured authoritative RPC endpoint per wallet; external use of the same wallet remains a race risk.
+7. **Lifecycle integrity:** retain SQLite as the first local authoritative store, enforce OS file permissions, and maintain an independent Signer journal. Explicitly do not claim protection against an attacker who can write the Gateway database or control the host. External signed checkpoints are deferred.
+
+### Remaining implementation gates
+
+- Define and test the exact IPC protocol and OS peer-credential checks for supported platforms.
+- Define permit key generation, OS secret-store adapters, rotation, and recovery behavior.
+- Define JCS/Ed25519 test vectors and strict parser behavior.
+- Define exact nonce reconciliation and safe reservation-release rules after `SIGNED`/`UNKNOWN`.
+- Add policy versioning before any Signer integration.
+
+These are implementation gates, not permission to make silent assumptions. The RFC remains **Proposed** until reviewed and accepted.
