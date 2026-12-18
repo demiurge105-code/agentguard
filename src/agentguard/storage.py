@@ -117,6 +117,8 @@ class SQLitePolicyStore:
                 raise
 
             with connection:
+                # Serialize schema changes and policy backfill as one migration.
+                connection.execute("BEGIN IMMEDIATE")
                 connection.execute(
                     """CREATE TABLE IF NOT EXISTS policies (
                         policy_id TEXT PRIMARY KEY,
@@ -643,7 +645,11 @@ class SQLitePolicyStore:
         # Legacy rows are accepted without metadata only by the migration
         # backfill path. Operational reads must verify the persisted digest.
         keys = set(row.keys())
-        if "policy_version" in keys and "policy_hash" in keys:
+        has_version = "policy_version" in keys
+        has_hash = "policy_hash" in keys
+        if has_version != has_hash:
+            raise RuntimeError("Stored policy version metadata is incomplete.")
+        if has_version:
             version = row["policy_version"]
             stored_hash = row["policy_hash"]
             if (
