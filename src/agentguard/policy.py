@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from dataclasses import dataclass, field
 from decimal import Decimal, localcontext
 from enum import Enum
@@ -155,6 +157,45 @@ def check_transaction(request: TransactionRequest, policy: Policy) -> Decision:
         )
     return Decision(True, DecisionReason.ALLOWED, "Transaction is allowed by the policy.")
 
+
+def _canonical_decimal(value: Decimal) -> str:
+    """Encode a finite Decimal without context rounding or scale ambiguity."""
+    parts = value.as_tuple()
+    digits = list(parts.digits)
+    exponent = parts.exponent
+    if not any(digits):
+        return "0"
+    while len(digits) > 1 and digits[-1] == 0:
+        digits.pop()
+        exponent += 1
+    exact_value = Decimal((parts.sign, tuple(digits), exponent))
+    return format(exact_value, "f")
+
+
+def policy_fingerprint(policy: Policy) -> str:
+    """Return a stable SHA-256 fingerprint for decision-relevant policy rules.
+
+    The versioned domain separator prevents this digest from being confused
+    with hashes used for other AgentGuard objects. Decimal values are encoded
+    without context rounding; recipients are normalized by Policy and sorted
+    so set iteration order is irrelevant.
+    """
+    if not isinstance(policy, Policy):
+        raise ValueError("policy must be a Policy.")
+
+    canonical = {
+        "allowed_recipients": sorted(policy.allowed_recipients),
+        "chain_id": policy.chain_id,
+        "daily_limit": _canonical_decimal(policy.daily_limit),
+        "max_transaction": _canonical_decimal(policy.max_transaction),
+    }
+    payload = json.dumps(
+        canonical,
+        ensure_ascii=True,
+        separators=(",", ":"),
+        sort_keys=True,
+    ).encode("utf-8")
+    return hashlib.sha256(b"agentguard.policy-rules.v1\x00" + payload).hexdigest()
 
 def _deny(reason_code: DecisionReason, reason: str) -> Decision:
     return Decision(False, reason_code, reason)

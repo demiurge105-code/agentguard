@@ -333,7 +333,7 @@ The current implementation consists of:
 - **FastAPI interface** — exposes owner-authenticated policy management, the backward-compatible `/check-transaction` endpoint, and an enqueue-only `/gateway/operations` endpoint.
 - **Tests and examples** — demonstrate and verify the simulation behaviour.
 
-See [docs/architecture.md](docs/architecture.md) for more detail.
+See [docs/architecture.md](docs/architecture.md) for more detail. See [docs/policy-versioning.md](docs/policy-versioning.md) for the policy version and fingerprint format.
 
 ## Roadmap
 

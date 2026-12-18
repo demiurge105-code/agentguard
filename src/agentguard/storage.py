@@ -21,6 +21,7 @@ from agentguard.policy import (
     TransactionRequest,
     check_transaction,
     check_evm_transaction,
+    policy_fingerprint,
 )
 
 
@@ -116,6 +117,8 @@ class SQLitePolicyStore:
                 raise
 
             with connection:
+                # Serialize schema changes and policy backfill as one migration.
+                connection.execute("BEGIN IMMEDIATE")
                 connection.execute(
                     """CREATE TABLE IF NOT EXISTS policies (
                         policy_id TEXT PRIMARY KEY,
@@ -124,7 +127,9 @@ class SQLitePolicyStore:
                         allowed_recipients TEXT NOT NULL,
                         created_at TEXT NOT NULL,
                         chain_id TEXT,
-                        agent_token_hash TEXT
+                        agent_token_hash TEXT,
+                        policy_version INTEGER NOT NULL DEFAULT 1 CHECK (policy_version >= 1),
+                        policy_hash TEXT
                     )"""
                 )
                 # Add nullable columns when upgrading older databases. A missing
@@ -141,6 +146,32 @@ class SQLitePolicyStore:
                     connection.execute(
                         "ALTER TABLE policies ADD COLUMN chain_id TEXT"
                     )
+                if "policy_version" not in columns:
+                    connection.execute(
+                        "ALTER TABLE policies ADD COLUMN policy_version INTEGER NOT NULL DEFAULT 1"
+                    )
+                if "policy_hash" not in columns:
+                    connection.execute(
+                        "ALTER TABLE policies ADD COLUMN policy_hash TEXT"
+                    )
+
+                # Backfill legacy rows inside the same initialization transaction.
+                # Invalid legacy rules abort startup rather than receiving a
+                # fingerprint for a policy the engine cannot safely load.
+                legacy_rows = connection.execute(
+                    """SELECT policy_id, max_transaction, daily_limit,
+                              allowed_recipients, chain_id
+                    FROM policies WHERE policy_hash IS NULL"""
+                ).fetchall()
+                for legacy_row in legacy_rows:
+                    legacy_policy = self._policy(legacy_row)
+                    connection.execute(
+                        "UPDATE policies SET policy_hash = ? WHERE policy_id = ? AND policy_hash IS NULL",
+                        (policy_fingerprint(legacy_policy), legacy_row["policy_id"]),
+                    )
+                # Commit this migration unit before the later job-table migration,
+                # which opens its own explicit BEGIN IMMEDIATE transaction.
+                connection.commit()
 
                 connection.execute(
                     """CREATE TABLE IF NOT EXISTS daily_reservations (
@@ -480,8 +511,9 @@ class SQLitePolicyStore:
                 connection.execute(
                     """INSERT INTO policies (
                         policy_id, max_transaction, daily_limit,
-                        allowed_recipients, created_at, chain_id, agent_token_hash
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                        allowed_recipients, created_at, chain_id, agent_token_hash,
+                        policy_version, policy_hash
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)""",
                     (
                         policy_id,
                         str(policy.max_transaction),
@@ -490,6 +522,7 @@ class SQLitePolicyStore:
                         created_at,
                         policy.chain_id,
                         agent_token_hash,
+                        policy_fingerprint(policy),
                     ),
                 )
         finally:
@@ -606,12 +639,31 @@ class SQLitePolicyStore:
 
     @staticmethod
     def _policy(row: sqlite3.Row) -> Policy:
-        return Policy(
+        policy = Policy(
             row["max_transaction"],
             row["daily_limit"],
             json.loads(row["allowed_recipients"]),
             chain_id=row["chain_id"],
         )
+        # Legacy rows are accepted without metadata only by the migration
+        # backfill path. Operational reads must verify the persisted digest.
+        keys = set(row.keys())
+        has_version = "policy_version" in keys
+        has_hash = "policy_hash" in keys
+        if has_version != has_hash:
+            raise RuntimeError("Stored policy version metadata is incomplete.")
+        if has_version:
+            version = row["policy_version"]
+            stored_hash = row["policy_hash"]
+            if (
+                type(version) is not int
+                or version != 1
+                or not isinstance(stored_hash, str)
+                or len(stored_hash) != 64
+                or not hmac.compare_digest(stored_hash, policy_fingerprint(policy))
+            ):
+                raise RuntimeError("Stored policy version or fingerprint is invalid.")
+        return policy
 
     @staticmethod
     def _decision(row: sqlite3.Row) -> Decision:
@@ -625,7 +677,8 @@ class SQLitePolicyStore:
         connection = self._connect()
         try:
             row = connection.execute(
-                """SELECT max_transaction, daily_limit, allowed_recipients, chain_id
+                """SELECT max_transaction, daily_limit, allowed_recipients, chain_id,
+                          policy_version, policy_hash
                 FROM policies WHERE policy_id = ?""",
                 (policy_id,),
             ).fetchone()
@@ -651,7 +704,7 @@ class SQLitePolicyStore:
         try:
             row = connection.execute(
                 """SELECT max_transaction, daily_limit, allowed_recipients,
-                          chain_id, agent_token_hash
+                          chain_id, agent_token_hash, policy_version, policy_hash
                 FROM policies WHERE policy_id = ?""",
                 (policy_id,),
             ).fetchone()
@@ -1139,7 +1192,7 @@ class SQLitePolicyStore:
             timestamp = reference_time.isoformat()
             policy_row = connection.execute(
                 """SELECT max_transaction, daily_limit, allowed_recipients, chain_id,
-                          agent_token_hash
+                          agent_token_hash, policy_version, policy_hash
                 FROM policies WHERE policy_id = ?""",
                 (policy_id,),
             ).fetchone()
@@ -1151,6 +1204,7 @@ class SQLitePolicyStore:
             if not stored_hash or not hmac.compare_digest(stored_hash, supplied_hash):
                 connection.commit()
                 return None
+            policy = self._policy(policy_row)
 
             previous = connection.execute(
                 """SELECT operations.*, reservations.reservation_status AS reservation_status,
@@ -1176,7 +1230,6 @@ class SQLitePolicyStore:
                 connection.commit()
                 return operation
 
-            policy = self._policy(policy_row)
             if policy.chain_id is not None and policy.chain_id.startswith("eip155:"):
                 raise ValueError("EVM policies must use begin_evm_gateway_operation.")
             if policy.chain_id != chain_id:
@@ -1352,7 +1405,7 @@ class SQLitePolicyStore:
             timestamp = reference_time.isoformat()
             policy_row = connection.execute(
                 """SELECT max_transaction, daily_limit, allowed_recipients, chain_id,
-                          agent_token_hash
+                          agent_token_hash, policy_version, policy_hash
                 FROM policies WHERE policy_id = ?""",
                 (parsed_policy_id,),
             ).fetchone()
@@ -1364,6 +1417,7 @@ class SQLitePolicyStore:
             if not stored_hash or not hmac.compare_digest(stored_hash, supplied_hash):
                 connection.commit()
                 return None
+            policy = self._policy(policy_row)
 
             previous = connection.execute(
                 """SELECT operations.*, reservations.reservation_status AS reservation_status,
@@ -1401,7 +1455,6 @@ class SQLitePolicyStore:
                 connection.commit()
                 return operation
 
-            policy = self._policy(policy_row)
             if policy.chain_id != transaction.chain_ref:
                 raise ValueError("EVM transaction chain does not match the stored policy chain.")
 
@@ -2421,7 +2474,7 @@ class SQLitePolicyStore:
             utc_day = reference_time.date().isoformat()
             policy_row = connection.execute(
                 """SELECT max_transaction, daily_limit, allowed_recipients, chain_id,
-                          agent_token_hash
+                          agent_token_hash, policy_version, policy_hash
                 FROM policies WHERE policy_id = ?""",
                 (policy_id,),
             ).fetchone()
