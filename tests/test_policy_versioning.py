@@ -1,6 +1,5 @@
 """Tests for stable policy version metadata and legacy database migration."""
 
-import hashlib
 import json
 import sqlite3
 import uuid
@@ -25,12 +24,19 @@ def test_policy_fingerprint_is_independent_of_decimal_scale_and_recipient_order(
         (Policy("11", "25", ["alice", "bob"]),),
         (Policy("10", "26", ["alice", "bob"]),),
         (Policy("10", "25", ["alice"]),),
-        (Policy("10", "25", ["alice", "bob"], chain_id="eip155:11155111"),),
     ],
 )
 def test_policy_fingerprint_changes_when_a_decision_rule_changes(changed):
     baseline = Policy("10", "25", ["alice", "bob"])
     assert policy_fingerprint(changed) != policy_fingerprint(baseline)
+
+
+def test_policy_fingerprint_includes_chain_id():
+    recipient = "0x" + "1" * 40
+    legacy = Policy("10", "25", [recipient])
+    chain_bound = Policy("10", "25", [recipient], chain_id="eip155:11155111")
+
+    assert policy_fingerprint(legacy) != policy_fingerprint(chain_bound)
 
 
 def test_new_policy_persists_version_and_fingerprint(tmp_path):
