@@ -360,8 +360,15 @@ def test_claimed_authorization_is_not_expired_or_released(tmp_path):
     connection = store._connect()
     try:
         connection.execute(
-            "UPDATE evm_authorizations SET claimed_at = ? WHERE operation_id = ?",
-            ("2026-12-07T12:01:00+00:00", operation["operation_id"]),
+            """UPDATE evm_authorizations
+            SET claimed_at = ?, claim_id = ?, claimed_by = ?
+            WHERE operation_id = ?""",
+            (
+                "2026-12-07T12:01:00+00:00",
+                str(uuid.uuid4()),
+                "test-signer",
+                operation["operation_id"],
+            ),
         )
         connection.commit()
     finally:
@@ -402,8 +409,15 @@ def test_claimed_authorization_cannot_be_revoked(tmp_path):
     connection = store._connect()
     try:
         connection.execute(
-            "UPDATE evm_authorizations SET claimed_at = ? WHERE operation_id = ?",
-            ("2026-12-07T12:01:00+00:00", operation["operation_id"]),
+            """UPDATE evm_authorizations
+            SET claimed_at = ?, claim_id = ?, claimed_by = ?
+            WHERE operation_id = ?""",
+            (
+                "2026-12-07T12:01:00+00:00",
+                str(uuid.uuid4()),
+                "test-signer",
+                operation["operation_id"],
+            ),
         )
         connection.commit()
     finally:
@@ -481,6 +495,10 @@ def test_legacy_authorization_migration_backfills_original_expiry_once(tmp_path)
     assert authorization["expires_at"] == "2026-12-07T12:05:00+00:00"
     assert authorization["expired_at"] is None
     assert authorization["claimed_at"] is None
+    assert authorization["claim_id"] is None
+    assert authorization["claimed_by"] is None
+    assert authorization["policy_version"] == 1
+    assert len(authorization["policy_hash"]) == 64
     assert migrated_store.get_gateway_operation_by_id(operation_id)["reservation_status"] == "RESERVED"
 
     # A restart must preserve the backfilled deadline rather than renew it.
@@ -772,3 +790,69 @@ def test_claim_rejects_invalid_claim_and_signer_identifiers(tmp_path):
     with pytest.raises(ValueError, match="signer_id"):
         store.claim_evm_authorization(operation["operation_id"], str(uuid.uuid4()), "signer\\n")
 
+
+
+
+def test_legacy_claimed_at_without_claim_identity_fails_closed(tmp_path):
+    path = tmp_path / "legacy-unattributed-claim.db"
+    store, policy_id = make_store(path)
+    operation = submit(store, policy_id)
+    connection = sqlite3.connect(path)
+    try:
+        connection.execute("ALTER TABLE evm_authorizations ADD COLUMN claimed_at TEXT")
+        connection.execute(
+            "UPDATE evm_authorizations SET claimed_at = ? WHERE operation_id = ?",
+            ("2026-12-07T12:01:00+00:00", operation["operation_id"]),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    with pytest.raises(RuntimeError, match="no claim identity"):
+        SQLitePolicyStore(path)
+
+    connection = sqlite3.connect(path)
+    try:
+        columns = {row[1] for row in connection.execute("PRAGMA table_info(evm_authorizations)")}
+        assert "claim_id" not in columns
+        assert "claimed_by" not in columns
+        row = connection.execute(
+            "SELECT claimed_at FROM evm_authorizations WHERE operation_id = ?",
+            (operation["operation_id"],),
+        ).fetchone()
+        assert row == ("2026-12-07T12:01:00+00:00",)
+    finally:
+        connection.close()
+
+
+def test_claim_identity_fields_are_atomic_and_immutable(tmp_path):
+    store, policy_id = make_store(tmp_path / "claim-field-invariants.db")
+    operation = submit(store, policy_id)
+
+    connection = store._connect()
+    try:
+        with pytest.raises(sqlite3.IntegrityError, match="claim fields"):
+            connection.execute(
+                "UPDATE evm_authorizations SET claimed_at = ? WHERE operation_id = ?",
+                ("2026-12-07T12:01:00+00:00", operation["operation_id"]),
+            )
+    finally:
+        connection.close()
+
+    store.claim_evm_authorization(
+        operation["operation_id"], str(uuid.uuid4()), "signer-a", now=CLAIM_NOW
+    )
+    authorization = store.get_evm_authorization(operation["operation_id"])
+    connection = store._connect()
+    try:
+        with pytest.raises(sqlite3.IntegrityError, match="immutable"):
+            connection.execute(
+                "UPDATE evm_authorizations SET claim_id = ? WHERE operation_id = ?",
+                (str(uuid.uuid4()), operation["operation_id"]),
+            )
+    finally:
+        connection.close()
+
+    unchanged = store.get_evm_authorization(operation["operation_id"])
+    assert unchanged["claim_id"] == authorization["claim_id"]
+    assert unchanged["claimed_by"] == "signer-a"
