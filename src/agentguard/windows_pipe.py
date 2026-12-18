@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import re
 import sys
-from typing import Iterable
 
 _PIPE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _SID_RE = re.compile(r"^S-1-(?:[0-9]+-){1,14}[0-9]+$")
@@ -37,7 +36,9 @@ def _validated_sids(
     owner_sid: str, gateway_service_sid: str | None
 ) -> tuple[str, ...]:
     if not isinstance(owner_sid, str) or not _SID_RE.fullmatch(owner_sid):
-        raise WindowsPipeConfigurationError("owner_sid must be a valid textual Windows SID.")
+        raise WindowsPipeConfigurationError(
+            "owner_sid must be a valid textual Windows SID."
+        )
 
     values = [owner_sid]
     if gateway_service_sid is not None:
@@ -92,7 +93,6 @@ def create_server_pipe(
     if sys.platform != "win32":
         raise OSError("Windows Named Pipes are available only on Windows.")
 
-    import win32con
     import win32pipe
 
     name = pipe_name(installation_id)
@@ -100,6 +100,7 @@ def create_server_pipe(
 
     required = (
         "PIPE_REJECT_REMOTE_CLIENTS",
+        "FILE_FLAG_FIRST_PIPE_INSTANCE",
         "PIPE_ACCESS_DUPLEX",
         "PIPE_TYPE_BYTE",
         "PIPE_READMODE_BYTE",
@@ -111,12 +112,10 @@ def create_server_pipe(
             "Installed pywin32 lacks required Named Pipe constants: "
             + ", ".join(missing)
         )
-    if not hasattr(win32con, "FILE_FLAG_FIRST_PIPE_INSTANCE"):
-        raise RuntimeError("Installed pywin32 lacks FILE_FLAG_FIRST_PIPE_INSTANCE.")
 
     open_mode = (
         win32pipe.PIPE_ACCESS_DUPLEX
-        | win32con.FILE_FLAG_FIRST_PIPE_INSTANCE
+        | win32pipe.FILE_FLAG_FIRST_PIPE_INSTANCE
     )
     pipe_mode = (
         win32pipe.PIPE_TYPE_BYTE
