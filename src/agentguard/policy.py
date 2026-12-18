@@ -158,7 +158,6 @@ def check_transaction(request: TransactionRequest, policy: Policy) -> Decision:
     return Decision(True, DecisionReason.ALLOWED, "Transaction is allowed by the policy.")
 
 
-
 def _canonical_decimal(value: Decimal) -> str:
     """Encode a finite Decimal without context rounding or scale ambiguity."""
     parts = value.as_tuple()
