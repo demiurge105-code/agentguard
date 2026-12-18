@@ -2465,7 +2465,7 @@ class SQLitePolicyStore:
             utc_day = reference_time.date().isoformat()
             policy_row = connection.execute(
                 """SELECT max_transaction, daily_limit, allowed_recipients, chain_id,
-                          agent_token_hash
+                          agent_token_hash, policy_version, policy_hash
                 FROM policies WHERE policy_id = ?""",
                 (policy_id,),
             ).fetchone()
