@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from dataclasses import dataclass, field
 from decimal import Decimal, localcontext
 from enum import Enum
@@ -154,6 +156,33 @@ def check_transaction(request: TransactionRequest, policy: Policy) -> Decision:
             "Recipient is not in the allowed-recipient list.",
         )
     return Decision(True, DecisionReason.ALLOWED, "Transaction is allowed by the policy.")
+
+
+
+def policy_fingerprint(policy: Policy) -> str:
+    """Return a stable SHA-256 fingerprint for decision-relevant policy rules.
+
+    The versioned domain separator prevents this digest from being confused
+    with hashes used for other AgentGuard objects. Decimal values are encoded
+    as normalized fixed-point strings; recipients are already chain-normalized
+    by Policy and are sorted to make set iteration order irrelevant.
+    """
+    if not isinstance(policy, Policy):
+        raise ValueError("policy must be a Policy.")
+
+    canonical = {
+        "allowed_recipients": sorted(policy.allowed_recipients),
+        "chain_id": policy.chain_id,
+        "daily_limit": format(policy.daily_limit.normalize(), "f"),
+        "max_transaction": format(policy.max_transaction.normalize(), "f"),
+    }
+    payload = json.dumps(
+        canonical,
+        ensure_ascii=True,
+        separators=(",", ":"),
+        sort_keys=True,
+    ).encode("utf-8")
+    return hashlib.sha256(b"agentguard.policy-rules.v1\\x00" + payload).hexdigest()
 
 
 def _deny(reason_code: DecisionReason, reason: str) -> Decision:
