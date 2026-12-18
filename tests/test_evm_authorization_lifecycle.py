@@ -788,7 +788,9 @@ def test_claim_rejects_invalid_claim_and_signer_identifiers(tmp_path):
     with pytest.raises(ValueError, match="signer_id"):
         store.claim_evm_authorization(operation["operation_id"], str(uuid.uuid4()), " signer-a")
     with pytest.raises(ValueError, match="signer_id"):
-        store.claim_evm_authorization(operation["operation_id"], str(uuid.uuid4()), "signer\\n")
+        store.claim_evm_authorization(
+            operation["operation_id"], str(uuid.uuid4()), "signer" + chr(10)
+        )
 
 
 
@@ -832,7 +834,7 @@ def test_claim_identity_fields_are_atomic_and_immutable(tmp_path):
 
     connection = store._connect()
     try:
-        with pytest.raises(sqlite3.IntegrityError, match="claim fields"):
+        with pytest.raises(sqlite3.IntegrityError, match="claim identity"):
             connection.execute(
                 "UPDATE evm_authorizations SET claimed_at = ? WHERE operation_id = ?",
                 ("2026-12-07T12:01:00+00:00", operation["operation_id"]),
