@@ -393,3 +393,28 @@ def test_expired_idempotent_retry_does_not_reissue_or_extend_authorization(tmp_p
     assert current["expires_at"] == original["expires_at"]
     assert current["expired_at"] == "2026-12-07T12:06:00+00:00"
     assert retry["reservation_status"] == "RELEASED"
+
+
+def test_claimed_authorization_cannot_be_revoked(tmp_path):
+    store, policy_id = make_store(tmp_path / "claimed-revoke.db")
+    operation = submit(store, policy_id)
+    connection = store._connect()
+    try:
+        connection.execute(
+            "UPDATE evm_authorizations SET claimed_at = ? WHERE operation_id = ?",
+            ("2026-12-07T12:01:00+00:00", operation["operation_id"]),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    with pytest.raises(RuntimeError, match="Claimed EVM authorization"):
+        store.revoke_evm_authorization(
+            operation["operation_id"],
+            "Attempted cancellation after claim.",
+            now=datetime(2026, 12, 7, 12, 2, tzinfo=timezone.utc),
+        )
+    authorization = store.get_evm_authorization(operation["operation_id"])
+    inspected = store.get_gateway_operation_by_id(operation["operation_id"])
+    assert authorization["revoked_at"] is None
+    assert inspected["reservation_status"] == "RESERVED"
