@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import sys
 import uuid
 
@@ -41,7 +42,7 @@ def test_windows_pipe_creation_is_not_available_on_other_platforms() -> None:
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Requires real Windows Named Pipe APIs.")
-def test_security_descriptor_contains_only_configured_sids() -> None:
+def test_security_descriptor_limits_owner_and_service_rights() -> None:
     import win32security
 
     owner_sid = "S-1-5-18"
@@ -55,9 +56,11 @@ def test_security_descriptor_contains_only_configured_sids() -> None:
     )
 
     assert sddl.startswith("D:")
-    assert sddl.count("(A;;GA;;;") == 2
     assert owner_sid in sddl
     assert service_sid in sddl
+    assert re.search(r"0x0*120003", sddl, re.IGNORECASE)
+    assert re.search(r"0x0*120007", sddl, re.IGNORECASE)
+    assert "GA" not in sddl
     assert ";;;WD)" not in sddl  # Everyone
     assert ";;;BU)" not in sddl  # Built-in Users
     assert ";;;AU)" not in sddl  # Authenticated Users
@@ -65,7 +68,7 @@ def test_security_descriptor_contains_only_configured_sids() -> None:
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Requires real Windows Named Pipe APIs.")
-def test_server_pipe_applies_dacl_and_rejects_name_collision() -> None:
+def test_server_pipe_applies_restricted_dacl_and_rejects_name_collision() -> None:
     import pywintypes
     import win32api
     import win32con
@@ -86,8 +89,6 @@ def test_server_pipe_applies_dacl_and_rejects_name_collision() -> None:
     server = create_server_pipe(installation_id, current_sid_text)
     try:
         assert server
-        # Read the DACL back from the actual kernel pipe object, rather than
-        # testing only the SECURITY_ATTRIBUTES object passed to CreateNamedPipe.
         descriptor = win32security.GetKernelObjectSecurity(
             server, win32security.DACL_SECURITY_INFORMATION
         )
@@ -97,6 +98,8 @@ def test_server_pipe_applies_dacl_and_rejects_name_collision() -> None:
             win32security.DACL_SECURITY_INFORMATION,
         )
         assert current_sid_text in sddl
+        assert re.search(r"0x0*120007", sddl, re.IGNORECASE)
+        assert "GA" not in sddl
         assert ";;;WD)" not in sddl
         assert ";;;BU)" not in sddl
         assert ";;;AU)" not in sddl
