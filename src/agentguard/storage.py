@@ -247,6 +247,15 @@ class SQLitePolicyStore:
                         revoked_at TEXT,
                         expired_at TEXT,
                         claimed_at TEXT,
+                        claim_id TEXT,
+                        claimed_by TEXT,
+                        policy_version INTEGER,
+                        policy_hash TEXT,
+                        CHECK (
+                            (claimed_at IS NULL AND claim_id IS NULL AND claimed_by IS NULL)
+                            OR
+                            (claimed_at IS NOT NULL AND claim_id IS NOT NULL AND claimed_by IS NOT NULL)
+                        ),
                         FOREIGN KEY (operation_id) REFERENCES gateway_operations(operation_id),
                         FOREIGN KEY (policy_id) REFERENCES policies(policy_id)
                     )"""
@@ -273,6 +282,98 @@ class SQLitePolicyStore:
                     connection.execute(
                         "ALTER TABLE evm_authorizations ADD COLUMN claimed_at TEXT"
                     )
+                if "claim_id" not in authorization_columns:
+                    connection.execute(
+                        "ALTER TABLE evm_authorizations ADD COLUMN claim_id TEXT"
+                    )
+                if "claimed_by" not in authorization_columns:
+                    connection.execute(
+                        "ALTER TABLE evm_authorizations ADD COLUMN claimed_by TEXT"
+                    )
+                if "policy_version" not in authorization_columns:
+                    connection.execute(
+                        "ALTER TABLE evm_authorizations ADD COLUMN policy_version INTEGER"
+                    )
+                if "policy_hash" not in authorization_columns:
+                    connection.execute(
+                        "ALTER TABLE evm_authorizations ADD COLUMN policy_hash TEXT"
+                    )
+
+                # A legacy claimed_at without an authenticated claim identity cannot
+                # be safely attributed or retried. Refuse startup instead of inventing
+                # a Signer identity or silently reopening the authorization.
+                unattributed_claim = connection.execute(
+                    """SELECT operation_id FROM evm_authorizations
+                    WHERE claimed_at IS NOT NULL
+                      AND (claim_id IS NULL OR claimed_by IS NULL)
+                    LIMIT 1"""
+                ).fetchone()
+                if unattributed_claim is not None:
+                    raise RuntimeError(
+                        "Legacy claimed EVM authorization has no claim identity; refusing migration."
+                    )
+
+                # Bind each authorization to the exact policy revision used at
+                # issuance. Policy rows are immutable in the current API, but Claim
+                # still compares this snapshot before granting the claim.
+                legacy_policy_snapshots = connection.execute(
+                    """SELECT authorizations.operation_id, policies.max_transaction,
+                              policies.daily_limit, policies.allowed_recipients,
+                              policies.chain_id, policies.policy_version, policies.policy_hash
+                    FROM evm_authorizations AS authorizations
+                    JOIN policies ON policies.policy_id = authorizations.policy_id
+                    WHERE authorizations.policy_version IS NULL
+                       OR authorizations.policy_hash IS NULL"""
+                ).fetchall()
+                for snapshot in legacy_policy_snapshots:
+                    policy = self._policy(snapshot)
+                    connection.execute(
+                        """UPDATE evm_authorizations
+                        SET policy_version = ?, policy_hash = ?
+                        WHERE operation_id = ?
+                          AND (policy_version IS NULL OR policy_hash IS NULL)""",
+                        (snapshot["policy_version"], policy_fingerprint(policy), snapshot["operation_id"]),
+                    )
+
+                connection.execute(
+                    """CREATE UNIQUE INDEX IF NOT EXISTS idx_evm_authorizations_claim_id
+                    ON evm_authorizations(claim_id) WHERE claim_id IS NOT NULL"""
+                )
+                connection.execute(
+                    """CREATE TRIGGER IF NOT EXISTS trg_evm_authorizations_claim_fields_insert
+                    BEFORE INSERT ON evm_authorizations
+                    WHEN NOT (
+                        (NEW.claimed_at IS NULL AND NEW.claim_id IS NULL AND NEW.claimed_by IS NULL)
+                        OR
+                        (NEW.claimed_at IS NOT NULL AND NEW.claim_id IS NOT NULL AND NEW.claimed_by IS NOT NULL)
+                    )
+                    BEGIN
+                        SELECT RAISE(ABORT, 'EVM authorization claim fields must be all NULL or all populated');
+                    END"""
+                )
+                connection.execute(
+                    """CREATE TRIGGER IF NOT EXISTS trg_evm_authorizations_claim_fields_update
+                    BEFORE UPDATE ON evm_authorizations
+                    WHEN NOT (
+                        (
+                            (NEW.claimed_at IS NULL AND NEW.claim_id IS NULL AND NEW.claimed_by IS NULL)
+                            OR
+                            (NEW.claimed_at IS NOT NULL AND NEW.claim_id IS NOT NULL AND NEW.claimed_by IS NOT NULL)
+                        )
+                        AND (
+                            OLD.claimed_at IS NULL
+                            OR (
+                                NEW.claimed_at IS OLD.claimed_at
+                                AND NEW.claim_id IS OLD.claim_id
+                                AND NEW.claimed_by IS OLD.claimed_by
+                            )
+                        )
+                    )
+                    BEGIN
+                        SELECT RAISE(ABORT, 'EVM authorization claim identity is immutable once claimed');
+                    END"""
+                )
+
                 # Preserve original issuance time during migration; never renew TTL.
                 legacy_authorizations = connection.execute(
                     """SELECT operation_id, created_at FROM evm_authorizations
@@ -963,8 +1064,10 @@ class SQLitePolicyStore:
             """SELECT operations.policy_id, operations.status, operations.allowed,
                       operations.reason_code, operations.reason, operations.canonical_intent,
                       reservations.amount, reservations.recipient,
-                      reservations.reservation_status
+                      reservations.reservation_status,
+                      policies.policy_version, policies.policy_hash
             FROM gateway_operations AS operations
+            JOIN policies ON policies.policy_id = operations.policy_id
             LEFT JOIN daily_reservations AS reservations
               ON reservations.policy_id = operations.policy_id
              AND reservations.request_id = 'gateway:' || operations.operation_id
@@ -1030,8 +1133,8 @@ class SQLitePolicyStore:
             """INSERT INTO evm_authorizations (
                 operation_id, policy_id, version, chain_id, sender, recipient,
                 tx_digest, value_wei, maximum_gas_cost_wei, maximum_debit_wei,
-                canonical_json, created_at, expires_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                canonical_json, created_at, expires_at, policy_version, policy_hash
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 binding.operation_id,
                 binding.policy_id,
@@ -1046,6 +1149,8 @@ class SQLitePolicyStore:
                 binding.canonical_json,
                 created_at,
                 (datetime.fromisoformat(created_at).astimezone(timezone.utc) + timedelta(minutes=5)).isoformat(),
+                operation["policy_version"],
+                operation["policy_hash"],
             ),
         )
 
@@ -1129,13 +1234,200 @@ class SQLitePolicyStore:
                 """SELECT operation_id, policy_id, version, chain_id, sender,
                           recipient, tx_digest, value_wei, maximum_gas_cost_wei,
                           maximum_debit_wei, canonical_json, created_at, expires_at,
-                          revoked_at, expired_at, claimed_at
+                          revoked_at, expired_at, claimed_at, claim_id, claimed_by,
+                          policy_version, policy_hash
                 FROM evm_authorizations WHERE operation_id = ?""",
                 (operation_id,),
             ).fetchone()
         finally:
             connection.close()
         return None if row is None else dict(row)
+
+
+    def claim_evm_authorization(
+        self,
+        operation_id: str,
+        claim_id: str,
+        signer_id: str,
+        now: datetime | None = None,
+    ) -> dict[str, object] | None:
+        """Atomically claim an EVM authorization for an authenticated Signer identity.
+
+        This is a trusted internal storage primitive, not an authentication
+        boundary. Callers must derive signer_id from the authenticated local IPC
+        peer; never pass an identity supplied by an agent or request body. No
+        public HTTP endpoint exposes this method.
+        """
+        if not isinstance(operation_id, str):
+            raise ValueError("operation_id must be a UUID string.")
+        try:
+            parsed_operation_id = str(uuid.UUID(operation_id))
+        except (ValueError, TypeError, AttributeError) as error:
+            raise ValueError("operation_id must be a valid UUID.") from error
+        if operation_id.lower() != parsed_operation_id:
+            raise ValueError("operation_id must use the canonical UUID format.")
+
+        if not isinstance(claim_id, str):
+            raise ValueError("claim_id must be a UUID v4 string.")
+        try:
+            parsed_claim_id = uuid.UUID(claim_id)
+        except (ValueError, TypeError, AttributeError) as error:
+            raise ValueError("claim_id must be a valid UUID v4.") from error
+        canonical_claim_id = str(parsed_claim_id)
+        if claim_id != canonical_claim_id or parsed_claim_id.version != 4:
+            raise ValueError("claim_id must use canonical lowercase UUID v4 format.")
+
+        if (
+            not isinstance(signer_id, str)
+            or not signer_id
+            or signer_id.strip() != signer_id
+            or len(signer_id) > 200
+            or any(not character.isprintable() for character in signer_id)
+        ):
+            raise ValueError("signer_id must contain 1-200 printable characters without surrounding whitespace.")
+        if now is not None and (
+            not isinstance(now, datetime)
+            or now.tzinfo is None
+            or now.utcoffset() is None
+        ):
+            raise ValueError("now must be a timezone-aware datetime.")
+
+        connection = self._connect()
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            timestamp = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat()
+
+            # Expiry and reservation release share this transaction with Claim.
+            self._expire_evm_authorizations_in_transaction(connection, timestamp)
+
+            row = connection.execute(
+                """SELECT authorizations.policy_id, authorizations.expires_at,
+                          authorizations.revoked_at, authorizations.expired_at,
+                          authorizations.claimed_at, authorizations.claim_id,
+                          authorizations.claimed_by, authorizations.policy_version,
+                          authorizations.policy_hash,
+                          operations.status AS operation_status,
+                          reservations.reservation_status,
+                          policies.max_transaction, policies.daily_limit,
+                          policies.allowed_recipients, policies.chain_id,
+                          policies.policy_version AS current_policy_version,
+                          policies.policy_hash AS current_policy_hash
+                FROM evm_authorizations AS authorizations
+                JOIN gateway_operations AS operations
+                  ON operations.operation_id = authorizations.operation_id
+                JOIN policies ON policies.policy_id = authorizations.policy_id
+                LEFT JOIN daily_reservations AS reservations
+                  ON reservations.policy_id = authorizations.policy_id
+                 AND reservations.request_id = 'gateway:' || authorizations.operation_id
+                WHERE authorizations.operation_id = ?""",
+                (parsed_operation_id,),
+            ).fetchone()
+            if row is None:
+                connection.commit()
+                return None
+
+            if row["claimed_at"] is not None:
+                if row["claim_id"] == canonical_claim_id and row["claimed_by"] == signer_id:
+                    connection.commit()
+                    return {
+                        "operation_id": parsed_operation_id,
+                        "status": "CLAIMED",
+                        "claim_id": canonical_claim_id,
+                        "claimed_by": signer_id,
+                        "claimed_at": row["claimed_at"],
+                        "already_claimed": True,
+                    }
+                raise RuntimeError("EVM authorization has already been claimed by another claim identity.")
+
+            if row["revoked_at"] is not None:
+                connection.commit()
+                return {"operation_id": parsed_operation_id, "status": "REVOKED"}
+            if row["expired_at"] is not None or row["expires_at"] <= timestamp:
+                connection.commit()
+                return {"operation_id": parsed_operation_id, "status": "EXPIRED"}
+
+            reused_claim = connection.execute(
+                "SELECT operation_id FROM evm_authorizations WHERE claim_id = ?",
+                (canonical_claim_id,),
+            ).fetchone()
+            if reused_claim is not None:
+                raise RuntimeError("claim_id has already been used by another authorization.")
+
+            try:
+                current_policy = Policy(
+                    row["max_transaction"],
+                    row["daily_limit"],
+                    json.loads(row["allowed_recipients"]),
+                    chain_id=row["chain_id"],
+                )
+            except (TypeError, ValueError, json.JSONDecodeError) as error:
+                raise RuntimeError("Current policy cannot be validated for EVM Claim.") from error
+
+            current_policy_hash = policy_fingerprint(current_policy)
+            if (
+                type(row["policy_version"]) is not int
+                or type(row["current_policy_version"]) is not int
+                or row["policy_version"] != row["current_policy_version"]
+                or not isinstance(row["policy_hash"], str)
+                or not isinstance(row["current_policy_hash"], str)
+                or len(row["policy_hash"]) != 64
+                or len(row["current_policy_hash"]) != 64
+                or not hmac.compare_digest(row["policy_hash"], row["current_policy_hash"])
+                or not hmac.compare_digest(row["current_policy_hash"], current_policy_hash)
+            ):
+                connection.commit()
+                return {"operation_id": parsed_operation_id, "status": "POLICY_STALE"}
+
+            if row["operation_status"] != "APPROVED" or row["reservation_status"] != "RESERVED":
+                connection.commit()
+                return {"operation_id": parsed_operation_id, "status": "NOT_ACTIVE"}
+
+            updated = connection.execute(
+                """UPDATE evm_authorizations
+                SET claimed_at = ?, claim_id = ?, claimed_by = ?
+                WHERE operation_id = ?
+                  AND claimed_at IS NULL AND claim_id IS NULL AND claimed_by IS NULL
+                  AND revoked_at IS NULL AND expired_at IS NULL
+                  AND expires_at > ?""",
+                (timestamp, canonical_claim_id, signer_id, parsed_operation_id, timestamp),
+            )
+            if updated.rowcount != 1:
+                raise RuntimeError("EVM authorization changed while attempting Claim.")
+
+            operation_updated = connection.execute(
+                """UPDATE gateway_operations SET updated_at = ?
+                WHERE operation_id = ? AND status = 'APPROVED'""",
+                (timestamp, parsed_operation_id),
+            )
+            if operation_updated.rowcount != 1:
+                raise RuntimeError("EVM operation changed while attempting Claim.")
+
+            self._insert_gateway_event(
+                connection,
+                parsed_operation_id,
+                "APPROVED",
+                "APPROVED",
+                "EVM_AUTHORIZATION_CLAIMED",
+                "signer",
+                signer_id,
+                "Authenticated Signer claimed the active EVM authorization.",
+                timestamp,
+            )
+            connection.commit()
+            return {
+                "operation_id": parsed_operation_id,
+                "status": "CLAIMED",
+                "claim_id": canonical_claim_id,
+                "claimed_by": signer_id,
+                "claimed_at": timestamp,
+                "already_claimed": False,
+            }
+        except Exception:
+            if connection.in_transaction:
+                connection.rollback()
+            raise
+        finally:
+            connection.close()
 
     def revoke_evm_authorization(
         self,
