@@ -1461,9 +1461,15 @@ class SQLitePolicyStore:
             usage = connection.execute(
                 """SELECT reservations.amount, reservations.request_id
                 FROM daily_reservations AS reservations
-                WHERE reservations.policy_id = ? AND reservations.utc_day = ?
+                WHERE reservations.policy_id = ?
                   AND reservations.allowed = 1
-                  AND reservations.reservation_status IN ('RESERVED', 'SETTLED')""",
+                  AND (
+                    reservations.reservation_status = 'RESERVED'
+                    OR (
+                        reservations.reservation_status = 'SETTLED'
+                        AND reservations.utc_day = ?
+                    )
+                  )""",
                 (parsed_policy_id, utc_day),
             ).fetchall()
             daily_reserved = Decimal("0")

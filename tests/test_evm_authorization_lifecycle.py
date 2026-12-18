@@ -17,12 +17,12 @@ ADMIN_TOKEN = "test-admin-token"
 AGENT_TOKEN = "evm-lifecycle-agent-token"
 
 
-def make_store(path):
+def make_store(path, daily_limit="500000"):
     store = SQLitePolicyStore(path)
     policy_id = store.create_policy(
         Policy(
             "200",
-            "500000",
+            daily_limit,
             [RECIPIENT],
             chain_id="eip155:11155111",
         ),
@@ -47,13 +47,13 @@ def make_transaction(**overrides):
     return EVMTransaction(**values)
 
 
-def submit(store, policy_id, key="lifecycle"):
+def submit(store, policy_id, key="lifecycle", *, now=None):
     return store.begin_evm_gateway_operation(
         policy_id,
         make_transaction(),
         AGENT_TOKEN,
         key,
-        now=datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc),
+        now=now or datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc),
     )
 
 
@@ -235,3 +235,58 @@ async def test_evm_authorization_revocation_endpoint_validates_reason_and_not_fo
 
     assert invalid.status_code == 422
     assert missing.status_code == 404
+
+def test_outstanding_evm_reservation_counts_after_utc_midnight(tmp_path):
+    store, policy_id = make_store(
+        tmp_path / "cross-midnight.db",
+        daily_limit="300000",
+    )
+    first = submit(
+        store,
+        policy_id,
+        "before-midnight",
+        now=datetime(2026, 12, 7, 23, 59, tzinfo=timezone.utc),
+    )
+    assert first is not None and first["allowed"] is True
+    assert first["reservation_status"] == "RESERVED"
+
+    second = submit(
+        store,
+        policy_id,
+        "after-midnight",
+        now=datetime(2026, 12, 8, 0, 1, tzinfo=timezone.utc),
+    )
+
+    assert second is not None and second["allowed"] is False
+    assert second["reason_code"] == "daily_limit_exceeded"
+    assert second["reservation_status"] == "NOT_RESERVED"
+
+
+def test_revoked_prior_day_evm_reservation_does_not_reduce_new_day_budget(tmp_path):
+    store, policy_id = make_store(
+        tmp_path / "cross-midnight-revoked.db",
+        daily_limit="300000",
+    )
+    first = submit(
+        store,
+        policy_id,
+        "before-midnight",
+        now=datetime(2026, 12, 7, 23, 59, tzinfo=timezone.utc),
+    )
+    assert first is not None and first["allowed"] is True
+
+    store.revoke_evm_authorization(
+        first["operation_id"],
+        "Owner cancelled before signing.",
+        now=datetime(2026, 12, 8, 0, 0, tzinfo=timezone.utc),
+    )
+    second = submit(
+        store,
+        policy_id,
+        "after-revoke",
+        now=datetime(2026, 12, 8, 0, 1, tzinfo=timezone.utc),
+    )
+
+    assert second is not None and second["allowed"] is True
+    assert second["reservation_status"] == "RESERVED"
+
