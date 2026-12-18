@@ -1,7 +1,7 @@
 # RFC: EVM Gateway ↔ External Signer Contract
 
 - **Status:** Proposed — local MVP decisions recorded; Claim v1 contract documented; awaiting review
-- **Version:** 0.7
+- **Version:** 0.8
 - **Scope:** Sepolia native ETH transfers only
 - **Related implementation:** `docs/evm-gateway-integration.md`, `src/agentguard/authorization/evm.py`
 - **Decision required:** Review this contract before implementing signer lifecycle or signing code
@@ -39,7 +39,7 @@ This document is a design proposal. Authorization expiry, policy revision snapsh
 - Wallet ownership verification, live nonce checks, or signing.
 - Broadcasting, receipt tracking, or finality checks.
 
-The current `EVMAuthorizationBinding` is an application data model, not a signed permit and not a signer-ready capability. The authorization row currently persists `expires_at`, `expired_at`, and `claimed_at`; `claimed_at` is only a lifecycle guard and is not a functioning Claim implementation. The proposed `claim_id` and `claimed_by` fields do not exist yet.
+The current `EVMAuthorizationBinding` is an application data model, not a signed permit and not a signer-ready capability. The authorization row persists `expires_at`, `expired_at`, `claimed_at`, `claim_id`, and `claimed_by`. The storage-level Claim primitive is implemented; the authenticated Signer Claim protocol, permit issuance/retrieval, and IPC adapter are not.
 
 ## 3. Goals and non-goals
 
@@ -178,6 +178,57 @@ The following credentials are not interchangeable:
 - agent token: authorizes agent proposal submission only;
 - owner/admin token: authorizes owner management operations;
 - signer service identity: authorizes Signer-only lifecycle operations.
+
+### 6.1.1 Windows Named Pipe v1 contract
+
+For Windows local deployments, the first Signer transport is a Windows Named Pipe. This section defines the security and framing requirements; it does not mean the adapter is implemented.
+
+**Endpoint and creation**
+
+- Use a per-installation pipe name derived from a validated installation identifier, for example `\\.\pipe\AgentGuard-<installation_id>`. The name is a locator, not a secret or credential.
+- Create the pipe with an explicit security descriptor/DACL. Grant access only to the configured installation-owner SID and any explicitly configured Gateway service SID. Do not rely on an inherited/default DACL, and do not grant access to broad groups such as Everyone, Users, or Authenticated Users.
+- Set `PIPE_REJECT_REMOTE_CLIENTS`. Create the first instance with `FILE_FLAG_FIRST_PIPE_INSTANCE`; if the name is already occupied, Gateway startup must fail rather than attach to an unexpected endpoint.
+- Use byte-mode framing with a fixed-width length prefix, strict UTF-8 JSON payloads, a maximum frame size of 64 KiB, bounded read/write timeouts, and bounded concurrent connections. Do not fall back to TCP or unauthenticated localhost HTTP.
+
+**Gateway authentication of the Signer client**
+
+1. Accept a connection and read only one bounded handshake/request frame before accessing authorization storage.
+2. Impersonate the named-pipe client and obtain its thread token. Read the token user SID and compare it with the installation's configured allowed SID set.
+3. Derive the Signer principal from the verified OS identity and installation identity. A client-supplied signer ID, SID, UID, or PID is never authoritative; reject identity fields in request schemas.
+4. Always call `RevertToSelf` in a `finally` path. If impersonation, token opening/querying, SID validation, or reversion fails, reject the connection and fail closed.
+5. Treat PID as diagnostic metadata only. It is reusable and does not authenticate a process. Token AuthenticationId may be recorded for session diagnostics but is not the stable Signer identity.
+
+If Gateway runs under a distinct service account, configure the permitted client SID(s) explicitly. Store the owner SID in installation configuration protected by OS permissions; do not let a writable SQLite database alone redefine the trusted owner identity. Changing the owner SID requires an explicit, audited re-binding procedure.
+
+**Signer authentication of the Gateway server**
+
+- The Signer must verify the connected server's OS-reported process identity and token against the configured Gateway principal, and verify the expected installation identifier in the handshake. Do not trust the pipe name alone.
+- The Signer must reject an unexpected server identity or installation identifier before sending a Claim request.
+- These checks authenticate the configured OS principal, not the integrity of a particular executable. They do not protect against malicious code running with equivalent privileges.
+
+**Protocol v1**
+
+- Support only a versioned handshake and a narrowly defined Claim request containing `authorization_id` and a canonical lowercase UUID `claim_id`. Responses use stable result codes; a future permit implementation may add the exact persisted permit bytes.
+- Do not expose generic RPC, arbitrary storage access, policy mutation, revocation, signing, or broadcasting over this pipe.
+- Reject invalid UTF-8, malformed JSON, duplicate object keys, unknown fields, unsupported protocol versions, non-canonical UUIDs, truncated frames, and frames exceeding the size limit.
+- The Signer generates `claim_id` once and durably journals it before the first request. Every retry of that logical Claim reuses the same ID.
+
+**Failure behavior and security boundary**
+
+- Authentication and protocol failures must be rejected before authorization lookup or Claim storage mutation. They must not create a Claim audit event.
+- Log stable rejection reason codes and, where available, the verified SID and diagnostic PID. Never log access tokens, secret material, private keys, or permit bytes.
+- Limit connection count and processing time. Close malformed or unauthenticated sessions; do not attempt permissive parsing or fallback authentication.
+- A DACL and SID check distinguish OS principals, but do not isolate mutually untrusted processes running as the same Windows user. Such a process may be able to connect or access user-scoped secrets. This limitation must be explicit; stronger isolation requires a separate OS account, sandbox, or hardware/user-confirmed signing boundary.
+- Real Named Pipe ACL, impersonation, token, and remote-client behavior must be tested on Windows CI. Mock-only tests are not evidence that Windows access controls work.
+
+**Required Windows security tests**
+
+- Allowed SID can complete the handshake; a disallowed SID is denied by the DACL and/or token check.
+- Missing client token, token-query errors, impersonation failure, and `RevertToSelf` failure all fail closed; reversion is attempted on every path.
+- Client-supplied identity fields are rejected.
+- Oversized, truncated, malformed UTF-8, duplicate-key, unknown-field, and unsupported-version frames are rejected before storage access.
+- Pipe-name collision prevents Gateway startup; remote clients are rejected.
+- A rejected connection cannot read an authorization or create a Claim.
 
 ### 6.2 Fetch and claim authorization
 
