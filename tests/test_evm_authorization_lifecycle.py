@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
+import sqlite3
 from datetime import datetime, timezone
 import uuid
 
@@ -418,3 +419,121 @@ def test_claimed_authorization_cannot_be_revoked(tmp_path):
     inspected = store.get_gateway_operation_by_id(operation["operation_id"])
     assert authorization["revoked_at"] is None
     assert inspected["reservation_status"] == "RESERVED"
+
+
+
+def _downgrade_evm_authorizations_to_legacy_schema(path):
+    """Recreate the pre-expiration authorization table for migration tests."""
+    connection = sqlite3.connect(path)
+    try:
+        connection.execute("PRAGMA foreign_keys = OFF")
+        connection.execute(
+            """CREATE TABLE evm_authorizations_legacy (
+                operation_id TEXT PRIMARY KEY,
+                policy_id TEXT NOT NULL,
+                version INTEGER NOT NULL CHECK (version = 1),
+                chain_id TEXT NOT NULL,
+                sender TEXT NOT NULL,
+                recipient TEXT NOT NULL,
+                tx_digest TEXT NOT NULL,
+                value_wei TEXT NOT NULL,
+                maximum_gas_cost_wei TEXT NOT NULL,
+                maximum_debit_wei TEXT NOT NULL,
+                canonical_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                revoked_at TEXT,
+                FOREIGN KEY (operation_id) REFERENCES gateway_operations(operation_id),
+                FOREIGN KEY (policy_id) REFERENCES policies(policy_id)
+            )"""
+        )
+        connection.execute(
+            """INSERT INTO evm_authorizations_legacy (
+                operation_id, policy_id, version, chain_id, sender, recipient,
+                tx_digest, value_wei, maximum_gas_cost_wei, maximum_debit_wei,
+                canonical_json, created_at, revoked_at
+            )
+            SELECT operation_id, policy_id, version, chain_id, sender, recipient,
+                   tx_digest, value_wei, maximum_gas_cost_wei, maximum_debit_wei,
+                   canonical_json, created_at, revoked_at
+            FROM evm_authorizations"""
+        )
+        connection.execute("DROP TABLE evm_authorizations")
+        connection.execute(
+            "ALTER TABLE evm_authorizations_legacy RENAME TO evm_authorizations"
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+
+def test_legacy_authorization_migration_backfills_original_expiry_once(tmp_path):
+    path = tmp_path / "legacy-authorization-migration.db"
+    store, policy_id = make_store(path)
+    issued_at = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
+    operation = submit(store, policy_id, now=issued_at)
+    operation_id = operation["operation_id"]
+
+    _downgrade_evm_authorizations_to_legacy_schema(path)
+
+    migrated_store = SQLitePolicyStore(path)
+    authorization = migrated_store.get_evm_authorization(operation_id)
+    assert authorization["created_at"] == "2026-12-07T12:00:00+00:00"
+    assert authorization["expires_at"] == "2026-12-07T12:05:00+00:00"
+    assert authorization["expired_at"] is None
+    assert authorization["claimed_at"] is None
+    assert migrated_store.get_gateway_operation_by_id(operation_id)["reservation_status"] == "RESERVED"
+
+    # A restart must preserve the backfilled deadline rather than renew it.
+    restarted_store = SQLitePolicyStore(path)
+    restarted = restarted_store.get_evm_authorization(operation_id)
+    assert restarted["expires_at"] == "2026-12-07T12:05:00+00:00"
+    assert restarted["created_at"] == authorization["created_at"]
+
+
+@pytest.mark.parametrize(
+    "created_at",
+    [
+        "not-a-timestamp",
+        "2026-12-07T12:00:00",  # naive timestamp
+    ],
+)
+def test_legacy_authorization_migration_fails_closed_and_preserves_legacy_row(
+    tmp_path, created_at
+):
+    path = tmp_path / "invalid-legacy-authorization.db"
+    store, policy_id = make_store(path)
+    operation = submit(store, policy_id)
+    operation_id = operation["operation_id"]
+
+    _downgrade_evm_authorizations_to_legacy_schema(path)
+    connection = sqlite3.connect(path)
+    try:
+        connection.execute(
+            "UPDATE evm_authorizations SET created_at = ? WHERE operation_id = ?",
+            (created_at, operation_id),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    with pytest.raises(RuntimeError, match="Legacy EVM authorization"):
+        SQLitePolicyStore(path)
+
+    # The failed migration must not partially add/backfill expiration columns
+    # or discard the original authorization row.
+    connection = sqlite3.connect(path)
+    try:
+        columns = {
+            row[1]
+            for row in connection.execute("PRAGMA table_info(evm_authorizations)")
+        }
+        assert "expires_at" not in columns
+        assert "expired_at" not in columns
+        assert "claimed_at" not in columns
+        row = connection.execute(
+            "SELECT created_at FROM evm_authorizations WHERE operation_id = ?",
+            (operation_id,),
+        ).fetchone()
+        assert row == (created_at,)
+    finally:
+        connection.close()
