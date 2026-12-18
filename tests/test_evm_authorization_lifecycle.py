@@ -797,6 +797,7 @@ def test_legacy_claimed_at_without_claim_identity_fails_closed(tmp_path):
     path = tmp_path / "legacy-unattributed-claim.db"
     store, policy_id = make_store(path)
     operation = submit(store, policy_id)
+    _downgrade_evm_authorizations_to_legacy_schema(path)
     connection = sqlite3.connect(path)
     try:
         connection.execute("ALTER TABLE evm_authorizations ADD COLUMN claimed_at TEXT")
