@@ -14,7 +14,7 @@ Within one SQLite `BEGIN IMMEDIATE` transaction, the Gateway:
 
 1. Loads the policy and verifies the agent token using a constant-time hash comparison.
 2. Binds the idempotency key to a canonical intent containing every EVM transaction field.
-3. Loads the current UTC day's active EVM reservations and refuses to mix them with legacy non-EVM reservations whose units are ambiguous.
+3. Loads all outstanding EVM reservations, including reservations created on earlier UTC days, plus settled EVM spend attributed to the current UTC day; it refuses to mix these with legacy non-EVM reservations whose units are ambiguous.
 4. Evaluates the transaction using the wei-aware EVM Policy Engine.
 5. Stores the operation, maximum-debit reservation, audit event, and (only when allowed) the EVM authorization binding.
 6. Commits all records together or rolls them all back.
