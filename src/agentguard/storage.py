@@ -212,6 +212,10 @@ class SQLitePolicyStore:
                         FOREIGN KEY (policy_id) REFERENCES policies(policy_id)
                     )"""
                 )
+                # Keep EVM authorization schema changes and timestamp backfill in
+                # one explicit transaction. SQLite DDL must roll back together
+                # with the data migration when a legacy timestamp is invalid.
+                connection.execute("BEGIN IMMEDIATE")
                 connection.execute(
                     """CREATE TABLE IF NOT EXISTS evm_authorizations (
                         operation_id TEXT PRIMARY KEY,
@@ -239,7 +243,10 @@ class SQLitePolicyStore:
                         ),
                         canonical_json TEXT NOT NULL,
                         created_at TEXT NOT NULL,
+                        expires_at TEXT NOT NULL,
                         revoked_at TEXT,
+                        expired_at TEXT,
+                        claimed_at TEXT,
                         FOREIGN KEY (operation_id) REFERENCES gateway_operations(operation_id),
                         FOREIGN KEY (policy_id) REFERENCES policies(policy_id)
                     )"""
@@ -254,10 +261,46 @@ class SQLitePolicyStore:
                     connection.execute(
                         "ALTER TABLE evm_authorizations ADD COLUMN revoked_at TEXT"
                     )
+                if "expires_at" not in authorization_columns:
+                    connection.execute(
+                        "ALTER TABLE evm_authorizations ADD COLUMN expires_at TEXT"
+                    )
+                if "expired_at" not in authorization_columns:
+                    connection.execute(
+                        "ALTER TABLE evm_authorizations ADD COLUMN expired_at TEXT"
+                    )
+                if "claimed_at" not in authorization_columns:
+                    connection.execute(
+                        "ALTER TABLE evm_authorizations ADD COLUMN claimed_at TEXT"
+                    )
+                # Preserve original issuance time during migration; never renew TTL.
+                legacy_authorizations = connection.execute(
+                    """SELECT operation_id, created_at FROM evm_authorizations
+                    WHERE expires_at IS NULL"""
+                ).fetchall()
+                for authorization in legacy_authorizations:
+                    try:
+                        created_at = datetime.fromisoformat(authorization["created_at"])
+                    except (TypeError, ValueError) as error:
+                        raise RuntimeError("Legacy EVM authorization has an invalid creation timestamp.") from error
+                    if created_at.tzinfo is None or created_at.utcoffset() is None:
+                        raise RuntimeError("Legacy EVM authorization creation timestamp must be timezone-aware.")
+                    expires_at = (created_at.astimezone(timezone.utc) + timedelta(minutes=5)).isoformat()
+                    connection.execute(
+                        """UPDATE evm_authorizations SET expires_at = ?
+                        WHERE operation_id = ? AND expires_at IS NULL""",
+                        (expires_at, authorization["operation_id"]),
+                    )
                 connection.execute(
                     """CREATE INDEX IF NOT EXISTS idx_evm_authorizations_policy
                     ON evm_authorizations(policy_id, created_at)"""
                 )
+                connection.execute(
+                    """CREATE INDEX IF NOT EXISTS idx_evm_authorizations_expiry
+                    ON evm_authorizations(expires_at, expired_at, revoked_at, claimed_at)"""
+                )
+                connection.commit()
+
                 connection.execute(
                     """CREATE INDEX IF NOT EXISTS idx_gateway_operations_status
                     ON gateway_operations(status, updated_at)"""
@@ -772,6 +815,10 @@ class SQLitePolicyStore:
             "authorization_status": (
                 "REVOKED"
                 if row["evm_authorization_revoked_at"] is not None
+                else "EXPIRED"
+                if row["evm_authorization_expired_at"] is not None
+                else "CLAIMED"
+                if row["evm_authorization_claimed_at"] is not None
                 else "ACTIVE"
                 if row["evm_authorization_id"] is not None
                 else "NOT_ISSUED"
@@ -983,8 +1030,8 @@ class SQLitePolicyStore:
             """INSERT INTO evm_authorizations (
                 operation_id, policy_id, version, chain_id, sender, recipient,
                 tx_digest, value_wei, maximum_gas_cost_wei, maximum_debit_wei,
-                canonical_json, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                canonical_json, created_at, expires_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 binding.operation_id,
                 binding.policy_id,
@@ -998,8 +1045,79 @@ class SQLitePolicyStore:
                 str(binding.maximum_debit_wei),
                 binding.canonical_json,
                 created_at,
+                (datetime.fromisoformat(created_at).astimezone(timezone.utc) + timedelta(minutes=5)).isoformat(),
             ),
         )
+
+    def _expire_evm_authorizations_in_transaction(self, connection: sqlite3.Connection, timestamp: str) -> int:
+        """Expire due unclaimed authorizations inside the caller's write transaction."""
+        rows = connection.execute(
+            """SELECT authorizations.operation_id, authorizations.policy_id
+            FROM evm_authorizations AS authorizations
+            JOIN gateway_operations AS operations
+              ON operations.operation_id = authorizations.operation_id
+            WHERE authorizations.expires_at <= ?
+              AND authorizations.revoked_at IS NULL
+              AND authorizations.expired_at IS NULL
+              AND authorizations.claimed_at IS NULL
+              AND operations.status = 'APPROVED'
+            ORDER BY authorizations.expires_at, authorizations.operation_id""",
+            (timestamp,),
+        ).fetchall()
+        count = 0
+        for row in rows:
+            operation_id = row["operation_id"]
+            updated = connection.execute(
+                """UPDATE evm_authorizations SET expired_at = ?
+                WHERE operation_id = ? AND expires_at <= ?
+                  AND revoked_at IS NULL AND expired_at IS NULL AND claimed_at IS NULL""",
+                (timestamp, operation_id, timestamp),
+            )
+            if updated.rowcount != 1:
+                continue
+            released = connection.execute(
+                """UPDATE daily_reservations SET reservation_status = 'RELEASED'
+                WHERE policy_id = ? AND request_id = ? AND allowed = 1
+                  AND reservation_status = 'RESERVED'""",
+                (row["policy_id"], f"gateway:{operation_id}"),
+            )
+            if released.rowcount != 1:
+                raise RuntimeError("Expired EVM authorization has no active reservation to release.")
+            changed = connection.execute(
+                """UPDATE gateway_operations SET updated_at = ?
+                WHERE operation_id = ? AND status = 'APPROVED'""",
+                (timestamp, operation_id),
+            )
+            if changed.rowcount != 1:
+                raise RuntimeError("EVM operation changed during authorization expiry.")
+            self._insert_gateway_event(
+                connection, operation_id, "APPROVED", "APPROVED",
+                "EVM_AUTHORIZATION_EXPIRED", "system", "evm-authorization-expiry",
+                "Authorization expired before it was claimed; reservation released.",
+                timestamp,
+            )
+            count += 1
+        return count
+
+    def expire_evm_authorizations(self, now: datetime | None = None) -> int:
+        """Expire due unclaimed authorizations and release reservations atomically."""
+        if now is not None and (
+            not isinstance(now, datetime) or now.tzinfo is None or now.utcoffset() is None
+        ):
+            raise ValueError("now must be a timezone-aware datetime.")
+        connection = self._connect()
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            timestamp = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat()
+            count = self._expire_evm_authorizations_in_transaction(connection, timestamp)
+            connection.commit()
+            return count
+        except Exception:
+            if connection.in_transaction:
+                connection.rollback()
+            raise
+        finally:
+            connection.close()
 
     def get_evm_authorization(self, operation_id: str) -> dict[str, object] | None:
         """Return the persisted EVM authorization snapshot for one operation."""
@@ -1010,7 +1128,8 @@ class SQLitePolicyStore:
             row = connection.execute(
                 """SELECT operation_id, policy_id, version, chain_id, sender,
                           recipient, tx_digest, value_wei, maximum_gas_cost_wei,
-                          maximum_debit_wei, canonical_json, created_at, revoked_at
+                          maximum_debit_wei, canonical_json, created_at, expires_at,
+                          revoked_at, expired_at, claimed_at
                 FROM evm_authorizations WHERE operation_id = ?""",
                 (operation_id,),
             ).fetchone()
@@ -1055,6 +1174,8 @@ class SQLitePolicyStore:
             row = connection.execute(
                 """SELECT authorizations.policy_id,
                           authorizations.revoked_at,
+                          authorizations.expired_at,
+                          authorizations.claimed_at,
                           operations.status AS operation_status,
                           reservations.reservation_status
                 FROM evm_authorizations AS authorizations
@@ -1070,6 +1191,10 @@ class SQLitePolicyStore:
                 connection.commit()
                 return None
 
+            if row["claimed_at"] is not None:
+                raise RuntimeError("Claimed EVM authorization cannot be revoked.")
+            if row["expired_at"] is not None:
+                raise RuntimeError("Expired EVM authorization cannot be revoked.")
             if row["revoked_at"] is not None:
                 result = {
                     "operation_id": parsed_operation_id,
@@ -1303,7 +1428,9 @@ class SQLitePolicyStore:
                 """SELECT operations.*, reservations.reservation_status AS reservation_status,
                        jobs.status AS execution_status,
                        authorizations.operation_id AS evm_authorization_id,
-                       authorizations.revoked_at AS evm_authorization_revoked_at
+                       authorizations.revoked_at AS evm_authorization_revoked_at,
+                          authorizations.expired_at AS evm_authorization_expired_at,
+                          authorizations.claimed_at AS evm_authorization_claimed_at
                 FROM gateway_operations AS operations
                 LEFT JOIN daily_reservations AS reservations
                   ON reservations.policy_id = operations.policy_id
@@ -1403,6 +1530,7 @@ class SQLitePolicyStore:
             reference_time = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
             utc_day = reference_time.date().isoformat()
             timestamp = reference_time.isoformat()
+            self._expire_evm_authorizations_in_transaction(connection, timestamp)
             policy_row = connection.execute(
                 """SELECT max_transaction, daily_limit, allowed_recipients, chain_id,
                           agent_token_hash, policy_version, policy_hash
@@ -1423,7 +1551,9 @@ class SQLitePolicyStore:
                 """SELECT operations.*, reservations.reservation_status AS reservation_status,
                           jobs.status AS execution_status,
                           authorizations.operation_id AS evm_authorization_id,
-                          authorizations.revoked_at AS evm_authorization_revoked_at
+                          authorizations.revoked_at AS evm_authorization_revoked_at,
+                          authorizations.expired_at AS evm_authorization_expired_at,
+                          authorizations.claimed_at AS evm_authorization_claimed_at
                 FROM gateway_operations AS operations
                 LEFT JOIN daily_reservations AS reservations
                   ON reservations.policy_id = operations.policy_id
@@ -2214,7 +2344,9 @@ class SQLitePolicyStore:
                 """SELECT operations.*, reservations.reservation_status AS reservation_status,
                        jobs.status AS execution_status,
                        authorizations.operation_id AS evm_authorization_id,
-                       authorizations.revoked_at AS evm_authorization_revoked_at
+                       authorizations.revoked_at AS evm_authorization_revoked_at,
+                          authorizations.expired_at AS evm_authorization_expired_at,
+                          authorizations.claimed_at AS evm_authorization_claimed_at
                 FROM gateway_operations AS operations
                 LEFT JOIN daily_reservations AS reservations
                   ON reservations.policy_id = operations.policy_id
