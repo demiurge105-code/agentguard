@@ -1201,6 +1201,7 @@ class SQLitePolicyStore:
             if not stored_hash or not hmac.compare_digest(stored_hash, supplied_hash):
                 connection.commit()
                 return None
+            policy = self._policy(policy_row)
 
             previous = connection.execute(
                 """SELECT operations.*, reservations.reservation_status AS reservation_status,
@@ -1226,7 +1227,6 @@ class SQLitePolicyStore:
                 connection.commit()
                 return operation
 
-            policy = self._policy(policy_row)
             if policy.chain_id is not None and policy.chain_id.startswith("eip155:"):
                 raise ValueError("EVM policies must use begin_evm_gateway_operation.")
             if policy.chain_id != chain_id:
@@ -1451,7 +1451,6 @@ class SQLitePolicyStore:
                 connection.commit()
                 return operation
 
-            policy = self._policy(policy_row)
             if policy.chain_id != transaction.chain_ref:
                 raise ValueError("EVM transaction chain does not match the stored policy chain.")
 
