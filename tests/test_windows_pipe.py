@@ -65,7 +65,7 @@ def test_security_descriptor_contains_only_configured_sids() -> None:
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Requires real Windows Named Pipe APIs.")
-def test_server_pipe_creates_first_instance_and_rejects_name_collision() -> None:
+def test_server_pipe_applies_dacl_and_rejects_name_collision() -> None:
     import pywintypes
     import win32api
     import win32con
@@ -86,6 +86,22 @@ def test_server_pipe_creates_first_instance_and_rejects_name_collision() -> None
     server = create_server_pipe(installation_id, current_sid_text)
     try:
         assert server
+        # Read the DACL back from the actual kernel pipe object, rather than
+        # testing only the SECURITY_ATTRIBUTES object passed to CreateNamedPipe.
+        descriptor = win32security.GetKernelObjectSecurity(
+            server, win32security.DACL_SECURITY_INFORMATION
+        )
+        sddl = win32security.ConvertSecurityDescriptorToStringSecurityDescriptor(
+            descriptor,
+            win32security.SDDL_REVISION_1,
+            win32security.DACL_SECURITY_INFORMATION,
+        )
+        assert current_sid_text in sddl
+        assert ";;;WD)" not in sddl
+        assert ";;;BU)" not in sddl
+        assert ";;;AU)" not in sddl
+        assert ";;;AN)" not in sddl
+
         with pytest.raises(pywintypes.error):
             create_server_pipe(installation_id, current_sid_text)
     finally:
