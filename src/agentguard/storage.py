@@ -1343,32 +1343,12 @@ class SQLitePolicyStore:
                 connection.commit()
                 return None
 
-            if row["claimed_at"] is not None:
-                if row["claim_id"] == canonical_claim_id and row["claimed_by"] == signer_id:
-                    connection.commit()
-                    return {
-                        "operation_id": parsed_operation_id,
-                        "status": "CLAIMED",
-                        "claim_id": canonical_claim_id,
-                        "claimed_by": signer_id,
-                        "claimed_at": row["claimed_at"],
-                        "already_claimed": True,
-                    }
-                raise RuntimeError("EVM authorization has already been claimed by another claim identity.")
-
             if row["revoked_at"] is not None:
                 connection.commit()
                 return {"operation_id": parsed_operation_id, "status": "REVOKED"}
             if row["expired_at"] is not None or row["expires_at"] <= timestamp:
                 connection.commit()
                 return {"operation_id": parsed_operation_id, "status": "EXPIRED"}
-
-            reused_claim = connection.execute(
-                "SELECT operation_id FROM evm_authorizations WHERE claim_id = ?",
-                (canonical_claim_id,),
-            ).fetchone()
-            if reused_claim is not None:
-                raise RuntimeError("claim_id has already been used by another authorization.")
 
             try:
                 current_policy = Policy(
@@ -1408,6 +1388,26 @@ class SQLitePolicyStore:
             ):
                 connection.commit()
                 return {"operation_id": parsed_operation_id, "status": "POLICY_STALE"}
+
+            if row["claimed_at"] is not None:
+                if row["claim_id"] == canonical_claim_id and row["claimed_by"] == signer_id:
+                    connection.commit()
+                    return {
+                        "operation_id": parsed_operation_id,
+                        "status": "CLAIMED",
+                        "claim_id": canonical_claim_id,
+                        "claimed_by": signer_id,
+                        "claimed_at": row["claimed_at"],
+                        "already_claimed": True,
+                    }
+                raise RuntimeError("EVM authorization has already been claimed by another claim identity.")
+
+            reused_claim = connection.execute(
+                "SELECT operation_id FROM evm_authorizations WHERE claim_id = ?",
+                (canonical_claim_id,),
+            ).fetchone()
+            if reused_claim is not None:
+                raise RuntimeError("claim_id has already been used by another authorization.")
 
             if row["operation_status"] != "APPROVED" or row["reservation_status"] != "RESERVED":
                 connection.commit()
