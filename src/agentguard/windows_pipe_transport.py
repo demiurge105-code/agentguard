@@ -98,6 +98,7 @@ def _wait_for_completion(handle, overlapped, deadline: float, modules) -> int:
 
     return win32file.GetOverlappedResult(handle, overlapped, False)
 
+
 def _new_overlapped(modules):
     pywintypes, win32event, _, _, _ = modules
     event = win32event.CreateEvent(None, True, False, None)
@@ -150,7 +151,7 @@ class WindowsPipeTransport:
             if self._owner_thread is None:
                 self._owner_thread = current
             elif self._owner_thread is not current:
-            raise WindowsPipeTransportError(
+                raise WindowsPipeTransportError(
                 "WindowsPipeTransport must be used serially from its owning thread."
             )
 
