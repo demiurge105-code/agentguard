@@ -10,6 +10,7 @@ from __future__ import annotations
 import math
 import sys
 import time
+import threading
 
 from .windows_pipe_framing import FrameTimeoutError
 
@@ -52,55 +53,50 @@ def _remaining_ms(deadline: float) -> int:
     return math.ceil(remaining * 1000)
 
 
+def _cancel_and_reap(handle, overlapped, win32file, winerror) -> None:
+    """Request cancellation and wait until the kernel releases I/O storage."""
+    try:
+        win32file.CancelIo(handle)
+    except Exception:
+        # The operation may have completed just before cancellation. The
+        # blocking GetOverlappedResult below resolves that race safely.
+        pass
+
+    try:
+        win32file.GetOverlappedResult(handle, overlapped, True)
+    except Exception as completion_error:
+        if getattr(completion_error, "winerror", None) != winerror.ERROR_OPERATION_ABORTED:
+            raise WindowsPipeTransportError(
+                "Could not safely reap a cancelled overlapped operation."
+            ) from completion_error
+
+
 def _wait_for_completion(handle, overlapped, deadline: float, modules) -> int:
     _, win32event, win32file, _, winerror = modules
-    wait_result = win32event.WaitForSingleObject(
-        overlapped.hEvent, _remaining_ms(deadline)
-    )
-    if wait_result == win32event.WAIT_TIMEOUT:
-        # CancelIo only targets requests issued by this calling thread. This
-        # module serializes all operations and requires same-thread use.
-        cancel_error = None
-        try:
-            win32file.CancelIo(handle)
-        except Exception as error:
-            # Completion may have won the race with cancellation. We still
-            # must reap the operation before releasing OVERLAPPED/buffer/event.
-            cancel_error = error
+    try:
+        wait_result = win32event.WaitForSingleObject(
+            overlapped.hEvent, _remaining_ms(deadline)
+        )
+    except Exception as wait_error:
+        _cancel_and_reap(handle, overlapped, win32file, winerror)
+        raise WindowsPipeTransportError(
+            "Waiting for overlapped I/O failed."
+        ) from wait_error
 
-        win32event.WaitForSingleObject(overlapped.hEvent, win32event.INFINITE)
-        try:
-            win32file.GetOverlappedResult(handle, overlapped, False)
-        except Exception as completion_error:
-            if getattr(completion_error, "winerror", None) != winerror.ERROR_OPERATION_ABORTED:
-                raise WindowsPipeTransportError(
-                    "I/O failed while reaping a timed-out operation."
-                ) from completion_error
-            if cancel_error is not None:
-                # ERROR_OPERATION_ABORTED confirms that the operation is no
-                # longer using its buffers even if CancelIo lost a race.
-                pass
+    if wait_result == win32event.WAIT_TIMEOUT:
+        # CancelIo only targets requests issued by this calling thread. The
+        # transport enforces serial, same-thread use. GetOverlappedResult with
+        # bWait=True is the final lifetime barrier, including cancel races.
+        _cancel_and_reap(handle, overlapped, win32file, winerror)
         raise FrameTimeoutError("Windows Named Pipe I/O deadline expired.")
 
     if wait_result != win32event.WAIT_OBJECT_0:
-        # A failed/unexpected wait does not prove that the kernel operation has
-        # stopped. Request cancellation and reap it before callers release the
-        # OVERLAPPED structure, event, or I/O buffer.
-        try:
-            win32file.CancelIo(handle)
-        except Exception:
-            pass
-        win32event.WaitForSingleObject(overlapped.hEvent, win32event.INFINITE)
-        try:
-            win32file.GetOverlappedResult(handle, overlapped, False)
-        except Exception:
-            pass
+        _cancel_and_reap(handle, overlapped, win32file, winerror)
         raise WindowsPipeTransportError(
             f"Unexpected wait result for overlapped I/O: {wait_result!r}"
         )
 
     return win32file.GetOverlappedResult(handle, overlapped, False)
-
 
 def _new_overlapped(modules):
     pywintypes, win32event, _, _, _ = modules
@@ -146,14 +142,14 @@ class WindowsPipeTransport:
             raise ValueError("pipe_handle is required.")
         self._pipe_handle = pipe_handle
         self._owner_thread = None
+        self._owner_lock = threading.Lock()
 
     def _check_thread(self) -> None:
-        import threading
-
-        current = threading.get_ident()
-        if self._owner_thread is None:
-            self._owner_thread = current
-        elif self._owner_thread != current:
+        current = threading.current_thread()
+        with self._owner_lock:
+            if self._owner_thread is None:
+                self._owner_thread = current
+            elif self._owner_thread is not current:
             raise WindowsPipeTransportError(
                 "WindowsPipeTransport must be used serially from its owning thread."
             )
