@@ -15,9 +15,9 @@ from agentguard.windows_pipe import (
 
 
 def test_pipe_name_is_scoped_to_validated_installation_id() -> None:
-    assert pipe_name("install_01-abc") == r"\\\\.\\pipe\\AgentGuard-install_01-abc"
+    assert pipe_name("install_01-abc") == r"\\.\pipe\AgentGuard-install_01-abc"
 
-    for invalid in ("", "../other", r"a\\b", "name.with.dot", "x" * 65, 1):
+    for invalid in ("", "../other", r"a\b", "name.with.dot", "x" * 65, 1):
         with pytest.raises(WindowsPipeConfigurationError):
             pipe_name(invalid)  # type: ignore[arg-type]
 
