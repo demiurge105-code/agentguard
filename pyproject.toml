@@ -12,6 +12,7 @@ dependencies = [
     "fastapi>=0.115.0",
     "uvicorn>=0.30.0",
     "eth-hash[pycryptodome]>=0.7.1",
+    "pywin32>=306; platform_system == 'Windows'",
 ]
 
 [project.scripts]
