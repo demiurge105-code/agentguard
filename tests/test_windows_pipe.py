@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import re
 import sys
 import uuid
 
@@ -16,9 +15,9 @@ from agentguard.windows_pipe import (
 
 
 def test_pipe_name_is_scoped_to_validated_installation_id() -> None:
-    assert pipe_name("install_01-abc") == r"\\.\pipe\AgentGuard-install_01-abc"
+    assert pipe_name("install_01-abc") == r"\\\\.\\pipe\\AgentGuard-install_01-abc"
 
-    for invalid in ("", "../other", r"a\b", "name.with.dot", "x" * 65, 1):
+    for invalid in ("", "../other", r"a\\b", "name.with.dot", "x" * 65, 1):
         with pytest.raises(WindowsPipeConfigurationError):
             pipe_name(invalid)  # type: ignore[arg-type]
 
@@ -41,6 +40,37 @@ def test_windows_pipe_creation_is_not_available_on_other_platforms() -> None:
         create_server_pipe("test-install", "S-1-5-18")
 
 
+def _assert_dacl_entries(descriptor, expected_entries, win32security) -> None:
+    """Compare actual trustee SIDs and masks, not their SDDL display aliases."""
+    dacl = win32security.GetSecurityDescriptorDacl(descriptor)
+    assert dacl is not None
+    assert dacl.GetAceCount() == len(expected_entries)
+
+    remaining = [
+        (win32security.ConvertStringSidToSid(sid), access_mask)
+        for sid, access_mask in expected_entries
+    ]
+    for index in range(dacl.GetAceCount()):
+        ace_type_and_flags, access_mask, trustee_sid = dacl.GetAce(index)
+        assert ace_type_and_flags[0] == win32security.ACCESS_ALLOWED_ACE_TYPE
+
+        match = next(
+            (
+                position
+                for position, (expected_sid, expected_mask) in enumerate(remaining)
+                if access_mask == expected_mask
+                and win32security.EqualSid(trustee_sid, expected_sid)
+            ),
+            None,
+        )
+        assert match is not None, (
+            f"Unexpected DACL ACE at index {index}: mask={access_mask:#x}"
+        )
+        remaining.pop(match)
+
+    assert not remaining
+
+
 @pytest.mark.skipif(sys.platform != "win32", reason="Requires real Windows Named Pipe APIs.")
 def test_security_descriptor_limits_owner_and_service_rights() -> None:
     import win32security
@@ -48,23 +78,12 @@ def test_security_descriptor_limits_owner_and_service_rights() -> None:
     owner_sid = "S-1-5-18"
     service_sid = "S-1-5-19"
     attributes = _security_attributes(owner_sid, service_sid)
-    descriptor = attributes.SECURITY_DESCRIPTOR
-    sddl = win32security.ConvertSecurityDescriptorToStringSecurityDescriptor(
-        descriptor,
-        win32security.SDDL_REVISION_1,
-        win32security.DACL_SECURITY_INFORMATION,
-    )
 
-    assert sddl.startswith("D:")
-    assert owner_sid in sddl
-    assert service_sid in sddl
-    assert re.search(r"0x0*120003", sddl, re.IGNORECASE)
-    assert re.search(r"0x0*120007", sddl, re.IGNORECASE)
-    assert "GA" not in sddl
-    assert ";;;WD)" not in sddl  # Everyone
-    assert ";;;BU)" not in sddl  # Built-in Users
-    assert ";;;AU)" not in sddl  # Authenticated Users
-    assert ";;;AN)" not in sddl  # Anonymous
+    _assert_dacl_entries(
+        attributes.SECURITY_DESCRIPTOR,
+        [(owner_sid, 0x00120003), (service_sid, 0x00120007)],
+        win32security,
+    )
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Requires real Windows Named Pipe APIs.")
@@ -92,18 +111,11 @@ def test_server_pipe_applies_restricted_dacl_and_rejects_name_collision() -> Non
         descriptor = win32security.GetKernelObjectSecurity(
             server, win32security.DACL_SECURITY_INFORMATION
         )
-        sddl = win32security.ConvertSecurityDescriptorToStringSecurityDescriptor(
+        _assert_dacl_entries(
             descriptor,
-            win32security.SDDL_REVISION_1,
-            win32security.DACL_SECURITY_INFORMATION,
+            [(current_sid_text, 0x00120007)],
+            win32security,
         )
-        assert current_sid_text in sddl
-        assert re.search(r"0x0*120007", sddl, re.IGNORECASE)
-        assert "GA" not in sddl
-        assert ";;;WD)" not in sddl
-        assert ";;;BU)" not in sddl
-        assert ";;;AU)" not in sddl
-        assert ";;;AN)" not in sddl
 
         with pytest.raises(pywintypes.error):
             create_server_pipe(installation_id, current_sid_text)
