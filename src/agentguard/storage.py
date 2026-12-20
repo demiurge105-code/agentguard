@@ -326,7 +326,8 @@ class SQLitePolicyStore:
                 legacy_policy_snapshots = connection.execute(
                     """SELECT authorizations.operation_id, policies.max_transaction,
                               policies.daily_limit, policies.allowed_recipients,
-                              policies.chain_id, policies.policy_version, policies.policy_hash
+                              policies.chain_id, policies.max_gas_cost, policies.max_gas_limit,
+                              policies.max_fee_per_gas, policies.policy_version, policies.policy_hash
                     FROM evm_authorizations AS authorizations
                     JOIN policies ON policies.policy_id = authorizations.policy_id
                     WHERE authorizations.policy_version IS NULL
@@ -862,7 +863,8 @@ class SQLitePolicyStore:
         try:
             row = connection.execute(
                 """SELECT max_transaction, daily_limit, allowed_recipients,
-                          chain_id, agent_token_hash, policy_version, policy_hash
+                          chain_id, max_gas_cost, max_gas_limit, max_fee_per_gas,
+                          agent_token_hash, policy_version, policy_hash
                 FROM policies WHERE policy_id = ?""",
                 (policy_id,),
             ).fetchone()
