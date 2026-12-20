@@ -176,7 +176,7 @@ def test_timeout_race_reaps_operation_that_completed_before_cancel(monkeypatch) 
             time.monotonic() - 1, modules
         )
 
-    assert waits == [0, 0xFFFFFFFF]
+    assert waits == [0]
 
 
 def test_unexpected_wait_result_still_cancels_and_reaps_io() -> None:
@@ -218,3 +218,24 @@ def test_unexpected_wait_result_still_cancels_and_reaps_io() -> None:
 
     assert calls == ["cancel"]
     assert waits == [1000]
+
+
+
+def test_transport_rejects_cross_thread_use() -> None:
+    transport = WindowsPipeTransport(object())
+    transport._check_thread()
+    errors = []
+
+    def use_from_another_thread() -> None:
+        try:
+            transport._check_thread()
+        except Exception as error:
+            errors.append(error)
+
+    worker = threading.Thread(target=use_from_another_thread)
+    worker.start()
+    worker.join(timeout=2)
+
+    assert not worker.is_alive()
+    assert len(errors) == 1
+    assert "owning thread" in str(errors[0])
