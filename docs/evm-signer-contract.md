@@ -193,7 +193,7 @@ For Windows local deployments, the first Signer transport is a Windows Named Pip
 - Read the prefix and payload exactly, handling partial reads; do not assume one read returns all requested bytes. Reject a truncated prefix, truncated payload, zero length, or a declared payload length greater than 65,536 bytes. Do not allocate or read based on an unvalidated length.
 - Write the complete prefix and payload, handling partial writes. Keep each frame bounded to the same payload limit. The framing layer processes exactly one frame per call; it must not read ahead into a subsequent frame.
 - The length prefix defines the complete payload boundary. The protocol parser must reject trailing non-whitespace data or multiple JSON values within that payload.
-- Read/write operations must be subject to bounded timeouts enforced by the connection layer. This RFC does not yet assign numeric timeout values; those must be fixed before the connection loop is implemented.
+- Read/write operations must be subject to bounded timeouts enforced by the connection layer. The underlying I/O mechanism must support deadlines or cancellation (for example, overlapped I/O); an indefinitely blocking synchronous read/write is not acceptable. This RFC does not yet assign numeric timeout values; those must be fixed before the connection loop is implemented.
 - Keep concurrent connections bounded. Do not fall back to TCP or unauthenticated localhost HTTP.
 
 **Gateway authentication of the Signer client**
