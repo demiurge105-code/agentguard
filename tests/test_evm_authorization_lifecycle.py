@@ -26,6 +26,9 @@ def make_store(path, daily_limit="500000"):
             daily_limit,
             [RECIPIENT],
             chain_id="eip155:11155111",
+            max_gas_cost=21_000 * 10,
+            max_gas_limit=21_000,
+            max_fee_per_gas=10,
         ),
         hashlib.sha256(AGENT_TOKEN.encode("utf-8")).hexdigest(),
     )
