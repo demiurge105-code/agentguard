@@ -521,7 +521,7 @@ def test_evm_policy_enforces_maximum_gas_cost():
 
 
 def test_evm_policy_enforces_gas_limit():
-    policy = _evm_policy(max_gas_limit=21_000)
+    policy = _evm_policy(max_gas_cost=50_000, max_gas_limit=21_000)
     transaction = _evm_transaction(gas_limit=21_001)
     decision = check_evm_transaction(transaction, policy)
     assert decision.allowed is False
