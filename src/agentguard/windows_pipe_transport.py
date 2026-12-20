@@ -2,7 +2,8 @@
 
 All operations on a transport instance must be issued serially from one thread.
 That restriction makes CancelIo's calling-thread semantics explicit and keeps
-the impersonation/read/authentication sequence on the same server thread.
+the impersonation/read/authentication sequence on the same server thread. The
+transport must be the only code issuing I/O on its pipe handle while active.
 """
 
 from __future__ import annotations
@@ -138,8 +139,9 @@ def connect_server_pipe(pipe_handle, *, deadline: float) -> None:
 class WindowsPipeTransport:
     """Serial, same-thread read/write adapter for windows_pipe_framing callbacks.
 
-    Instantiate only after connect_server_pipe() succeeds. Do not call methods
-    concurrently or move this object between threads.
+    Instantiate only after connect_server_pipe() succeeds. This must be the only
+    transport instance and the only code issuing I/O on this pipe handle while
+    active. Do not call methods concurrently or move this object between threads.
     """
 
     def __init__(self, pipe_handle):
