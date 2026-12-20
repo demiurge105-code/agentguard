@@ -84,7 +84,10 @@ def _wait_for_completion(handle, overlapped, deadline: float, modules) -> int:
             overlapped.hEvent, _remaining_ms(deadline)
         )
     except Exception as wait_error:
-        _cancel_and_reap(handle, overlapped, win32file, winerror)
+        try:
+            _cancel_and_reap(handle, overlapped, win32file, winerror)
+        except WindowsPipeTransportError as cleanup_error:
+            raise cleanup_error from wait_error
         raise WindowsPipeTransportError(
             "Waiting for overlapped I/O failed."
         ) from wait_error
@@ -93,14 +96,24 @@ def _wait_for_completion(handle, overlapped, deadline: float, modules) -> int:
         # CancelIo only targets requests issued by this calling thread. The
         # transport enforces serial, same-thread use. GetOverlappedResult with
         # bWait=True is the final lifetime barrier, including cancel races.
-        _cancel_and_reap(handle, overlapped, win32file, winerror)
-        raise FrameTimeoutError("Windows Named Pipe I/O deadline expired.")
+        timeout_error = FrameTimeoutError(
+            "Windows Named Pipe I/O deadline expired."
+        )
+        try:
+            _cancel_and_reap(handle, overlapped, win32file, winerror)
+        except WindowsPipeTransportError as cleanup_error:
+            raise cleanup_error from timeout_error
+        raise timeout_error
 
     if wait_result != win32event.WAIT_OBJECT_0:
-        _cancel_and_reap(handle, overlapped, win32file, winerror)
-        raise WindowsPipeTransportError(
+        wait_error = WindowsPipeTransportError(
             f"Unexpected wait result for overlapped I/O: {wait_result!r}"
         )
+        try:
+            _cancel_and_reap(handle, overlapped, win32file, winerror)
+        except WindowsPipeTransportError as cleanup_error:
+            raise cleanup_error from wait_error
+        raise wait_error
 
     return win32file.GetOverlappedResult(handle, overlapped, False)
 
