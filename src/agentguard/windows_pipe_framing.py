@@ -33,7 +33,11 @@ WriteCallback = Callable[[memoryview, float], int]
 def _validate_deadline(deadline: float) -> None:
     if isinstance(deadline, bool) or not isinstance(deadline, (int, float)):
         raise TypeError("deadline must be an absolute monotonic timestamp.")
-    if not math.isfinite(deadline):
+    try:
+        finite = math.isfinite(deadline)
+    except OverflowError as error:
+        raise ValueError("deadline must be finite.") from error
+    if not finite:
         raise ValueError("deadline must be finite.")
 
 
