@@ -112,21 +112,23 @@ def create_server_pipe(
     if sys.platform != "win32":
         raise OSError("Windows Named Pipes are available only on Windows.")
 
+    import win32file
     import win32pipe
 
     name = pipe_name(installation_id)
     attributes = _security_attributes(owner_sid, gateway_service_sid)
 
-    required = (
+    required_pipe = (
         "PIPE_REJECT_REMOTE_CLIENTS",
         "FILE_FLAG_FIRST_PIPE_INSTANCE",
         "PIPE_ACCESS_DUPLEX",
-        "FILE_FLAG_OVERLAPPED",
         "PIPE_TYPE_BYTE",
         "PIPE_READMODE_BYTE",
         "PIPE_WAIT",
     )
-    missing = [constant for constant in required if not hasattr(win32pipe, constant)]
+    missing = [constant for constant in required_pipe if not hasattr(win32pipe, constant)]
+    if not hasattr(win32file, "FILE_FLAG_OVERLAPPED"):
+        missing.append("win32file.FILE_FLAG_OVERLAPPED")
     if missing:
         raise RuntimeError(
             "Installed pywin32 lacks required Named Pipe constants: "
@@ -136,7 +138,7 @@ def create_server_pipe(
     open_mode = (
         win32pipe.PIPE_ACCESS_DUPLEX
         | win32pipe.FILE_FLAG_FIRST_PIPE_INSTANCE
-        | win32pipe.FILE_FLAG_OVERLAPPED
+        | win32file.FILE_FLAG_OVERLAPPED
     )
     pipe_mode = (
         win32pipe.PIPE_TYPE_BYTE
