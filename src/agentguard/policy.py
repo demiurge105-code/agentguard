@@ -10,7 +10,7 @@ from enum import Enum
 from typing import Iterable
 
 from agentguard.chains import normalize_chain_id, normalize_recipient
-from agentguard.chains.transactions import EVMTransaction, UINT256_MAX
+from agentguard.chains.transactions import EVMTransaction, MIN_INTRINSIC_GAS, UINT256_MAX
 
 
 # Bounds keep exact monetary arithmetic predictable and prevent pathological
@@ -74,10 +74,19 @@ class Policy:
             "max_gas_limit": _as_uint256_cap(max_gas_limit, "max_gas_limit"),
             "max_fee_per_gas": _as_uint256_cap(max_fee_per_gas, "max_fee_per_gas"),
         }
-        if any(value is not None for value in gas_caps.values()) and not (
+        configured_caps = sum(value is not None for value in gas_caps.values())
+        if configured_caps not in (0, 3):
+            raise ValueError("All three EVM gas policy caps must be configured together.")
+        if configured_caps and not (
             normalized_chain_id is not None and normalized_chain_id.startswith("eip155:")
         ):
             raise ValueError("Gas policy caps are only valid for EVM policies.")
+        if configured_caps and (
+            gas_caps["max_gas_cost"] == 0
+            or gas_caps["max_gas_limit"] < MIN_INTRINSIC_GAS
+            or gas_caps["max_fee_per_gas"] == 0
+        ):
+            raise ValueError("EVM gas caps must be positive and max_gas_limit must cover intrinsic gas.")
         recipients = frozenset(
             normalize_recipient(value, normalized_chain_id)
             for value in allowed_recipients
@@ -307,6 +316,12 @@ def check_evm_transaction(
     maximum_debit_wei = Decimal(transaction.maximum_debit)
     recipient = normalize_recipient(transaction.to, policy.chain_id)
 
+    if value_wei > policy.max_transaction:
+        return _deny(
+            DecisionReason.AMOUNT_EXCEEDS_MAXIMUM,
+            "Transaction value exceeds the maximum transaction limit.",
+        )
+
     # Legacy EVM policies without caps retain their historical behavior. New
     # API-created EVM policies require all three caps before persistence.
     if policy.max_gas_cost is not None and transaction.maximum_gas_cost > policy.max_gas_cost:
@@ -323,12 +338,6 @@ def check_evm_transaction(
         return _deny(
             DecisionReason.FEE_PER_GAS_EXCEEDS_MAXIMUM,
             "Transaction max fee per gas exceeds the policy limit.",
-        )
-
-    if value_wei > policy.max_transaction:
-        return _deny(
-            DecisionReason.AMOUNT_EXCEEDS_MAXIMUM,
-            "Transaction value exceeds the maximum transaction limit.",
         )
 
     with localcontext() as context:
