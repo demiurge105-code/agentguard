@@ -42,7 +42,7 @@ def test_windows_pipe_creation_is_not_available_on_other_platforms() -> None:
 
 def _assert_dacl_entries(descriptor, expected_entries, win32security) -> None:
     """Compare actual trustee SIDs and masks, not their SDDL display aliases."""
-    dacl = win32security.GetSecurityDescriptorDacl(descriptor)
+    dacl = descriptor.GetSecurityDescriptorDacl()
     assert dacl is not None
     assert dacl.GetAceCount() == len(expected_entries)
 
