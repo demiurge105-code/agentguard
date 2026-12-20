@@ -9,8 +9,8 @@ from __future__ import annotations
 
 import math
 import sys
-import time
 import threading
+import time
 
 from .windows_pipe_framing import FrameTimeoutError
 
@@ -102,9 +102,13 @@ def _wait_for_completion(handle, overlapped, deadline: float, modules) -> int:
 def _new_overlapped(modules):
     pywintypes, win32event, _, _, _ = modules
     event = win32event.CreateEvent(None, True, False, None)
-    overlapped = pywintypes.OVERLAPPED()
-    overlapped.hEvent = event
-    return overlapped, event
+    try:
+        overlapped = pywintypes.OVERLAPPED()
+        overlapped.hEvent = event
+        return overlapped, event
+    except Exception:
+        event.Close()
+        raise
 
 
 def connect_server_pipe(pipe_handle, *, deadline: float) -> None:
@@ -152,8 +156,8 @@ class WindowsPipeTransport:
                 self._owner_thread = current
             elif self._owner_thread is not current:
                 raise WindowsPipeTransportError(
-                "WindowsPipeTransport must be used serially from its owning thread."
-            )
+                    "WindowsPipeTransport must be used serially from its owning thread."
+                )
 
     def read(self, size: int, deadline: float) -> bytes:
         self._check_thread()
