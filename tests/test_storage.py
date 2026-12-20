@@ -9,7 +9,7 @@ import pytest
 from agentguard.authorization import EVMAuthorizationBinding
 from agentguard.chains.transactions import EVMTransaction
 from agentguard.intent import ActionIntent
-from agentguard.policy import Decision, DecisionReason, Policy
+from agentguard.policy import Decision, DecisionReason, Policy, policy_fingerprint
 from agentguard.storage import IdempotencyConflict, SQLitePolicyStore
 
 def make_policy(daily_limit="500.75"):
@@ -112,7 +112,7 @@ def test_evm_idempotency_compares_canonical_addresses(tmp_path):
     address = "0x" + "ab" * 20
     token = "evm-canonical-address-token"
     policy_id = store.create_policy(
-        Policy("60", "42109", [address], chain_id="eip155:11155111"),
+        Policy("60", "42109", [address], chain_id="eip155:11155111", max_gas_cost=21_000, max_gas_limit=21_000, max_fee_per_gas=1),
         hashlib.sha256(token.encode()).hexdigest(),
     )
 
@@ -158,7 +158,7 @@ def test_evm_transaction_rejects_malformed_recipient_before_reserving(tmp_path):
     address = "0x" + "ab" * 20
     token = "evm-malformed-recipient-token"
     policy_id = store.create_policy(
-        Policy("100", "1000000", [address], chain_id="eip155:11155111"),
+        Policy("100", "1000000", [address], chain_id="eip155:11155111", max_gas_cost=21_000, max_gas_limit=21_000, max_fee_per_gas=1),
         hashlib.sha256(token.encode()).hexdigest(),
     )
 
@@ -1302,6 +1302,9 @@ def _create_evm_operation_for_storage(
         str(transaction.maximum_debit),
         [recipient],
         chain_id="eip155:11155111",
+        max_gas_cost=transaction.maximum_gas_cost,
+        max_gas_limit=transaction.gas_limit,
+        max_fee_per_gas=transaction.max_fee_per_gas,
     )
     token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
     policy_id = store.create_policy(policy, token_hash)
@@ -1542,7 +1545,7 @@ def test_evm_gateway_daily_limit_reserves_value_plus_maximum_gas(tmp_path):
         gas_limit=21_000,
         value=100,
     )
-    policy = Policy("100", str(transaction.maximum_debit), [recipient], "eip155:11155111")
+    policy = Policy("100", str(transaction.maximum_debit), [recipient], "eip155:11155111", max_gas_cost=transaction.maximum_gas_cost, max_gas_limit=transaction.gas_limit, max_fee_per_gas=transaction.max_fee_per_gas)
     policy_id = store.create_policy(
         policy, hashlib.sha256(token.encode()).hexdigest()
     )
@@ -1591,7 +1594,7 @@ def test_evm_gateway_rejects_ambiguous_legacy_reservations(tmp_path):
     token = "evm-legacy-token"
     recipient = "0x" + "11" * 20
     policy_id = store.create_policy(
-        Policy("100", "1000000", [recipient], "eip155:11155111"),
+        Policy("100", "1000000", [recipient], "eip155:11155111", max_gas_cost=210_000, max_gas_limit=21_000, max_fee_per_gas=10),
         hashlib.sha256(token.encode()).hexdigest(),
     )
     connection = store._connect()
@@ -1640,7 +1643,7 @@ def test_evm_gateway_rolls_back_operation_and_reservation_if_binding_insert_fail
         value=100,
     )
     policy_id = store.create_policy(
-        Policy("100", str(transaction.maximum_debit), [recipient], "eip155:11155111"),
+        Policy("100", str(transaction.maximum_debit), [recipient], "eip155:11155111", max_gas_cost=transaction.maximum_gas_cost, max_gas_limit=transaction.gas_limit, max_fee_per_gas=transaction.max_fee_per_gas),
         hashlib.sha256(token.encode()).hexdigest(),
     )
 
@@ -1729,3 +1732,51 @@ def test_legacy_evm_operations_cannot_be_dispatched_by_generic_gateway_or_worker
 
     assert store.start_execution_job(operation_id, "old-worker", 1) is False
     assert store.get_gateway_operation_by_id(operation_id)["status"] == "APPROVED"
+
+
+
+def test_evm_gas_caps_round_trip_through_policy_storage(tmp_path):
+    store = SQLitePolicyStore(tmp_path / "evm-gas-policy.db")
+    recipient = "0x" + "11" * 20
+    policy = Policy(
+        "100",
+        "100000",
+        [recipient],
+        chain_id="eip155:11155111",
+        max_gas_cost=42_000,
+        max_gas_limit=21_000,
+        max_fee_per_gas=2,
+    )
+    policy_id = store.create_policy(policy)
+    loaded = store.get_policy(policy_id)
+
+    assert loaded is not None
+    assert loaded.max_gas_cost == 42_000
+    assert loaded.max_gas_limit == 21_000
+    assert loaded.max_fee_per_gas == 2
+    assert policy_fingerprint(loaded) == policy_fingerprint(policy)
+
+
+
+def test_evm_gateway_fails_closed_for_legacy_policy_without_gas_caps(tmp_path):
+    store = SQLitePolicyStore(tmp_path / "evm-legacy-no-caps.db")
+    token = "legacy-evm-no-caps-token"
+    recipient = "0x" + "11" * 20
+    policy_id = store.create_policy(
+        Policy("100", "1000000", [recipient], chain_id="eip155:11155111"),
+        hashlib.sha256(token.encode()).hexdigest(),
+    )
+    transaction = EVMTransaction(
+        from_address="0x" + "22" * 20,
+        to=recipient,
+        nonce=1,
+        max_priority_fee_per_gas=1,
+        max_fee_per_gas=10,
+        gas_limit=21_000,
+        value=1,
+    )
+
+    with pytest.raises(ValueError, match="missing required gas caps"):
+        store.begin_evm_gateway_operation(
+            policy_id, transaction, token, "legacy-without-gas-caps"
+        )

@@ -129,7 +129,10 @@ class SQLitePolicyStore:
                         chain_id TEXT,
                         agent_token_hash TEXT,
                         policy_version INTEGER NOT NULL DEFAULT 1 CHECK (policy_version >= 1),
-                        policy_hash TEXT
+                        policy_hash TEXT,
+                        max_gas_cost TEXT,
+                        max_gas_limit TEXT,
+                        max_fee_per_gas TEXT
                     )"""
                 )
                 # Add nullable columns when upgrading older databases. A missing
@@ -154,13 +157,17 @@ class SQLitePolicyStore:
                     connection.execute(
                         "ALTER TABLE policies ADD COLUMN policy_hash TEXT"
                     )
+                for column in ("max_gas_cost", "max_gas_limit", "max_fee_per_gas"):
+                    if column not in columns:
+                        connection.execute(f"ALTER TABLE policies ADD COLUMN {column} TEXT")
 
                 # Backfill legacy rows inside the same initialization transaction.
                 # Invalid legacy rules abort startup rather than receiving a
                 # fingerprint for a policy the engine cannot safely load.
                 legacy_rows = connection.execute(
                     """SELECT policy_id, max_transaction, daily_limit,
-                              allowed_recipients, chain_id
+                              allowed_recipients, chain_id, max_gas_cost,
+                              max_gas_limit, max_fee_per_gas
                     FROM policies WHERE policy_hash IS NULL"""
                 ).fetchall()
                 for legacy_row in legacy_rows:
@@ -319,7 +326,8 @@ class SQLitePolicyStore:
                 legacy_policy_snapshots = connection.execute(
                     """SELECT authorizations.operation_id, policies.max_transaction,
                               policies.daily_limit, policies.allowed_recipients,
-                              policies.chain_id, policies.policy_version, policies.policy_hash
+                              policies.chain_id, policies.max_gas_cost, policies.max_gas_limit,
+                              policies.max_fee_per_gas, policies.policy_version, policies.policy_hash
                     FROM evm_authorizations AS authorizations
                     JOIN policies ON policies.policy_id = authorizations.policy_id
                     WHERE authorizations.policy_version IS NULL
@@ -656,8 +664,9 @@ class SQLitePolicyStore:
                     """INSERT INTO policies (
                         policy_id, max_transaction, daily_limit,
                         allowed_recipients, created_at, chain_id, agent_token_hash,
-                        policy_version, policy_hash
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)""",
+                        policy_version, policy_hash, max_gas_cost, max_gas_limit,
+                        max_fee_per_gas
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)""",
                     (
                         policy_id,
                         str(policy.max_transaction),
@@ -667,6 +676,9 @@ class SQLitePolicyStore:
                         policy.chain_id,
                         agent_token_hash,
                         policy_fingerprint(policy),
+                        None if policy.max_gas_cost is None else str(policy.max_gas_cost),
+                        None if policy.max_gas_limit is None else str(policy.max_gas_limit),
+                        None if policy.max_fee_per_gas is None else str(policy.max_fee_per_gas),
                     ),
                 )
         finally:
@@ -788,6 +800,9 @@ class SQLitePolicyStore:
             row["daily_limit"],
             json.loads(row["allowed_recipients"]),
             chain_id=row["chain_id"],
+            max_gas_cost=(int(row["max_gas_cost"]) if "max_gas_cost" in row.keys() and row["max_gas_cost"] is not None else None),
+            max_gas_limit=(int(row["max_gas_limit"]) if "max_gas_limit" in row.keys() and row["max_gas_limit"] is not None else None),
+            max_fee_per_gas=(int(row["max_fee_per_gas"]) if "max_fee_per_gas" in row.keys() and row["max_fee_per_gas"] is not None else None),
         )
         # Legacy rows are accepted without metadata only by the migration
         # backfill path. Operational reads must verify the persisted digest.
@@ -821,7 +836,7 @@ class SQLitePolicyStore:
         connection = self._connect()
         try:
             row = connection.execute(
-                """SELECT max_transaction, daily_limit, allowed_recipients, chain_id,
+                """SELECT max_transaction, daily_limit, allowed_recipients, chain_id, max_gas_cost, max_gas_limit, max_fee_per_gas,
                           policy_version, policy_hash
                 FROM policies WHERE policy_id = ?""",
                 (policy_id,),
@@ -848,7 +863,8 @@ class SQLitePolicyStore:
         try:
             row = connection.execute(
                 """SELECT max_transaction, daily_limit, allowed_recipients,
-                          chain_id, agent_token_hash, policy_version, policy_hash
+                          chain_id, max_gas_cost, max_gas_limit, max_fee_per_gas,
+                          agent_token_hash, policy_version, policy_hash
                 FROM policies WHERE policy_id = ?""",
                 (policy_id,),
             ).fetchone()
@@ -1310,6 +1326,7 @@ class SQLitePolicyStore:
                           reservations.reservation_status,
                           policies.max_transaction, policies.daily_limit,
                           policies.allowed_recipients, policies.chain_id,
+                          policies.max_gas_cost, policies.max_gas_limit, policies.max_fee_per_gas,
                           policies.policy_version AS current_policy_version,
                           policies.policy_hash AS current_policy_hash
                 FROM evm_authorizations AS authorizations
@@ -1326,19 +1343,6 @@ class SQLitePolicyStore:
                 connection.commit()
                 return None
 
-            if row["claimed_at"] is not None:
-                if row["claim_id"] == canonical_claim_id and row["claimed_by"] == signer_id:
-                    connection.commit()
-                    return {
-                        "operation_id": parsed_operation_id,
-                        "status": "CLAIMED",
-                        "claim_id": canonical_claim_id,
-                        "claimed_by": signer_id,
-                        "claimed_at": row["claimed_at"],
-                        "already_claimed": True,
-                    }
-                raise RuntimeError("EVM authorization has already been claimed by another claim identity.")
-
             if row["revoked_at"] is not None:
                 connection.commit()
                 return {"operation_id": parsed_operation_id, "status": "REVOKED"}
@@ -1346,22 +1350,29 @@ class SQLitePolicyStore:
                 connection.commit()
                 return {"operation_id": parsed_operation_id, "status": "EXPIRED"}
 
-            reused_claim = connection.execute(
-                "SELECT operation_id FROM evm_authorizations WHERE claim_id = ?",
-                (canonical_claim_id,),
-            ).fetchone()
-            if reused_claim is not None:
-                raise RuntimeError("claim_id has already been used by another authorization.")
-
             try:
                 current_policy = Policy(
                     row["max_transaction"],
                     row["daily_limit"],
                     json.loads(row["allowed_recipients"]),
                     chain_id=row["chain_id"],
+                    max_gas_cost=(int(row["max_gas_cost"]) if row["max_gas_cost"] is not None else None),
+                    max_gas_limit=(int(row["max_gas_limit"]) if row["max_gas_limit"] is not None else None),
+                    max_fee_per_gas=(int(row["max_fee_per_gas"]) if row["max_fee_per_gas"] is not None else None),
                 )
             except (TypeError, ValueError, json.JSONDecodeError) as error:
                 raise RuntimeError("Current policy cannot be validated for EVM Claim.") from error
+
+            if any(
+                cap is None
+                for cap in (
+                    current_policy.max_gas_cost,
+                    current_policy.max_gas_limit,
+                    current_policy.max_fee_per_gas,
+                )
+            ):
+                connection.commit()
+                return {"operation_id": parsed_operation_id, "status": "POLICY_STALE"}
 
             current_policy_hash = policy_fingerprint(current_policy)
             if (
@@ -1377,6 +1388,26 @@ class SQLitePolicyStore:
             ):
                 connection.commit()
                 return {"operation_id": parsed_operation_id, "status": "POLICY_STALE"}
+
+            if row["claimed_at"] is not None:
+                if row["claim_id"] == canonical_claim_id and row["claimed_by"] == signer_id:
+                    connection.commit()
+                    return {
+                        "operation_id": parsed_operation_id,
+                        "status": "CLAIMED",
+                        "claim_id": canonical_claim_id,
+                        "claimed_by": signer_id,
+                        "claimed_at": row["claimed_at"],
+                        "already_claimed": True,
+                    }
+                raise RuntimeError("EVM authorization has already been claimed by another claim identity.")
+
+            reused_claim = connection.execute(
+                "SELECT operation_id FROM evm_authorizations WHERE claim_id = ?",
+                (canonical_claim_id,),
+            ).fetchone()
+            if reused_claim is not None:
+                raise RuntimeError("claim_id has already been used by another authorization.")
 
             if row["operation_status"] != "APPROVED" or row["reservation_status"] != "RESERVED":
                 connection.commit()
@@ -1608,7 +1639,7 @@ class SQLitePolicyStore:
             utc_day = reference_time.date().isoformat()
             timestamp = reference_time.isoformat()
             policy_row = connection.execute(
-                """SELECT max_transaction, daily_limit, allowed_recipients, chain_id,
+                """SELECT max_transaction, daily_limit, allowed_recipients, chain_id, max_gas_cost, max_gas_limit, max_fee_per_gas,
                           agent_token_hash, policy_version, policy_hash
                 FROM policies WHERE policy_id = ?""",
                 (policy_id,),
@@ -1824,7 +1855,7 @@ class SQLitePolicyStore:
             timestamp = reference_time.isoformat()
             self._expire_evm_authorizations_in_transaction(connection, timestamp)
             policy_row = connection.execute(
-                """SELECT max_transaction, daily_limit, allowed_recipients, chain_id,
+                """SELECT max_transaction, daily_limit, allowed_recipients, chain_id, max_gas_cost, max_gas_limit, max_fee_per_gas,
                           agent_token_hash, policy_version, policy_hash
                 FROM policies WHERE policy_id = ?""",
                 (parsed_policy_id,),
@@ -1879,6 +1910,13 @@ class SQLitePolicyStore:
 
             if policy.chain_id != transaction.chain_ref:
                 raise ValueError("EVM transaction chain does not match the stored policy chain.")
+            if any(
+                cap is None
+                for cap in (policy.max_gas_cost, policy.max_gas_limit, policy.max_fee_per_gas)
+            ):
+                raise ValueError(
+                    "EVM policy is missing required gas caps; create a new policy with all three gas limits."
+                )
 
             usage = connection.execute(
                 """SELECT reservations.amount, reservations.request_id
@@ -2903,7 +2941,7 @@ class SQLitePolicyStore:
             reference_time = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
             utc_day = reference_time.date().isoformat()
             policy_row = connection.execute(
-                """SELECT max_transaction, daily_limit, allowed_recipients, chain_id,
+                """SELECT max_transaction, daily_limit, allowed_recipients, chain_id, max_gas_cost, max_gas_limit, max_fee_per_gas,
                           agent_token_hash, policy_version, policy_hash
                 FROM policies WHERE policy_id = ?""",
                 (policy_id,),
