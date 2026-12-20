@@ -1594,7 +1594,7 @@ def test_evm_gateway_rejects_ambiguous_legacy_reservations(tmp_path):
     token = "evm-legacy-token"
     recipient = "0x" + "11" * 20
     policy_id = store.create_policy(
-        Policy("100", "1000000", [recipient], "eip155:11155111"),
+        Policy("100", "1000000", [recipient], "eip155:11155111", max_gas_cost=210_000, max_gas_limit=21_000, max_fee_per_gas=10),
         hashlib.sha256(token.encode()).hexdigest(),
     )
     connection = store._connect()
