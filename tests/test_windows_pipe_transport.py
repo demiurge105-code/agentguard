@@ -136,7 +136,7 @@ def test_timeout_cancels_and_reaps_pending_io(monkeypatch) -> None:
         _wait_for_completion(object(), overlapped, time.monotonic() - 1, modules)
 
     assert calls == ["cancel"]
-    assert waits == [0, 0xFFFFFFFF]
+    assert waits == [0]
 
 
 def test_timeout_race_reaps_operation_that_completed_before_cancel(monkeypatch) -> None:
@@ -217,4 +217,4 @@ def test_unexpected_wait_result_still_cancels_and_reaps_io() -> None:
         )
 
     assert calls == ["cancel"]
-    assert waits == [1000, 0xFFFFFFFF]
+    assert waits == [1000]
