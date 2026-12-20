@@ -12,13 +12,15 @@ import sys
 _PIPE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _SID_RE = re.compile(r"^S-1-(?:[0-9]+-){1,14}[0-9]+$")
 
-# Pipe-specific rights: FILE_READ_DATA | FILE_WRITE_DATA | READ_CONTROL |
-# SYNCHRONIZE. Deliberately omit FILE_CREATE_PIPE_INSTANCE, WRITE_DAC,
-# WRITE_OWNER, and DELETE from the client/owner access mask.
-_PIPE_CLIENT_ACCESS = "0x00120003"
+# Pipe-specific client rights: FILE_READ_DATA | FILE_WRITE_DATA |
+# FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE.
+# The attribute rights are required by the Windows Named Pipe client open path.
+# Deliberately omit FILE_APPEND_DATA / FILE_CREATE_PIPE_INSTANCE, WRITE_EA,
+# READ_EA, WRITE_DAC, WRITE_OWNER, and DELETE from the client access mask.
+_PIPE_CLIENT_ACCESS = "0x00120183"
 # The Gateway process also needs FILE_CREATE_PIPE_INSTANCE to create the
 # server endpoint. This right is never granted to a distinct owner/client SID.
-_PIPE_SERVER_ACCESS = "0x00120007"
+_PIPE_SERVER_ACCESS = "0x00120187"
 
 
 class WindowsPipeConfigurationError(ValueError):
@@ -112,12 +114,13 @@ def create_server_pipe(
     if sys.platform != "win32":
         raise OSError("Windows Named Pipes are available only on Windows.")
 
+    import win32file
     import win32pipe
 
     name = pipe_name(installation_id)
     attributes = _security_attributes(owner_sid, gateway_service_sid)
 
-    required = (
+    required_pipe = (
         "PIPE_REJECT_REMOTE_CLIENTS",
         "FILE_FLAG_FIRST_PIPE_INSTANCE",
         "PIPE_ACCESS_DUPLEX",
@@ -125,7 +128,9 @@ def create_server_pipe(
         "PIPE_READMODE_BYTE",
         "PIPE_WAIT",
     )
-    missing = [constant for constant in required if not hasattr(win32pipe, constant)]
+    missing = [constant for constant in required_pipe if not hasattr(win32pipe, constant)]
+    if not hasattr(win32file, "FILE_FLAG_OVERLAPPED"):
+        missing.append("win32file.FILE_FLAG_OVERLAPPED")
     if missing:
         raise RuntimeError(
             "Installed pywin32 lacks required Named Pipe constants: "
@@ -135,6 +140,7 @@ def create_server_pipe(
     open_mode = (
         win32pipe.PIPE_ACCESS_DUPLEX
         | win32pipe.FILE_FLAG_FIRST_PIPE_INSTANCE
+        | win32file.FILE_FLAG_OVERLAPPED
     )
     pipe_mode = (
         win32pipe.PIPE_TYPE_BYTE
