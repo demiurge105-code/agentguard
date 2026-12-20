@@ -188,7 +188,13 @@ For Windows local deployments, the first Signer transport is a Windows Named Pip
 - Use a per-installation pipe name derived from a validated installation identifier, for example `\\.\pipe\AgentGuard-<installation_id>`. The name is a locator, not a secret or credential.
 - Create the pipe with an explicit security descriptor/DACL. Grant access only to the configured installation-owner SID and any explicitly configured Gateway service SID. Do not rely on an inherited/default DACL, and do not grant access to broad groups such as Everyone, Users, or Authenticated Users.
 - Set `PIPE_REJECT_REMOTE_CLIENTS`. Create the first instance with `FILE_FLAG_FIRST_PIPE_INSTANCE`; if the name is already occupied, Gateway startup must fail rather than attach to an unexpected endpoint.
-- Use byte-mode framing with a fixed-width length prefix, strict UTF-8 JSON payloads, a maximum frame size of 64 KiB, bounded read/write timeouts, and bounded concurrent connections. Do not fall back to TCP or unauthenticated localhost HTTP.
+- Use byte-mode framing with a 4-byte unsigned length prefix in network byte order (big-endian). The prefix value is the number of payload bytes and excludes the prefix itself.
+- The maximum payload length is exactly 65,536 bytes (64 KiB), excluding the 4-byte prefix. A zero-length payload is invalid.
+- Read the prefix and payload exactly, handling partial reads; do not assume one read returns all requested bytes. Reject a truncated prefix, truncated payload, zero length, or a declared payload length greater than 65,536 bytes. Do not allocate or read based on an unvalidated length.
+- Write the complete prefix and payload, handling partial writes. Keep each frame bounded to the same payload limit. The framing layer processes exactly one frame per call; it must not read ahead into a subsequent frame.
+- The length prefix defines the complete payload boundary. The protocol parser must reject trailing non-whitespace data or multiple JSON values within that payload.
+- Read/write operations must be subject to bounded timeouts enforced by the connection layer. This RFC does not yet assign numeric timeout values; those must be fixed before the connection loop is implemented.
+- Keep concurrent connections bounded. Do not fall back to TCP or unauthenticated localhost HTTP.
 
 **Gateway authentication of the Signer client**
 
