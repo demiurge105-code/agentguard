@@ -1,8 +1,13 @@
 from __future__ import annotations
 
 import struct
+import time
 
 import pytest
+
+def _future_deadline() -> float:
+    return time.monotonic() + 60.0
+
 
 from agentguard.windows_pipe_framing import (
     FrameTimeoutError,
@@ -35,7 +40,7 @@ def test_read_frame_handles_partial_header_and_payload() -> None:
     frame = struct.pack(">I", len(payload)) + payload
     read, remaining, _ = _reader(frame, (1, 2, 1, 2, 1, 3, 1))
 
-    assert read_frame(read, deadline=100.0) == payload
+    assert read_frame(read, deadline=_future_deadline()) == payload
     assert remaining == b""
 
 
@@ -48,7 +53,7 @@ def test_read_frame_reads_only_one_frame_without_read_ahead() -> None:
     )
     read, remaining, _ = _reader(stream)
 
-    assert read_frame(read, deadline=100.0) == first
+    assert read_frame(read, deadline=_future_deadline()) == first
     assert bytes(remaining) == struct.pack(">I", len(second)) + second
 
 
@@ -63,7 +68,7 @@ def test_read_frame_reads_only_one_frame_without_read_ahead() -> None:
 def test_read_frame_rejects_invalid_or_oversized_header(frame: bytes) -> None:
     read, remaining, calls = _reader(frame)
     with pytest.raises(IPCFramingError):
-        read_frame(read, deadline=100.0)
+        read_frame(read, deadline=_future_deadline())
     # An oversized declaration is rejected after the header, before payload I/O.
     if len(frame) == 4 and struct.unpack(">I", frame)[0] > 65_536:
         assert calls == [4]
@@ -73,13 +78,13 @@ def test_read_frame_rejects_invalid_or_oversized_header(frame: bytes) -> None:
 def test_read_frame_rejects_truncated_header() -> None:
     read, _, _ = _reader(b"\x00\x00")
     with pytest.raises(IPCFramingError, match="EOF"):
-        read_frame(read, deadline=100.0)
+        read_frame(read, deadline=_future_deadline())
 
 
 def test_read_frame_rejects_truncated_payload() -> None:
     read, _, _ = _reader(struct.pack(">I", 4) + b"ab")
     with pytest.raises(IPCFramingError, match="EOF"):
-        read_frame(read, deadline=100.0)
+        read_frame(read, deadline=_future_deadline())
 
 
 def test_read_frame_rejects_read_callback_overreporting() -> None:
@@ -87,7 +92,7 @@ def test_read_frame_rejects_read_callback_overreporting() -> None:
         return b"x" * (size + 1)
 
     with pytest.raises(IPCFramingError, match="more bytes"):
-        read_frame(read, deadline=100.0)
+        read_frame(read, deadline=_future_deadline())
 
 
 def test_write_frame_handles_partial_writes() -> None:
@@ -102,7 +107,7 @@ def test_write_frame_handles_partial_writes() -> None:
         output.extend(data[:count])
         return count
 
-    write_frame(write, payload, deadline=100.0)
+    write_frame(write, payload, deadline=_future_deadline())
     assert bytes(output) == expected
     assert len(calls) > 1
 
@@ -115,7 +120,7 @@ def test_write_frame_accepts_maximum_payload() -> None:
         output.extend(data)
         return len(data)
 
-    write_frame(write, payload, deadline=100.0)
+    write_frame(write, payload, deadline=_future_deadline())
     assert output[:4] == struct.pack(">I", 65_536)
     assert output[4:] == payload
 
@@ -126,7 +131,7 @@ def test_write_frame_rejects_empty_or_oversized_payload(payload: bytes) -> None:
         raise AssertionError("write must not be called for invalid payloads")
 
     with pytest.raises(IPCFramingError):
-        write_frame(write, payload, deadline=100.0)
+        write_frame(write, payload, deadline=_future_deadline())
 
 
 @pytest.mark.parametrize("reported", [0, -1, True, 10_000])
@@ -135,7 +140,7 @@ def test_write_frame_rejects_invalid_write_progress(reported: int) -> None:
         return reported
 
     with pytest.raises(IPCFramingError):
-        write_frame(write, b"data", deadline=100.0)
+        write_frame(write, b"data", deadline=_future_deadline())
 
 
 def test_deadline_is_absolute_across_partial_reads(monkeypatch) -> None:
