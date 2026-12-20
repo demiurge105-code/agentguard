@@ -114,3 +114,50 @@ def test_revert_failure_is_a_distinct_fatal_error(monkeypatch) -> None:
 
     with pytest.raises(WindowsPipeRevertError, match="terminate the Gateway process"):
         authenticate_pipe_client(object(), ["S-1-5-21-1"])
+
+
+def test_impersonation_failure_does_not_open_a_token_or_revert(monkeypatch) -> None:
+    import types
+
+    calls = []
+    fake_security = types.SimpleNamespace(
+        ConvertStringSidToSid=lambda value: value,
+        ConvertSidToStringSid=lambda value: value,
+        ImpersonateNamedPipeClient=lambda handle: False,
+        OpenThreadToken=lambda *args: calls.append("open-token"),
+        RevertToSelf=lambda: calls.append("revert"),
+    )
+    monkeypatch.setitem(sys.modules, "win32security", fake_security)
+    monkeypatch.setitem(sys.modules, "win32api", types.SimpleNamespace(GetCurrentThread=lambda: 1))
+    monkeypatch.setitem(sys.modules, "win32con", types.SimpleNamespace(TOKEN_QUERY=8))
+    monkeypatch.setattr(sys, "platform", "win32")
+
+    with pytest.raises(WindowsPipeAuthenticationError, match="impersonation failed"):
+        authenticate_pipe_client(object(), ["S-1-5-21-1"])
+    assert calls == []
+
+
+def test_token_query_failure_still_reverts_impersonation(monkeypatch) -> None:
+    import types
+
+    calls = []
+
+    def open_thread_token(*args):
+        calls.append("open-token")
+        raise OSError("token unavailable")
+
+    fake_security = types.SimpleNamespace(
+        ConvertStringSidToSid=lambda value: value,
+        ConvertSidToStringSid=lambda value: value,
+        ImpersonateNamedPipeClient=lambda handle: None,
+        OpenThreadToken=open_thread_token,
+        RevertToSelf=lambda: calls.append("revert"),
+    )
+    monkeypatch.setitem(sys.modules, "win32security", fake_security)
+    monkeypatch.setitem(sys.modules, "win32api", types.SimpleNamespace(GetCurrentThread=lambda: 1))
+    monkeypatch.setitem(sys.modules, "win32con", types.SimpleNamespace(TOKEN_QUERY=8))
+    monkeypatch.setattr(sys, "platform", "win32")
+
+    with pytest.raises(WindowsPipeAuthenticationError, match="Unable to authenticate"):
+        authenticate_pipe_client(object(), ["S-1-5-21-1"])
+    assert calls == ["open-token", "revert"]
