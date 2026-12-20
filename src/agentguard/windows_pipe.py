@@ -121,6 +121,7 @@ def create_server_pipe(
         "PIPE_REJECT_REMOTE_CLIENTS",
         "FILE_FLAG_FIRST_PIPE_INSTANCE",
         "PIPE_ACCESS_DUPLEX",
+        "FILE_FLAG_OVERLAPPED",
         "PIPE_TYPE_BYTE",
         "PIPE_READMODE_BYTE",
         "PIPE_WAIT",
@@ -135,6 +136,7 @@ def create_server_pipe(
     open_mode = (
         win32pipe.PIPE_ACCESS_DUPLEX
         | win32pipe.FILE_FLAG_FIRST_PIPE_INSTANCE
+        | win32pipe.FILE_FLAG_OVERLAPPED
     )
     pipe_mode = (
         win32pipe.PIPE_TYPE_BYTE
