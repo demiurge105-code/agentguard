@@ -166,7 +166,7 @@ class SQLitePolicyStore:
                 # fingerprint for a policy the engine cannot safely load.
                 legacy_rows = connection.execute(
                     """SELECT policy_id, max_transaction, daily_limit,
-                              allowed_recipients, chain_id, max_gas_cost, max_gas_limit, max_fee_per_gas, max_gas_cost,
+                              allowed_recipients, chain_id, max_gas_cost,
                               max_gas_limit, max_fee_per_gas
                     FROM policies WHERE policy_hash IS NULL"""
                 ).fetchall()
