@@ -34,19 +34,22 @@ def _windows_modules():
     return pywintypes, win32event, win32file, win32pipe, winerror
 
 
-def _remaining_ms(deadline: float) -> int:
+def _validate_deadline(deadline: float) -> None:
     if isinstance(deadline, bool) or not isinstance(deadline, (int, float)):
         raise TypeError("deadline must be an absolute monotonic timestamp.")
     try:
-        if not math.isfinite(deadline):
-            raise ValueError("deadline must be finite.")
+        finite = math.isfinite(deadline)
     except OverflowError as error:
         raise ValueError("deadline must be finite.") from error
+    if not finite:
+        raise ValueError("deadline must be finite.")
 
+
+def _remaining_ms(deadline: float) -> int:
     remaining = deadline - time.monotonic()
     if remaining <= 0:
-        raise FrameTimeoutError("Windows Named Pipe I/O deadline expired.")
-    return max(1, math.ceil(remaining * 1000))
+        return 0
+    return math.ceil(remaining * 1000)
 
 
 def _wait_for_completion(handle, overlapped, deadline: float, modules) -> int:
@@ -96,14 +99,13 @@ def connect_server_pipe(pipe_handle, *, deadline: float) -> None:
     """Wait for one client connection using a bounded overlapped operation."""
     modules = _windows_modules()
     _, win32event, win32file, win32pipe, winerror = modules
+    _validate_deadline(deadline)
     overlapped, event = _new_overlapped(modules)
-    completed = False
     try:
         result = win32pipe.ConnectNamedPipe(pipe_handle, overlapped)
         if result == winerror.ERROR_PIPE_CONNECTED:
             # Client connected in the CreateNamedPipe/ConnectNamedPipe race.
             win32event.SetEvent(event)
-            completed = True
             return
         if result == winerror.ERROR_IO_PENDING:
             _wait_for_completion(pipe_handle, overlapped, deadline, modules)
@@ -113,13 +115,7 @@ def connect_server_pipe(pipe_handle, *, deadline: float) -> None:
             raise WindowsPipeTransportError(
                 f"Unexpected ConnectNamedPipe result: {result!r}"
             )
-        completed = True
     finally:
-        # A pending operation must never outlive its OVERLAPPED/event storage.
-        if not completed:
-            # _wait_for_completion reaps timed-out operations before raising.
-            # Other exceptional paths are not assumed to have pending I/O.
-            pass
         event.Close()
 
 
@@ -154,6 +150,7 @@ class WindowsPipeTransport:
 
         modules = _windows_modules()
         _, _, win32file, _, winerror = modules
+        _validate_deadline(deadline)
         overlapped, event = _new_overlapped(modules)
         buffer = win32file.AllocateReadBuffer(size)
         try:
@@ -189,6 +186,7 @@ class WindowsPipeTransport:
 
         modules = _windows_modules()
         _, _, win32file, _, winerror = modules
+        _validate_deadline(deadline)
         overlapped, event = _new_overlapped(modules)
         try:
             result, written = win32file.WriteFile(
