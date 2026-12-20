@@ -96,3 +96,125 @@ def test_overlapped_transport_connects_reads_authenticates_and_writes() -> None:
             client.Close()
         server.Close()
         worker.join(timeout=1)
+
+
+
+def test_timeout_cancels_and_reaps_pending_io(monkeypatch) -> None:
+    import types
+
+    from agentguard.windows_pipe_framing import FrameTimeoutError
+    from agentguard.windows_pipe_transport import _wait_for_completion
+
+    waits = []
+    calls = []
+
+    class CancelledError(OSError):
+        winerror = 995
+
+    event_api = types.SimpleNamespace(
+        WAIT_TIMEOUT=258,
+        WAIT_OBJECT_0=0,
+        INFINITE=0xFFFFFFFF,
+        WaitForSingleObject=lambda event, timeout: (
+            waits.append(timeout) or (258 if len(waits) == 1 else 0)
+        ),
+    )
+    file_api = types.SimpleNamespace(
+        CancelIo=lambda handle: calls.append("cancel"),
+        GetOverlappedResult=lambda *args: (_ for _ in ()).throw(CancelledError()),
+    )
+    modules = (
+        None,
+        event_api,
+        file_api,
+        None,
+        types.SimpleNamespace(ERROR_OPERATION_ABORTED=995),
+    )
+    overlapped = types.SimpleNamespace(hEvent=object())
+
+    with pytest.raises(FrameTimeoutError):
+        _wait_for_completion(object(), overlapped, time.monotonic() - 1, modules)
+
+    assert calls == ["cancel"]
+    assert waits == [0, 0xFFFFFFFF]
+
+
+def test_timeout_race_reaps_operation_that_completed_before_cancel(monkeypatch) -> None:
+    import types
+
+    from agentguard.windows_pipe_framing import FrameTimeoutError
+    from agentguard.windows_pipe_transport import _wait_for_completion
+
+    waits = []
+
+    def cancel(handle):
+        raise OSError("operation already completed")
+
+    event_api = types.SimpleNamespace(
+        WAIT_TIMEOUT=258,
+        WAIT_OBJECT_0=0,
+        INFINITE=0xFFFFFFFF,
+        WaitForSingleObject=lambda event, timeout: (
+            waits.append(timeout) or (258 if len(waits) == 1 else 0)
+        ),
+    )
+    file_api = types.SimpleNamespace(
+        CancelIo=cancel,
+        GetOverlappedResult=lambda *args: 4,
+    )
+    modules = (
+        None,
+        event_api,
+        file_api,
+        None,
+        types.SimpleNamespace(ERROR_OPERATION_ABORTED=995),
+    )
+
+    with pytest.raises(FrameTimeoutError):
+        _wait_for_completion(
+            object(), types.SimpleNamespace(hEvent=object()),
+            time.monotonic() - 1, modules
+        )
+
+    assert waits == [0, 0xFFFFFFFF]
+
+
+def test_unexpected_wait_result_still_cancels_and_reaps_io() -> None:
+    import types
+
+    from agentguard.windows_pipe_transport import (
+        WindowsPipeTransportError,
+        _wait_for_completion,
+    )
+
+    waits = []
+    calls = []
+    event_api = types.SimpleNamespace(
+        WAIT_TIMEOUT=258,
+        WAIT_OBJECT_0=0,
+        INFINITE=0xFFFFFFFF,
+        WAIT_FAILED=0xFFFFFFFF,
+        WaitForSingleObject=lambda event, timeout: (
+            waits.append(timeout) or (0xFFFFFFFF if len(waits) == 1 else 0)
+        ),
+    )
+    file_api = types.SimpleNamespace(
+        CancelIo=lambda handle: calls.append("cancel"),
+        GetOverlappedResult=lambda *args: 0,
+    )
+    modules = (
+        None,
+        event_api,
+        file_api,
+        None,
+        types.SimpleNamespace(ERROR_OPERATION_ABORTED=995),
+    )
+
+    with pytest.raises(WindowsPipeTransportError, match="Unexpected wait result"):
+        _wait_for_completion(
+            object(), types.SimpleNamespace(hEvent=object()),
+            time.monotonic() + 1, modules
+        )
+
+    assert calls == ["cancel"]
+    assert waits == [1000, 0xFFFFFFFF]
