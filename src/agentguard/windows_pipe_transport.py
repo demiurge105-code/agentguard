@@ -13,7 +13,8 @@ import time
 
 from .windows_pipe_framing import FrameTimeoutError
 
-_MAX_IO_SIZE = 65_536
+_MAX_READ_SIZE = 65_536
+_MAX_WRITE_SIZE = 65_540
 
 
 class WindowsPipeTransportError(OSError):
@@ -159,7 +160,7 @@ class WindowsPipeTransport:
 
     def read(self, size: int, deadline: float) -> bytes:
         self._check_thread()
-        if isinstance(size, bool) or not isinstance(size, int) or not 1 <= size <= _MAX_IO_SIZE:
+        if isinstance(size, bool) or not isinstance(size, int) or not 1 <= size <= _MAX_READ_SIZE:
             raise ValueError("size must be an integer from 1 to 65536.")
 
         modules = _windows_modules()
@@ -194,8 +195,8 @@ class WindowsPipeTransport:
         view = memoryview(data)
         if view.ndim != 1 or view.itemsize != 1 or not view.contiguous:
             raise TypeError("data must be a contiguous one-dimensional byte view.")
-        if not 1 <= len(view) <= _MAX_IO_SIZE:
-            raise ValueError("write size must be from 1 to 65536 bytes.")
+        if not 1 <= len(view) <= _MAX_WRITE_SIZE:
+            raise ValueError("write size must be from 1 to 65540 bytes (frame header included).")
         payload = bytes(view)  # Keep the exact buffer alive until completion.
 
         modules = _windows_modules()
