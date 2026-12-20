@@ -354,6 +354,9 @@ def _evm_policy(*, max_transaction="100", daily_limit="210100", recipients=None)
         daily_limit,
         recipients or ["0x" + "11" * 20],
         chain_id="eip155:11155111",
+        max_gas_cost=2_100_000,
+        max_gas_limit=21_000,
+        max_fee_per_gas=100,
     )
 
 
@@ -544,3 +547,15 @@ def test_policy_rejects_invalid_gas_cap_types_and_ranges(invalid):
 def test_non_evm_policy_rejects_evm_gas_caps():
     with pytest.raises(ValueError, match="only valid for EVM"):
         Policy("10", "20", ["alice"], max_gas_cost=1, max_gas_limit=21_000, max_fee_per_gas=1)
+
+
+
+def test_evm_policy_evaluation_rejects_missing_gas_caps():
+    legacy_policy = Policy(
+        "100",
+        "210100",
+        [EVM_RECIPIENT],
+        chain_id="eip155:11155111",
+    )
+    with pytest.raises(ValueError, match="all three gas caps"):
+        check_evm_transaction(_evm_transaction_with_caps(), legacy_policy)
