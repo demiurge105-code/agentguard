@@ -301,6 +301,11 @@ def check_evm_transaction(
         or policy.daily_limit != policy.daily_limit.to_integral_value()
     ):
         raise ValueError("EVM policy limits must be whole numbers of wei.")
+    if any(
+        cap is None
+        for cap in (policy.max_gas_cost, policy.max_gas_limit, policy.max_fee_per_gas)
+    ):
+        raise ValueError("EVM policies must define all three gas caps before evaluation.")
 
     spent = _as_decimal(
         daily_spent_wei,
@@ -322,19 +327,17 @@ def check_evm_transaction(
             "Transaction value exceeds the maximum transaction limit.",
         )
 
-    # Legacy EVM policies without caps retain their historical behavior. New
-    # API-created EVM policies require all three caps before persistence.
-    if policy.max_gas_cost is not None and transaction.maximum_gas_cost > policy.max_gas_cost:
+    if transaction.maximum_gas_cost > policy.max_gas_cost:
         return _deny(
             DecisionReason.GAS_COST_EXCEEDS_MAXIMUM,
             "Transaction maximum gas cost exceeds the policy limit.",
         )
-    if policy.max_gas_limit is not None and transaction.gas_limit > policy.max_gas_limit:
+    if transaction.gas_limit > policy.max_gas_limit:
         return _deny(
             DecisionReason.GAS_LIMIT_EXCEEDS_MAXIMUM,
             "Transaction gas limit exceeds the policy limit.",
         )
-    if policy.max_fee_per_gas is not None and transaction.max_fee_per_gas > policy.max_fee_per_gas:
+    if transaction.max_fee_per_gas > policy.max_fee_per_gas:
         return _deny(
             DecisionReason.FEE_PER_GAS_EXCEEDS_MAXIMUM,
             "Transaction max fee per gas exceeds the policy limit.",
