@@ -5,16 +5,16 @@ import time
 
 import pytest
 
-def _future_deadline() -> float:
-    return time.monotonic() + 60.0
-
-
 from agentguard.windows_pipe_framing import (
     FrameTimeoutError,
     IPCFramingError,
     read_frame,
     write_frame,
 )
+
+
+def _future_deadline() -> float:
+    return time.monotonic() + 60.0
 
 
 def _reader(data: bytes, chunks: tuple[int, ...] = ()):
