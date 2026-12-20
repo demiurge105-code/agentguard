@@ -112,7 +112,7 @@ def test_evm_idempotency_compares_canonical_addresses(tmp_path):
     address = "0x" + "ab" * 20
     token = "evm-canonical-address-token"
     policy_id = store.create_policy(
-        Policy("60", "42109", [address], chain_id="eip155:11155111"),
+        Policy("60", "42109", [address], chain_id="eip155:11155111", max_gas_cost=21_000, max_gas_limit=21_000, max_fee_per_gas=1),
         hashlib.sha256(token.encode()).hexdigest(),
     )
 
@@ -158,7 +158,7 @@ def test_evm_transaction_rejects_malformed_recipient_before_reserving(tmp_path):
     address = "0x" + "ab" * 20
     token = "evm-malformed-recipient-token"
     policy_id = store.create_policy(
-        Policy("100", "1000000", [address], chain_id="eip155:11155111"),
+        Policy("100", "1000000", [address], chain_id="eip155:11155111", max_gas_cost=21_000, max_gas_limit=21_000, max_fee_per_gas=1),
         hashlib.sha256(token.encode()).hexdigest(),
     )
 
@@ -1302,6 +1302,9 @@ def _create_evm_operation_for_storage(
         str(transaction.maximum_debit),
         [recipient],
         chain_id="eip155:11155111",
+        max_gas_cost=transaction.maximum_gas_cost,
+        max_gas_limit=transaction.gas_limit,
+        max_fee_per_gas=transaction.max_fee_per_gas,
     )
     token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
     policy_id = store.create_policy(policy, token_hash)
@@ -1640,7 +1643,7 @@ def test_evm_gateway_rolls_back_operation_and_reservation_if_binding_insert_fail
         value=100,
     )
     policy_id = store.create_policy(
-        Policy("100", str(transaction.maximum_debit), [recipient], "eip155:11155111"),
+        Policy("100", str(transaction.maximum_debit), [recipient], "eip155:11155111", max_gas_cost=transaction.maximum_gas_cost, max_gas_limit=transaction.gas_limit, max_fee_per_gas=transaction.max_fee_per_gas),
         hashlib.sha256(token.encode()).hexdigest(),
     )
 
