@@ -26,8 +26,11 @@ def test_windows_pipe_transport_is_windows_only() -> None:
 def test_overlapped_transport_connects_reads_authenticates_and_writes() -> None:
     import win32api
     import win32con
+    import pywintypes
+    import win32event
     import win32file
     import win32security
+    import winerror
 
     from agentguard.windows_pipe_auth import authenticate_pipe_client
 
@@ -74,17 +77,49 @@ def test_overlapped_transport_connects_reads_authenticates_and_writes() -> None:
             0,
             None,
             win32con.OPEN_EXISTING,
-            0,
+            win32file.FILE_FLAG_OVERLAPPED,
             None,
         )
+
+        def complete_client_io(start_io) -> int:
+            event = win32event.CreateEvent(None, True, False, None)
+            overlapped = pywintypes.OVERLAPPED()
+            overlapped.hEvent = event
+            try:
+                status, _ = start_io(overlapped)
+                if status == winerror.ERROR_IO_PENDING:
+                    wait_result = win32event.WaitForSingleObject(event, 5000)
+                    if wait_result != win32event.WAIT_OBJECT_0:
+                        try:
+                            win32file.CancelIo(client)
+                        except Exception:
+                            pass
+                        try:
+                            win32file.GetOverlappedResult(client, overlapped, True)
+                        except Exception:
+                            pass
+                        raise AssertionError("client-side overlapped I/O timed out")
+                elif status != 0:
+                    raise AssertionError(f"unexpected client I/O status: {status}")
+                return win32file.GetOverlappedResult(client, overlapped, False)
+            finally:
+                event.Close()
+
         request = len(b"PING").to_bytes(4, "big") + b"PING"
-        win32file.WriteFile(client, request)
+        written = complete_client_io(
+            lambda overlapped: win32file.WriteFile(client, request, overlapped)
+        )
+        assert written == len(request)
+
         response = bytearray()
         while len(response) < 7:
-            _, chunk = win32file.ReadFile(client, 7 - len(response))
-            if not chunk:
+            buffer = win32file.AllocateReadBuffer(7 - len(response))
+            count = complete_client_io(
+                lambda overlapped: win32file.ReadFile(client, buffer, overlapped)
+            )
+            if count <= 0:
                 break
-            response.extend(chunk)
+            response.extend(buffer[:count])
 
         worker.join(timeout=10)
         assert not worker.is_alive(), "overlapped server worker did not finish"
