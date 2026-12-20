@@ -47,6 +47,11 @@ def _validate_deadline(deadline: float) -> None:
         raise ValueError("deadline must be finite.")
 
 
+def _check_deadline(deadline: float) -> None:
+    if time.monotonic() >= deadline:
+        raise FrameTimeoutError("Windows Named Pipe I/O deadline expired before start.")
+
+
 def _remaining_ms(deadline: float) -> int:
     remaining = deadline - time.monotonic()
     if remaining <= 0:
@@ -117,8 +122,10 @@ def connect_server_pipe(pipe_handle, *, deadline: float) -> None:
     modules = _windows_modules()
     _, win32event, win32file, win32pipe, winerror = modules
     _validate_deadline(deadline)
+    _check_deadline(deadline)
     overlapped, event = _new_overlapped(modules)
     try:
+        _check_deadline(deadline)
         result = win32pipe.ConnectNamedPipe(pipe_handle, overlapped)
         if result == winerror.ERROR_PIPE_CONNECTED:
             # Client connected in the CreateNamedPipe/ConnectNamedPipe race.
@@ -169,9 +176,11 @@ class WindowsPipeTransport:
         modules = _windows_modules()
         _, _, win32file, _, winerror = modules
         _validate_deadline(deadline)
+        _check_deadline(deadline)
         overlapped, event = _new_overlapped(modules)
-        buffer = win32file.AllocateReadBuffer(size)
         try:
+            buffer = win32file.AllocateReadBuffer(size)
+            _check_deadline(deadline)
             result, _ = win32file.ReadFile(self._pipe_handle, buffer, overlapped)
             if result == winerror.ERROR_IO_PENDING:
                 count = _wait_for_completion(
@@ -205,8 +214,10 @@ class WindowsPipeTransport:
         modules = _windows_modules()
         _, _, win32file, _, winerror = modules
         _validate_deadline(deadline)
+        _check_deadline(deadline)
         overlapped, event = _new_overlapped(modules)
         try:
+            _check_deadline(deadline)
             result, written = win32file.WriteFile(
                 self._pipe_handle, payload, overlapped
             )
