@@ -61,11 +61,12 @@ def test_read_frame_reads_only_one_frame_without_read_ahead() -> None:
     ],
 )
 def test_read_frame_rejects_invalid_or_oversized_header(frame: bytes) -> None:
-    read, remaining, _ = _reader(frame)
+    read, remaining, calls = _reader(frame)
     with pytest.raises(IPCFramingError):
         read_frame(read, deadline=100.0)
-    # An oversized declaration is rejected before attempting to read a payload.
+    # An oversized declaration is rejected after the header, before payload I/O.
     if len(frame) == 4 and struct.unpack(">I", frame)[0] > 65_536:
+        assert calls == [4]
         assert len(remaining) == 0
 
 
@@ -140,13 +141,13 @@ def test_write_frame_rejects_invalid_write_progress(reported: int) -> None:
 def test_deadline_is_absolute_across_partial_reads(monkeypatch) -> None:
     import agentguard.windows_pipe_framing as framing
 
-    ticks = iter((1.0, 1.0, 11.0))
-    monkeypatch.setattr(framing.time, "monotonic", lambda: next(ticks))
+    monkeypatch.setattr(framing.time, "monotonic", lambda: 1.0)
     calls = 0
 
     def read(size: int, deadline: float) -> bytes:
         nonlocal calls
         calls += 1
+        monkeypatch.setattr(framing.time, "monotonic", lambda: 11.0)
         return b"\x00"
 
     with pytest.raises(FrameTimeoutError):
