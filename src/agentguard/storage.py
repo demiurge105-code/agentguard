@@ -1326,6 +1326,7 @@ class SQLitePolicyStore:
                           reservations.reservation_status,
                           policies.max_transaction, policies.daily_limit,
                           policies.allowed_recipients, policies.chain_id,
+                          policies.max_gas_cost, policies.max_gas_limit, policies.max_fee_per_gas,
                           policies.policy_version AS current_policy_version,
                           policies.policy_hash AS current_policy_hash
                 FROM evm_authorizations AS authorizations
@@ -1375,9 +1376,23 @@ class SQLitePolicyStore:
                     row["daily_limit"],
                     json.loads(row["allowed_recipients"]),
                     chain_id=row["chain_id"],
+                    max_gas_cost=(int(row["max_gas_cost"]) if row["max_gas_cost"] is not None else None),
+                    max_gas_limit=(int(row["max_gas_limit"]) if row["max_gas_limit"] is not None else None),
+                    max_fee_per_gas=(int(row["max_fee_per_gas"]) if row["max_fee_per_gas"] is not None else None),
                 )
             except (TypeError, ValueError, json.JSONDecodeError) as error:
                 raise RuntimeError("Current policy cannot be validated for EVM Claim.") from error
+
+            if any(
+                cap is None
+                for cap in (
+                    current_policy.max_gas_cost,
+                    current_policy.max_gas_limit,
+                    current_policy.max_fee_per_gas,
+                )
+            ):
+                connection.commit()
+                return {"operation_id": parsed_operation_id, "status": "POLICY_STALE"}
 
             current_policy_hash = policy_fingerprint(current_policy)
             if (
@@ -1895,6 +1910,13 @@ class SQLitePolicyStore:
 
             if policy.chain_id != transaction.chain_ref:
                 raise ValueError("EVM transaction chain does not match the stored policy chain.")
+            if any(
+                cap is None
+                for cap in (policy.max_gas_cost, policy.max_gas_limit, policy.max_fee_per_gas)
+            ):
+                raise ValueError(
+                    "EVM policy is missing required gas caps; create a new policy with all three gas limits."
+                )
 
             usage = connection.execute(
                 """SELECT reservations.amount, reservations.request_id
