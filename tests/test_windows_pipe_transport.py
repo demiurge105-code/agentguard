@@ -73,7 +73,7 @@ def test_overlapped_transport_connects_reads_authenticates_and_writes() -> None:
     try:
         client = win32file.CreateFile(
             pipe_name,
-            win32con.GENERIC_READ | win32con.GENERIC_WRITE,
+            0x00120003,
             0,
             None,
             win32con.OPEN_EXISTING,
