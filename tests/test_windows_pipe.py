@@ -78,7 +78,7 @@ def test_security_descriptor_limits_owner_and_service_rights() -> None:
 
     _assert_dacl_entries(
         attributes.SECURITY_DESCRIPTOR,
-        [(owner_sid, 0x00120003), (service_sid, 0x00120007)],
+        [(owner_sid, 0x00120183), (service_sid, 0x00120187)],
         win32security,
     )
 
@@ -110,7 +110,7 @@ def test_server_pipe_applies_restricted_dacl_and_rejects_name_collision() -> Non
         )
         _assert_dacl_entries(
             descriptor,
-            [(current_sid_text, 0x00120007)],
+            [(current_sid_text, 0x00120187)],
             win32security,
         )
 
