@@ -53,9 +53,10 @@ for values larger than the exact integer range of common runtimes.
 
 The SQLite migration adds nullable text columns for the three gas caps. Existing
 non-EVM Decimal policies and their fingerprints remain unchanged. Existing
-EVM policy rows without gas caps remain readable for compatibility, but they
-cannot create new EVM authorizations. An existing unclaimed EVM authorization
-whose policy has no gas caps is returned as `POLICY_STALE` during Claim.
+EVM policy rows without gas caps remain readable for compatibility, but the
+EVM policy evaluator and gateway reject them. An existing unclaimed EVM
+authorization whose policy has no gas caps is returned as `POLICY_STALE`
+during Claim.
 
 There is no automatic default for old EVM policies: inventing gas limits would
 silently change their risk profile. Create a new EVM policy with explicit caps
