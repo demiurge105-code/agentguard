@@ -358,8 +358,8 @@ def _evm_policy(*, max_transaction="100", daily_limit="210100", recipients=None)
 
 
 def test_evm_policy_allows_transaction_using_value_and_maximum_debit_wei():
-    transaction = _evm_transaction()
-    policy = _evm_policy()
+    transaction = _evm_transaction_with_caps()
+    policy = _evm_policy_with_caps()
 
     decision = check_evm_transaction(transaction, policy)
 
@@ -388,7 +388,7 @@ def test_evm_daily_limit_includes_maximum_gas_cost():
 
 
 def test_evm_daily_limit_allows_exact_maximum_debit_boundary():
-    transaction = _evm_transaction()
+    transaction = _evm_transaction_with_caps()
     policy = _evm_policy(max_transaction="100", daily_limit=str(transaction.maximum_debit))
 
     decision = check_evm_transaction(transaction, policy)
@@ -397,7 +397,7 @@ def test_evm_daily_limit_allows_exact_maximum_debit_boundary():
 
 
 def test_evm_daily_limit_includes_previously_reserved_wei():
-    transaction = _evm_transaction()
+    transaction = _evm_transaction_with_caps()
     policy = _evm_policy(max_transaction="100", daily_limit="210100")
 
     decision = check_evm_transaction(transaction, policy, daily_spent_wei="1")
@@ -417,7 +417,7 @@ def test_evm_policy_rejects_value_above_max_transaction():
 
 
 def test_evm_policy_rejects_recipient_outside_allowlist():
-    transaction = _evm_transaction()
+    transaction = _evm_transaction_with_caps()
     policy = _evm_policy(recipients=["0x" + "33" * 20])
 
     decision = check_evm_transaction(transaction, policy)
@@ -427,7 +427,7 @@ def test_evm_policy_rejects_recipient_outside_allowlist():
 
 
 def test_evm_policy_rejects_chain_mismatch():
-    transaction = _evm_transaction()
+    transaction = _evm_transaction_with_caps()
     policy = Policy("100", "300000", ["0x" + "11" * 20], chain_id="eip155:1")
 
     with pytest.raises(ValueError, match="does not match the policy chain"):
@@ -446,16 +446,16 @@ def test_evm_policy_allows_zero_value_but_still_reserves_maximum_gas():
 
 @pytest.mark.parametrize("daily_spent_wei", [-1, "-1", "NaN", "Infinity", "1.5", 1.5, True])
 def test_evm_policy_rejects_invalid_daily_spent_wei(daily_spent_wei):
-    transaction = _evm_transaction()
-    policy = _evm_policy()
+    transaction = _evm_transaction_with_caps()
+    policy = _evm_policy_with_caps()
 
     with pytest.raises(ValueError):
         check_evm_transaction(transaction, policy, daily_spent_wei=daily_spent_wei)
 
 
-def test_evm_policy_rejects_non_evm_transaction():
+def test_evm_policy_rejects_non_evm_transaction_with_caps():
     with pytest.raises(ValueError, match="validated EVMTransaction"):
-        check_evm_transaction(object(), _evm_policy())
+        check_evm_transaction(object(), _evm_policy_with_caps())
 
 
 
@@ -464,7 +464,7 @@ def test_evm_policy_rejects_non_evm_transaction():
     [("1.5", "1000000"), ("100", "210100.1")],
 )
 def test_evm_policy_rejects_fractional_wei_limits(max_transaction, daily_limit):
-    transaction = _evm_transaction()
+    transaction = _evm_transaction_with_caps()
     policy = _evm_policy(
         max_transaction=max_transaction,
         daily_limit=daily_limit,
@@ -479,7 +479,7 @@ EVM_SENDER = "0x" + "22" * 20
 EVM_RECIPIENT = "0x" + "11" * 20
 
 
-def _evm_transaction(**overrides):
+def _evm_transaction_with_caps(**overrides):
     values = {
         "from_address": EVM_SENDER,
         "to": EVM_RECIPIENT,
@@ -493,7 +493,7 @@ def _evm_transaction(**overrides):
     return EVMTransaction(**values)
 
 
-def _evm_policy(**overrides):
+def _evm_policy_with_caps(**overrides):
     values = {
         "max_transaction": "10",
         "daily_limit": "50000",
@@ -508,29 +508,29 @@ def _evm_policy(**overrides):
 
 
 def test_evm_policy_allows_transaction_within_all_gas_caps():
-    decision = check_evm_transaction(_evm_transaction(), _evm_policy())
+    decision = check_evm_transaction(_evm_transaction_with_caps(), _evm_policy_with_caps())
     assert decision.allowed is True
     assert decision.reason_code is DecisionReason.ALLOWED
 
 
 def test_evm_policy_enforces_maximum_gas_cost():
-    policy = _evm_policy(max_gas_cost=41_999)
-    decision = check_evm_transaction(_evm_transaction(), policy)
+    policy = _evm_policy_with_caps(max_gas_cost=41_999)
+    decision = check_evm_transaction(_evm_transaction_with_caps(), policy)
     assert decision.allowed is False
     assert decision.reason_code is DecisionReason.GAS_COST_EXCEEDS_MAXIMUM
 
 
 def test_evm_policy_enforces_gas_limit():
-    policy = _evm_policy(max_gas_cost=50_000, max_gas_limit=21_000)
-    transaction = _evm_transaction(gas_limit=21_001)
+    policy = _evm_policy_with_caps(max_gas_cost=50_000, max_gas_limit=21_000)
+    transaction = _evm_transaction_with_caps(gas_limit=21_001)
     decision = check_evm_transaction(transaction, policy)
     assert decision.allowed is False
     assert decision.reason_code is DecisionReason.GAS_LIMIT_EXCEEDS_MAXIMUM
 
 
 def test_evm_policy_enforces_max_fee_per_gas():
-    policy = _evm_policy(max_fee_per_gas=1)
-    decision = check_evm_transaction(_evm_transaction(), policy)
+    policy = _evm_policy_with_caps(max_fee_per_gas=1)
+    decision = check_evm_transaction(_evm_transaction_with_caps(), policy)
     assert decision.allowed is False
     assert decision.reason_code is DecisionReason.FEE_PER_GAS_EXCEEDS_MAXIMUM
 
@@ -538,9 +538,9 @@ def test_evm_policy_enforces_max_fee_per_gas():
 @pytest.mark.parametrize("invalid", [True, 1.5, "1", -1, 2**256])
 def test_policy_rejects_invalid_gas_cap_types_and_ranges(invalid):
     with pytest.raises(ValueError):
-        _evm_policy(max_gas_cost=invalid)
+        _evm_policy_with_caps(max_gas_cost=invalid)
 
 
 def test_non_evm_policy_rejects_evm_gas_caps():
     with pytest.raises(ValueError, match="only valid for EVM"):
-        Policy("10", "20", ["alice"], max_gas_limit=21_000)
+        Policy("10", "20", ["alice"], max_gas_cost=1, max_gas_limit=21_000, max_fee_per_gas=1)
