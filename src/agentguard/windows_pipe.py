@@ -12,13 +12,15 @@ import sys
 _PIPE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _SID_RE = re.compile(r"^S-1-(?:[0-9]+-){1,14}[0-9]+$")
 
-# Pipe-specific rights: FILE_READ_DATA | FILE_WRITE_DATA | READ_CONTROL |
-# SYNCHRONIZE. Deliberately omit FILE_CREATE_PIPE_INSTANCE, WRITE_DAC,
-# WRITE_OWNER, and DELETE from the client/owner access mask.
-_PIPE_CLIENT_ACCESS = "0x00120003"
+# Pipe-specific client rights: FILE_READ_DATA | FILE_WRITE_DATA |
+# FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE.
+# The attribute rights are required by the Windows Named Pipe client open path.
+# Deliberately omit FILE_APPEND_DATA / FILE_CREATE_PIPE_INSTANCE, WRITE_EA,
+# READ_EA, WRITE_DAC, WRITE_OWNER, and DELETE from the client access mask.
+_PIPE_CLIENT_ACCESS = "0x00120183"
 # The Gateway process also needs FILE_CREATE_PIPE_INSTANCE to create the
 # server endpoint. This right is never granted to a distinct owner/client SID.
-_PIPE_SERVER_ACCESS = "0x00120007"
+_PIPE_SERVER_ACCESS = "0x00120187"
 
 
 class WindowsPipeConfigurationError(ValueError):
