@@ -862,3 +862,30 @@ def test_claim_identity_fields_are_atomic_and_immutable(tmp_path):
     unchanged = store.get_evm_authorization(operation["operation_id"])
     assert unchanged["claim_id"] == authorization["claim_id"]
     assert unchanged["claimed_by"] == "signer-a"
+
+
+
+def test_claim_fails_closed_when_legacy_policy_has_no_gas_caps(tmp_path):
+    store, policy_id = make_store(tmp_path / "claim-legacy-no-gas-caps.db")
+    operation = submit(store, policy_id)
+
+    connection = store._connect()
+    try:
+        connection.execute(
+            """UPDATE policies
+            SET max_gas_cost = NULL, max_gas_limit = NULL, max_fee_per_gas = NULL
+            WHERE policy_id = ?""",
+            (policy_id,),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    result = store.claim_evm_authorization(
+        operation["operation_id"], str(uuid.uuid4()), "signer-a", now=CLAIM_NOW
+    )
+    assert result == {"operation_id": operation["operation_id"], "status": "POLICY_STALE"}
+    authorization = store.get_evm_authorization(operation["operation_id"])
+    inspected = store.get_gateway_operation_by_id(operation["operation_id"])
+    assert authorization["claimed_at"] is None
+    assert inspected["reservation_status"] == "RESERVED"
