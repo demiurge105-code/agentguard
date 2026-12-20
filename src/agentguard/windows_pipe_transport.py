@@ -10,7 +10,6 @@ from __future__ import annotations
 import math
 import sys
 import time
-from collections.abc import Callable
 
 from .windows_pipe_framing import FrameTimeoutError
 
@@ -73,13 +72,28 @@ def _wait_for_completion(handle, overlapped, deadline: float, modules) -> int:
             win32file.GetOverlappedResult(handle, overlapped, False)
         except Exception as completion_error:
             if getattr(completion_error, "winerror", None) != winerror.ERROR_OPERATION_ABORTED:
-                if cancel_error is not None:
-                    raise WindowsPipeTransportError(
-                        "Timed-out I/O could not be cancelled cleanly."
-                    ) from cancel_error
+                raise WindowsPipeTransportError(
+                    "I/O failed while reaping a timed-out operation."
+                ) from completion_error
+            if cancel_error is not None:
+                # ERROR_OPERATION_ABORTED confirms that the operation is no
+                # longer using its buffers even if CancelIo lost a race.
+                pass
         raise FrameTimeoutError("Windows Named Pipe I/O deadline expired.")
 
     if wait_result != win32event.WAIT_OBJECT_0:
+        # A failed/unexpected wait does not prove that the kernel operation has
+        # stopped. Request cancellation and reap it before callers release the
+        # OVERLAPPED structure, event, or I/O buffer.
+        try:
+            win32file.CancelIo(handle)
+        except Exception:
+            pass
+        win32event.WaitForSingleObject(overlapped.hEvent, win32event.INFINITE)
+        try:
+            win32file.GetOverlappedResult(handle, overlapped, False)
+        except Exception:
+            pass
         raise WindowsPipeTransportError(
             f"Unexpected wait result for overlapped I/O: {wait_result!r}"
         )
