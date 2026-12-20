@@ -10,7 +10,7 @@ from enum import Enum
 from typing import Iterable
 
 from agentguard.chains import normalize_chain_id, normalize_recipient
-from agentguard.chains.transactions import EVMTransaction
+from agentguard.chains.transactions import EVMTransaction, UINT256_MAX
 
 
 # Bounds keep exact monetary arithmetic predictable and prevent pathological
@@ -30,6 +30,9 @@ class DecisionReason(str, Enum):
     AMOUNT_EXCEEDS_MAXIMUM = "amount_exceeds_maximum"
     DAILY_LIMIT_EXCEEDED = "daily_limit_exceeded"
     RECIPIENT_NOT_ALLOWED = "recipient_not_allowed"
+    GAS_COST_EXCEEDS_MAXIMUM = "gas_cost_exceeds_maximum"
+    GAS_LIMIT_EXCEEDS_MAXIMUM = "gas_limit_exceeds_maximum"
+    FEE_PER_GAS_EXCEEDS_MAXIMUM = "fee_per_gas_exceeds_maximum"
 
 
 @dataclass(frozen=True)
@@ -45,6 +48,9 @@ class Policy:
     daily_limit: Decimal
     allowed_recipients: frozenset[str]
     chain_id: str | None
+    max_gas_cost: int | None
+    max_gas_limit: int | None
+    max_fee_per_gas: int | None
 
     def __init__(
         self,
@@ -52,6 +58,10 @@ class Policy:
         daily_limit: Decimal | str,
         allowed_recipients: Iterable[str],
         chain_id: str | None = None,
+        *,
+        max_gas_cost: int | None = None,
+        max_gas_limit: int | None = None,
+        max_fee_per_gas: int | None = None,
     ) -> None:
         max_amount = _as_decimal(max_transaction, "max_transaction")
         daily_amount = _as_decimal(daily_limit, "daily_limit")
@@ -59,6 +69,15 @@ class Policy:
             raise ValueError("Policy limits must be non-negative.")
 
         normalized_chain_id = normalize_chain_id(chain_id)
+        gas_caps = {
+            "max_gas_cost": _as_uint256_cap(max_gas_cost, "max_gas_cost"),
+            "max_gas_limit": _as_uint256_cap(max_gas_limit, "max_gas_limit"),
+            "max_fee_per_gas": _as_uint256_cap(max_fee_per_gas, "max_fee_per_gas"),
+        }
+        if any(value is not None for value in gas_caps.values()) and not (
+            normalized_chain_id is not None and normalized_chain_id.startswith("eip155:")
+        ):
+            raise ValueError("Gas policy caps are only valid for EVM policies.")
         recipients = frozenset(
             normalize_recipient(value, normalized_chain_id)
             for value in allowed_recipients
@@ -67,6 +86,8 @@ class Policy:
         object.__setattr__(self, "daily_limit", daily_amount)
         object.__setattr__(self, "allowed_recipients", recipients)
         object.__setattr__(self, "chain_id", normalized_chain_id)
+        for name, value in gas_caps.items():
+            object.__setattr__(self, name, value)
 
 
 @dataclass(frozen=True)
@@ -189,6 +210,13 @@ def policy_fingerprint(policy: Policy) -> str:
         "daily_limit": _canonical_decimal(policy.daily_limit),
         "max_transaction": _canonical_decimal(policy.max_transaction),
     }
+    # Omit absent caps so fingerprints of pre-migration policies remain stable.
+    if policy.max_gas_cost is not None:
+        canonical["max_gas_cost"] = str(policy.max_gas_cost)
+    if policy.max_gas_limit is not None:
+        canonical["max_gas_limit"] = str(policy.max_gas_limit)
+    if policy.max_fee_per_gas is not None:
+        canonical["max_fee_per_gas"] = str(policy.max_fee_per_gas)
     payload = json.dumps(
         canonical,
         ensure_ascii=True,
@@ -196,6 +224,16 @@ def policy_fingerprint(policy: Policy) -> str:
         sort_keys=True,
     ).encode("utf-8")
     return hashlib.sha256(b"agentguard.policy-rules.v1\x00" + payload).hexdigest()
+
+def _as_uint256_cap(value: int | None, field_name: str) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{field_name} must be an integer or None.")
+    if value < 0 or value > UINT256_MAX:
+        raise ValueError(f"{field_name} must fit in an unsigned 256-bit integer.")
+    return value
+
 
 def _deny(reason_code: DecisionReason, reason: str) -> Decision:
     return Decision(False, reason_code, reason)
@@ -268,6 +306,24 @@ def check_evm_transaction(
     value_wei = Decimal(transaction.value)
     maximum_debit_wei = Decimal(transaction.maximum_debit)
     recipient = normalize_recipient(transaction.to, policy.chain_id)
+
+    # Legacy EVM policies without caps retain their historical behavior. New
+    # API-created EVM policies require all three caps before persistence.
+    if policy.max_gas_cost is not None and transaction.maximum_gas_cost > policy.max_gas_cost:
+        return _deny(
+            DecisionReason.GAS_COST_EXCEEDS_MAXIMUM,
+            "Transaction maximum gas cost exceeds the policy limit.",
+        )
+    if policy.max_gas_limit is not None and transaction.gas_limit > policy.max_gas_limit:
+        return _deny(
+            DecisionReason.GAS_LIMIT_EXCEEDS_MAXIMUM,
+            "Transaction gas limit exceeds the policy limit.",
+        )
+    if policy.max_fee_per_gas is not None and transaction.max_fee_per_gas > policy.max_fee_per_gas:
+        return _deny(
+            DecisionReason.FEE_PER_GAS_EXCEEDS_MAXIMUM,
+            "Transaction max fee per gas exceeds the policy limit.",
+        )
 
     if value_wei > policy.max_transaction:
         return _deny(

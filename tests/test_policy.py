@@ -472,3 +472,75 @@ def test_evm_policy_rejects_fractional_wei_limits(max_transaction, daily_limit):
 
     with pytest.raises(ValueError, match="whole numbers of wei"):
         check_evm_transaction(transaction, policy)
+
+
+
+EVM_SENDER = "0x" + "22" * 20
+EVM_RECIPIENT = "0x" + "11" * 20
+
+
+def _evm_transaction(**overrides):
+    values = {
+        "from_address": EVM_SENDER,
+        "to": EVM_RECIPIENT,
+        "nonce": 1,
+        "max_priority_fee_per_gas": 1,
+        "max_fee_per_gas": 2,
+        "gas_limit": 21_000,
+        "value": 10,
+    }
+    values.update(overrides)
+    return EVMTransaction(**values)
+
+
+def _evm_policy(**overrides):
+    values = {
+        "max_transaction": "10",
+        "daily_limit": "50000",
+        "allowed_recipients": [EVM_RECIPIENT],
+        "chain_id": "eip155:11155111",
+        "max_gas_cost": 42_000,
+        "max_gas_limit": 21_000,
+        "max_fee_per_gas": 2,
+    }
+    values.update(overrides)
+    return Policy(**values)
+
+
+def test_evm_policy_allows_transaction_within_all_gas_caps():
+    decision = check_evm_transaction(_evm_transaction(), _evm_policy())
+    assert decision.allowed is True
+    assert decision.reason_code is DecisionReason.ALLOWED
+
+
+def test_evm_policy_enforces_maximum_gas_cost():
+    policy = _evm_policy(max_gas_cost=41_999)
+    decision = check_evm_transaction(_evm_transaction(), policy)
+    assert decision.allowed is False
+    assert decision.reason_code is DecisionReason.GAS_COST_EXCEEDS_MAXIMUM
+
+
+def test_evm_policy_enforces_gas_limit():
+    policy = _evm_policy(max_gas_limit=21_000)
+    transaction = _evm_transaction(gas_limit=21_001)
+    decision = check_evm_transaction(transaction, policy)
+    assert decision.allowed is False
+    assert decision.reason_code is DecisionReason.GAS_LIMIT_EXCEEDS_MAXIMUM
+
+
+def test_evm_policy_enforces_max_fee_per_gas():
+    policy = _evm_policy(max_fee_per_gas=1)
+    decision = check_evm_transaction(_evm_transaction(), policy)
+    assert decision.allowed is False
+    assert decision.reason_code is DecisionReason.FEE_PER_GAS_EXCEEDS_MAXIMUM
+
+
+@pytest.mark.parametrize("invalid", [True, 1.5, "1", -1, 2**256])
+def test_policy_rejects_invalid_gas_cap_types_and_ranges(invalid):
+    with pytest.raises(ValueError):
+        _evm_policy(max_gas_cost=invalid)
+
+
+def test_non_evm_policy_rejects_evm_gas_caps():
+    with pytest.raises(ValueError, match="only valid for EVM"):
+        Policy("10", "20", ["alice"], max_gas_limit=21_000)

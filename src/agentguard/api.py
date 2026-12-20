@@ -17,7 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from agentguard.chains import normalize_chain_id, normalize_recipient
-from agentguard.chains.transactions import EVMTransaction
+from agentguard.chains.transactions import EVMTransaction, MIN_INTRINSIC_GAS, UINT256_MAX
 from agentguard.checkpoints import (
     CheckpointError,
     CheckpointIntegrityError,
@@ -151,6 +151,23 @@ class PolicyInput(BaseModel):
     daily_limit: Decimal = Field(ge=0)
     allowed_recipients: list[str]
     chain_id: str | None = None
+    max_gas_cost: str | None = None
+    max_gas_limit: str | None = None
+    max_fee_per_gas: str | None = None
+
+    @field_validator("max_gas_cost", "max_gas_limit", "max_fee_per_gas", mode="before")
+    @classmethod
+    def require_uint256_decimal_string(cls, value: object) -> object:
+        if value is None:
+            return None
+        if not isinstance(value, str) or not value.isascii() or not value.isdigit():
+            raise ValueError("EVM gas caps must be unsigned integer decimal strings.")
+        if len(value) > 1 and value.startswith("0"):
+            raise ValueError("EVM gas caps must use canonical decimal strings.")
+        parsed = int(value)
+        if parsed > UINT256_MAX:
+            raise ValueError("EVM gas caps must fit in an unsigned 256-bit integer.")
+        return value
 
     @field_validator("max_transaction", "daily_limit", mode="before")
     @classmethod
@@ -182,14 +199,23 @@ class PolicyInput(BaseModel):
     def validate_recipients_for_chain(self) -> "PolicyInput":
         for recipient in self.allowed_recipients:
             normalize_recipient(recipient, self.chain_id)
-        if self.chain_id is not None and self.chain_id.startswith("eip155:"):
-            if self.chain_id != "eip155:11155111":
+        evm_chain = self.chain_id is not None and self.chain_id.startswith("eip155:")
+        caps = (self.max_gas_cost, self.max_gas_limit, self.max_fee_per_gas)
+        if evm_chain and any(value is None for value in caps):
+            raise ValueError("EVM policies require max_gas_cost, max_gas_limit, and max_fee_per_gas.")
+        if not evm_chain and any(value is not None for value in caps):
+            raise ValueError("Gas policy caps are only valid for EVM policies.")
+        if evm_chain and self.chain_id != "eip155:11155111":
+            raise ValueError("Only Ethereum Sepolia (eip155:11155111) is supported for EVM policies.")
+        if evm_chain:
                 raise ValueError("Only Ethereum Sepolia (eip155:11155111) is supported for EVM policies.")
             if (
                 self.max_transaction != self.max_transaction.to_integral_value()
                 or self.daily_limit != self.daily_limit.to_integral_value()
             ):
                 raise ValueError("EVM policy limits must be whole numbers of wei.")
+            if int(self.max_gas_cost) <= 0 or int(self.max_gas_limit) < MIN_INTRINSIC_GAS or int(self.max_fee_per_gas) <= 0:
+                raise ValueError("EVM gas caps must be positive and max_gas_limit must cover intrinsic gas.")
         return self
 
 
@@ -382,6 +408,9 @@ def create_app(
             data.daily_limit,
             data.allowed_recipients,
             chain_id=data.chain_id,
+            max_gas_cost=(int(data.max_gas_cost) if data.max_gas_cost is not None else None),
+            max_gas_limit=(int(data.max_gas_limit) if data.max_gas_limit is not None else None),
+            max_fee_per_gas=(int(data.max_fee_per_gas) if data.max_fee_per_gas is not None else None),
         )
         agent_token = secrets.token_urlsafe(32)
         policy_id = get_store().create_policy(policy, _token_hash(agent_token))
@@ -394,6 +423,10 @@ def create_app(
         }
         if policy.chain_id is not None:
             response["chain_id"] = policy.chain_id
+        if policy.max_gas_cost is not None:
+            response["max_gas_cost"] = str(policy.max_gas_cost)
+            response["max_gas_limit"] = str(policy.max_gas_limit)
+            response["max_fee_per_gas"] = str(policy.max_fee_per_gas)
         return response
 
     @application.post("/policies/{policy_id}/rotate-agent-token")

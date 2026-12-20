@@ -9,7 +9,7 @@ import pytest
 from agentguard.authorization import EVMAuthorizationBinding
 from agentguard.chains.transactions import EVMTransaction
 from agentguard.intent import ActionIntent
-from agentguard.policy import Decision, DecisionReason, Policy
+from agentguard.policy import Decision, DecisionReason, Policy, policy_fingerprint
 from agentguard.storage import IdempotencyConflict, SQLitePolicyStore
 
 def make_policy(daily_limit="500.75"):
@@ -1729,3 +1729,26 @@ def test_legacy_evm_operations_cannot_be_dispatched_by_generic_gateway_or_worker
 
     assert store.start_execution_job(operation_id, "old-worker", 1) is False
     assert store.get_gateway_operation_by_id(operation_id)["status"] == "APPROVED"
+
+
+
+def test_evm_gas_caps_round_trip_through_policy_storage(tmp_path):
+    store = SQLitePolicyStore(tmp_path / "evm-gas-policy.db")
+    recipient = "0x" + "11" * 20
+    policy = Policy(
+        "100",
+        "100000",
+        [recipient],
+        chain_id="eip155:11155111",
+        max_gas_cost=42_000,
+        max_gas_limit=21_000,
+        max_fee_per_gas=2,
+    )
+    policy_id = store.create_policy(policy)
+    loaded = store.get_policy(policy_id)
+
+    assert loaded is not None
+    assert loaded.max_gas_cost == 42_000
+    assert loaded.max_gas_limit == 21_000
+    assert loaded.max_fee_per_gas == 2
+    assert policy_fingerprint(loaded) == policy_fingerprint(policy)

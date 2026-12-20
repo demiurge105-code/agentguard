@@ -1628,3 +1628,61 @@ async def test_legacy_check_transaction_endpoint_cannot_bypass_evm_policy_engine
 
     assert response.status_code == 422
     assert "EVM transaction evaluation" in response.json()["detail"]
+
+
+
+@pytest.mark.anyio
+async def test_evm_policy_creation_requires_and_persists_integer_gas_caps(app, admin_token):
+    payload = {
+        "max_transaction": "1000000000000000000",
+        "daily_limit": "2000000000000000000",
+        "allowed_recipients": ["0x" + "11" * 20],
+        "chain_id": "eip155:11155111",
+        "max_gas_cost": "42000000000000",
+        "max_gas_limit": "21000",
+        "max_fee_per_gas": "2000000000",
+    }
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await create_policy(client, admin_token, payload)
+
+    assert response.status_code == 201
+    body = response.json()
+    assert body["max_gas_cost"] == payload["max_gas_cost"]
+    assert body["max_gas_limit"] == payload["max_gas_limit"]
+    assert body["max_fee_per_gas"] == payload["max_fee_per_gas"]
+    stored = app.state.store.get_policy(body["policy_id"])
+    assert stored is not None
+    assert stored.max_gas_cost == int(payload["max_gas_cost"])
+    assert stored.max_gas_limit == int(payload["max_gas_limit"])
+    assert stored.max_fee_per_gas == int(payload["max_fee_per_gas"])
+
+
+@pytest.mark.anyio
+async def test_evm_policy_creation_rejects_missing_gas_caps(app, admin_token):
+    payload = {
+        "max_transaction": "100",
+        "daily_limit": "500",
+        "allowed_recipients": ["0x" + "11" * 20],
+        "chain_id": "eip155:11155111",
+        "max_gas_cost": "42000",
+        "max_gas_limit": "21000",
+    }
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await create_policy(client, admin_token, payload)
+    assert response.status_code == 422
+
+
+@pytest.mark.anyio
+async def test_evm_policy_creation_rejects_numeric_json_gas_caps(app, admin_token):
+    payload = {
+        "max_transaction": "100",
+        "daily_limit": "500",
+        "allowed_recipients": ["0x" + "11" * 20],
+        "chain_id": "eip155:11155111",
+        "max_gas_cost": 42000,
+        "max_gas_limit": "21000",
+        "max_fee_per_gas": "2",
+    }
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await create_policy(client, admin_token, payload)
+    assert response.status_code == 422
