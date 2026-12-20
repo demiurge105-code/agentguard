@@ -46,10 +46,7 @@ def _assert_dacl_entries(descriptor, expected_entries, win32security) -> None:
     assert dacl is not None
     assert dacl.GetAceCount() == len(expected_entries)
 
-    remaining = [
-        (win32security.ConvertStringSidToSid(sid), access_mask)
-        for sid, access_mask in expected_entries
-    ]
+    remaining = list(expected_entries)
     for index in range(dacl.GetAceCount()):
         ace_type_and_flags, access_mask, trustee_sid = dacl.GetAce(index)
         assert ace_type_and_flags[0] == win32security.ACCESS_ALLOWED_ACE_TYPE
@@ -59,7 +56,7 @@ def _assert_dacl_entries(descriptor, expected_entries, win32security) -> None:
                 position
                 for position, (expected_sid, expected_mask) in enumerate(remaining)
                 if access_mask == expected_mask
-                and win32security.EqualSid(trustee_sid, expected_sid)
+                and win32security.ConvertSidToStringSid(trustee_sid) == expected_sid
             ),
             None,
         )
