@@ -1755,3 +1755,28 @@ def test_evm_gas_caps_round_trip_through_policy_storage(tmp_path):
     assert loaded.max_gas_limit == 21_000
     assert loaded.max_fee_per_gas == 2
     assert policy_fingerprint(loaded) == policy_fingerprint(policy)
+
+
+
+def test_evm_gateway_fails_closed_for_legacy_policy_without_gas_caps(tmp_path):
+    store = SQLitePolicyStore(tmp_path / "evm-legacy-no-caps.db")
+    token = "legacy-evm-no-caps-token"
+    recipient = "0x" + "11" * 20
+    policy_id = store.create_policy(
+        Policy("100", "1000000", [recipient], chain_id="eip155:11155111"),
+        hashlib.sha256(token.encode()).hexdigest(),
+    )
+    transaction = EVMTransaction(
+        from_address="0x" + "22" * 20,
+        to=recipient,
+        nonce=1,
+        max_priority_fee_per_gas=1,
+        max_fee_per_gas=10,
+        gas_limit=21_000,
+        value=1,
+    )
+
+    with pytest.raises(ValueError, match="missing required gas caps"):
+        store.begin_evm_gateway_operation(
+            policy_id, transaction, token, "legacy-without-gas-caps"
+        )
