@@ -889,3 +889,31 @@ def test_claim_fails_closed_when_legacy_policy_has_no_gas_caps(tmp_path):
     inspected = store.get_gateway_operation_by_id(operation["operation_id"])
     assert authorization["claimed_at"] is None
     assert inspected["reservation_status"] == "RESERVED"
+
+
+
+def test_claim_retry_does_not_return_claim_after_gas_caps_are_removed(tmp_path):
+    store, policy_id = make_store(tmp_path / "claim-retry-legacy-gas-caps.db")
+    operation = submit(store, policy_id)
+    claim_id = str(uuid.uuid4())
+    first = store.claim_evm_authorization(
+        operation["operation_id"], claim_id, "signer-a", now=CLAIM_NOW
+    )
+    assert first["status"] == "CLAIMED"
+
+    connection = store._connect()
+    try:
+        connection.execute(
+            """UPDATE policies
+            SET max_gas_cost = NULL, max_gas_limit = NULL, max_fee_per_gas = NULL
+            WHERE policy_id = ?""",
+            (policy_id,),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    retry = store.claim_evm_authorization(
+        operation["operation_id"], claim_id, "signer-a", now=CLAIM_NOW
+    )
+    assert retry == {"operation_id": operation["operation_id"], "status": "POLICY_STALE"}
