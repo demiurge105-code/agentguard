@@ -208,7 +208,6 @@ class PolicyInput(BaseModel):
         if evm_chain and self.chain_id != "eip155:11155111":
             raise ValueError("Only Ethereum Sepolia (eip155:11155111) is supported for EVM policies.")
         if evm_chain:
-                raise ValueError("Only Ethereum Sepolia (eip155:11155111) is supported for EVM policies.")
             if (
                 self.max_transaction != self.max_transaction.to_integral_value()
                 or self.daily_limit != self.daily_limit.to_integral_value()
