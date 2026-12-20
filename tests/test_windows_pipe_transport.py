@@ -365,3 +365,75 @@ def test_read_closes_event_if_buffer_allocation_fails(monkeypatch):
         WindowsPipeTransport(object()).read(1, time.monotonic() + 5)
 
     assert event.closed
+
+
+def test_cancel_failure_and_unexpected_reap_error_are_reported() -> None:
+    import types
+
+    from agentguard.windows_pipe_transport import (
+        WindowsPipeTransportError,
+        _cancel_and_reap,
+    )
+
+    class CompletionError(OSError):
+        winerror = 6
+
+    completion_error = CompletionError("unexpected completion failure")
+    file_api = types.SimpleNamespace(
+        CancelIo=lambda handle: (_ for _ in ()).throw(OSError("cancel failed")),
+        GetOverlappedResult=lambda *args: (_ for _ in ()).throw(completion_error),
+    )
+
+    with pytest.raises(
+        WindowsPipeTransportError,
+        match="Could not safely reap a cancelled overlapped operation",
+    ) as raised:
+        _cancel_and_reap(
+            object(), object(), file_api,
+            types.SimpleNamespace(ERROR_OPERATION_ABORTED=995),
+        )
+
+    assert raised.value.__cause__ is completion_error
+
+
+def test_wait_error_is_preserved_when_cancellation_cleanup_also_fails() -> None:
+    import types
+
+    from agentguard.windows_pipe_transport import (
+        WindowsPipeTransportError,
+        _wait_for_completion,
+    )
+
+    class CompletionError(OSError):
+        winerror = 6
+
+    wait_error = OSError("wait API failed")
+    completion_error = CompletionError("unexpected completion failure")
+    event_api = types.SimpleNamespace(
+        WAIT_TIMEOUT=258,
+        WAIT_OBJECT_0=0,
+        INFINITE=0xFFFFFFFF,
+        WaitForSingleObject=lambda *args: (_ for _ in ()).throw(wait_error),
+    )
+    file_api = types.SimpleNamespace(
+        CancelIo=lambda handle: (_ for _ in ()).throw(OSError("cancel failed")),
+        GetOverlappedResult=lambda *args: (_ for _ in ()).throw(completion_error),
+    )
+    modules = (
+        None,
+        event_api,
+        file_api,
+        None,
+        types.SimpleNamespace(ERROR_OPERATION_ABORTED=995),
+    )
+
+    with pytest.raises(
+        WindowsPipeTransportError,
+        match="Could not safely reap a cancelled overlapped operation",
+    ) as raised:
+        _wait_for_completion(
+            object(), types.SimpleNamespace(hEvent=object()),
+            time.monotonic() + 1, modules
+        )
+
+    assert raised.value.__cause__ is wait_error
