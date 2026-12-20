@@ -170,3 +170,42 @@ def test_legacy_policy_rows_are_backfilled_as_version_one(tmp_path):
 
     assert row == (1, expected)
     assert store.get_policy(policy_id) == Policy("10", "25", ["alice", "bob"])
+
+
+
+def test_policy_fingerprint_binds_evm_gas_caps_and_detects_tampering(tmp_path):
+    store = SQLitePolicyStore(tmp_path / "evm-gas-fingerprint.db")
+    policy = Policy(
+        "10",
+        "100000",
+        ["0x" + "11" * 20],
+        chain_id="eip155:11155111",
+        max_gas_cost=42_000,
+        max_gas_limit=21_000,
+        max_fee_per_gas=2,
+    )
+    policy_id = store.create_policy(policy)
+
+    changed = Policy(
+        "10",
+        "100000",
+        ["0x" + "11" * 20],
+        chain_id="eip155:11155111",
+        max_gas_cost=42_001,
+        max_gas_limit=21_000,
+        max_fee_per_gas=2,
+    )
+    assert policy_fingerprint(changed) != policy_fingerprint(policy)
+
+    connection = sqlite3.connect(store.db_path)
+    try:
+        connection.execute(
+            "UPDATE policies SET max_gas_cost = ? WHERE policy_id = ?",
+            ("42001", policy_id),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    with pytest.raises(RuntimeError, match="fingerprint"):
+        store.get_policy(policy_id)
