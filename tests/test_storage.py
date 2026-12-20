@@ -1545,7 +1545,7 @@ def test_evm_gateway_daily_limit_reserves_value_plus_maximum_gas(tmp_path):
         gas_limit=21_000,
         value=100,
     )
-    policy = Policy("100", str(transaction.maximum_debit), [recipient], "eip155:11155111")
+    policy = Policy("100", str(transaction.maximum_debit), [recipient], "eip155:11155111", max_gas_cost=transaction.maximum_gas_cost, max_gas_limit=transaction.gas_limit, max_fee_per_gas=transaction.max_fee_per_gas)
     policy_id = store.create_policy(
         policy, hashlib.sha256(token.encode()).hexdigest()
     )
