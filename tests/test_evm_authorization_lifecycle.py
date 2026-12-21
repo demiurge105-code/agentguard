@@ -1337,3 +1337,37 @@ def test_evm_idempotent_retry_fails_closed_on_inconsistent_nonce_occupancy(
         ).fetchone()[0] == 1
     finally:
         connection.close()
+
+
+def test_startup_rejects_a_wrong_index_using_the_nonce_invariant_name(tmp_path):
+    path = tmp_path / "nonce-occupancy-wrong-index.db"
+    store, policy_id = make_store(path)
+    operation = submit(store, policy_id, "wrong-index")
+    connection = store._connect()
+    try:
+        connection.execute("DROP INDEX idx_evm_nonce_occupancy_active")
+        connection.execute(
+            "CREATE INDEX idx_evm_nonce_occupancy_active "
+            "ON evm_nonce_occupancies(nonce)"
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    with pytest.raises(RuntimeError, match="uniqueness index is missing or invalid"):
+        SQLitePolicyStore(path)
+
+    connection = sqlite3.connect(path)
+    try:
+        index = connection.execute(
+            """SELECT sql FROM sqlite_master
+            WHERE type = 'index' AND name = 'idx_evm_nonce_occupancy_active'"""
+        ).fetchone()
+        assert index is not None
+        assert "CREATE INDEX" in index[0]
+        assert connection.execute(
+            "SELECT COUNT(*) FROM evm_authorizations WHERE operation_id = ?",
+            (operation["operation_id"],),
+        ).fetchone()[0] == 1
+    finally:
+        connection.close()
