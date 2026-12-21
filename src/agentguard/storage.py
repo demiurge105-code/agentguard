@@ -810,8 +810,212 @@ class SQLitePolicyStore:
 
                 if audit_migration_required:
                     self._backfill_gateway_event_hashes(connection)
+
+                self._initialise_evm_settlement_schema(connection)
         finally:
             connection.close()
+
+    @staticmethod
+    def _initialise_evm_settlement_schema(connection: sqlite3.Connection) -> None:
+        """Install the EVM-only settlement and incident schema atomically.
+
+        This migration deliberately creates no settlement transitions. It keeps
+        EVM wei accounting separate from legacy Decimal daily_reservations.
+        """
+        connection.execute("SAVEPOINT evm_settlement_schema_v1")
+        try:
+            connection.execute(
+                """CREATE TABLE IF NOT EXISTS evm_settlement_schema_versions (
+                    component TEXT PRIMARY KEY,
+                    version INTEGER NOT NULL CHECK (version >= 1),
+                    installed_at TEXT NOT NULL
+                )"""
+            )
+            version = connection.execute(
+                "SELECT version FROM evm_settlement_schema_versions WHERE component = 'evm_settlement'"
+            ).fetchone()
+            if version is not None and version["version"] != 1:
+                raise RuntimeError("Unsupported EVM settlement schema version; refusing startup.")
+
+            connection.execute(
+                """CREATE TABLE IF NOT EXISTS evm_settlements (
+                    settlement_id TEXT PRIMARY KEY,
+                    operation_id TEXT NOT NULL UNIQUE,
+                    chain_id TEXT NOT NULL CHECK (chain_id = '11155111'),
+                    sender TEXT NOT NULL,
+                    nonce TEXT NOT NULL CHECK (
+                        nonce <> '' AND nonce NOT GLOB '*[^0-9]*'
+                        AND (nonce = '0' OR substr(nonce, 1, 1) <> '0')
+                        AND length(nonce) <= 78
+                    ),
+                    tx_hash TEXT NOT NULL UNIQUE CHECK (
+                        length(tx_hash) = 66 AND substr(tx_hash, 1, 2) = '0x'
+                        AND substr(tx_hash, 3) NOT GLOB '*[^0-9a-f]*'
+                    ),
+                    tx_digest TEXT NOT NULL CHECK (
+                        length(tx_digest) = 66 AND substr(tx_digest, 1, 2) = '0x'
+                        AND substr(tx_digest, 3) NOT GLOB '*[^0-9a-f]*'
+                    ),
+                    reservation_utc_day TEXT NOT NULL,
+                    inclusion_utc_day TEXT NOT NULL,
+                    maximum_debit_wei TEXT NOT NULL CHECK (
+                        maximum_debit_wei <> '' AND maximum_debit_wei NOT GLOB '*[^0-9]*'
+                        AND (maximum_debit_wei = '0' OR substr(maximum_debit_wei, 1, 1) <> '0')
+                        AND length(maximum_debit_wei) <= 78
+                    ),
+                    value_wei TEXT NOT NULL CHECK (
+                        value_wei <> '' AND value_wei NOT GLOB '*[^0-9]*'
+                        AND (value_wei = '0' OR substr(value_wei, 1, 1) <> '0')
+                        AND length(value_wei) <= 78
+                    ),
+                    gas_fee_wei TEXT NOT NULL CHECK (
+                        gas_fee_wei <> '' AND gas_fee_wei NOT GLOB '*[^0-9]*'
+                        AND (gas_fee_wei = '0' OR substr(gas_fee_wei, 1, 1) <> '0')
+                        AND length(gas_fee_wei) <= 78
+                    ),
+                    actual_debit_wei TEXT NOT NULL CHECK (
+                        actual_debit_wei <> '' AND actual_debit_wei NOT GLOB '*[^0-9]*'
+                        AND (actual_debit_wei = '0' OR substr(actual_debit_wei, 1, 1) <> '0')
+                        AND length(actual_debit_wei) <= 78
+                    ),
+                    receipt_status INTEGER NOT NULL CHECK (receipt_status IN (0, 1)),
+                    gas_used TEXT NOT NULL CHECK (
+                        gas_used <> '' AND gas_used NOT GLOB '*[^0-9]*'
+                        AND (gas_used = '0' OR substr(gas_used, 1, 1) <> '0')
+                        AND length(gas_used) <= 78
+                    ),
+                    effective_gas_price_wei TEXT NOT NULL CHECK (
+                        effective_gas_price_wei <> '' AND effective_gas_price_wei NOT GLOB '*[^0-9]*'
+                        AND (effective_gas_price_wei = '0' OR substr(effective_gas_price_wei, 1, 1) <> '0')
+                        AND length(effective_gas_price_wei) <= 78
+                    ),
+                    receipt_block_number TEXT NOT NULL CHECK (
+                        receipt_block_number <> '' AND receipt_block_number NOT GLOB '*[^0-9]*'
+                        AND (receipt_block_number = '0' OR substr(receipt_block_number, 1, 1) <> '0')
+                        AND length(receipt_block_number) <= 78
+                    ),
+                    receipt_block_hash TEXT NOT NULL CHECK (
+                        length(receipt_block_hash) = 66 AND substr(receipt_block_hash, 1, 2) = '0x'
+                        AND substr(receipt_block_hash, 3) NOT GLOB '*[^0-9a-f]*'
+                    ),
+                    accepted_checkpoint_number TEXT NOT NULL CHECK (
+                        accepted_checkpoint_number <> '' AND accepted_checkpoint_number NOT GLOB '*[^0-9]*'
+                        AND (accepted_checkpoint_number = '0' OR substr(accepted_checkpoint_number, 1, 1) <> '0')
+                        AND length(accepted_checkpoint_number) <= 78
+                    ),
+                    accepted_checkpoint_hash TEXT NOT NULL CHECK (
+                        length(accepted_checkpoint_hash) = 66 AND substr(accepted_checkpoint_hash, 1, 2) = '0x'
+                        AND substr(accepted_checkpoint_hash, 3) NOT GLOB '*[^0-9a-f]*'
+                    ),
+                    primary_provider_id TEXT NOT NULL,
+                    secondary_provider_id TEXT NOT NULL,
+                    verifier_version TEXT NOT NULL,
+                    spec_version INTEGER NOT NULL CHECK (spec_version >= 1),
+                    evidence_json TEXT NOT NULL,
+                    accepted_at TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY (operation_id) REFERENCES evm_authorizations(operation_id)
+                )"""
+            )
+            connection.execute(
+                """CREATE TABLE IF NOT EXISTS evm_chain_incidents (
+                    incident_id TEXT PRIMARY KEY,
+                    chain_id TEXT NOT NULL CHECK (chain_id = '11155111'),
+                    settlement_id TEXT,
+                    incident_type TEXT NOT NULL,
+                    evidence_json TEXT NOT NULL,
+                    detected_at TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY (settlement_id) REFERENCES evm_settlements(settlement_id)
+                )"""
+            )
+            connection.execute(
+                """CREATE TABLE IF NOT EXISTS evm_chain_pauses (
+                    chain_id TEXT PRIMARY KEY CHECK (chain_id = '11155111'),
+                    incident_id TEXT NOT NULL,
+                    pause_reason TEXT NOT NULL,
+                    paused_at TEXT NOT NULL,
+                    FOREIGN KEY (incident_id) REFERENCES evm_chain_incidents(incident_id)
+                )"""
+            )
+            connection.execute(
+                """CREATE INDEX IF NOT EXISTS idx_evm_settlements_inclusion_day
+                ON evm_settlements(chain_id, inclusion_utc_day)"""
+            )
+            connection.execute(
+                """CREATE INDEX IF NOT EXISTS idx_evm_chain_incidents_chain_time
+                ON evm_chain_incidents(chain_id, detected_at)"""
+            )
+            connection.execute(
+                """CREATE TRIGGER IF NOT EXISTS trg_evm_settlements_no_update
+                BEFORE UPDATE ON evm_settlements
+                BEGIN
+                    SELECT RAISE(ABORT, 'EVM settlement evidence is append-only');
+                END"""
+            )
+            connection.execute(
+                """CREATE TRIGGER IF NOT EXISTS trg_evm_settlements_no_delete
+                BEFORE DELETE ON evm_settlements
+                BEGIN
+                    SELECT RAISE(ABORT, 'EVM settlement evidence is append-only');
+                END"""
+            )
+            connection.execute(
+                """CREATE TRIGGER IF NOT EXISTS trg_evm_chain_incidents_no_update
+                BEFORE UPDATE ON evm_chain_incidents
+                BEGIN
+                    SELECT RAISE(ABORT, 'EVM chain incident evidence is append-only');
+                END"""
+            )
+            connection.execute(
+                """CREATE TRIGGER IF NOT EXISTS trg_evm_chain_incidents_no_delete
+                BEFORE DELETE ON evm_chain_incidents
+                BEGIN
+                    SELECT RAISE(ABORT, 'EVM chain incident evidence is append-only');
+                END"""
+            )
+
+            required = {
+                "evm_settlements": {
+                    "settlement_id", "operation_id", "chain_id", "sender", "nonce",
+                    "tx_hash", "tx_digest", "reservation_utc_day", "inclusion_utc_day",
+                    "maximum_debit_wei", "value_wei", "gas_fee_wei", "actual_debit_wei",
+                    "receipt_status", "gas_used", "effective_gas_price_wei",
+                    "receipt_block_number", "receipt_block_hash",
+                    "accepted_checkpoint_number", "accepted_checkpoint_hash",
+                    "primary_provider_id", "secondary_provider_id", "verifier_version",
+                    "spec_version", "evidence_json", "accepted_at", "created_at",
+                },
+                "evm_chain_incidents": {
+                    "incident_id", "chain_id", "settlement_id", "incident_type",
+                    "evidence_json", "detected_at", "created_at",
+                },
+                "evm_chain_pauses": {
+                    "chain_id", "incident_id", "pause_reason", "paused_at",
+                },
+            }
+            for table, expected_columns in required.items():
+                actual_columns = {
+                    row["name"] for row in connection.execute(
+                        f"PRAGMA table_info({table})"
+                    ).fetchall()
+                }
+                if not expected_columns.issubset(actual_columns):
+                    raise RuntimeError(
+                        f"EVM settlement schema table {table} is incomplete; refusing startup."
+                    )
+
+            if version is None:
+                connection.execute(
+                    """INSERT INTO evm_settlement_schema_versions
+                    (component, version, installed_at) VALUES ('evm_settlement', 1, ?)""",
+                    (datetime.now(timezone.utc).isoformat(),),
+                )
+            connection.execute("RELEASE SAVEPOINT evm_settlement_schema_v1")
+        except Exception:
+            connection.execute("ROLLBACK TO SAVEPOINT evm_settlement_schema_v1")
+            connection.execute("RELEASE SAVEPOINT evm_settlement_schema_v1")
+            raise
 
     def get_installation_id(self) -> str:
         """Return the stable UUID identifying this database installation."""
