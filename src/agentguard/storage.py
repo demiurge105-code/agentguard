@@ -2134,7 +2134,20 @@ class SQLitePolicyStore:
                         )
                     daily_reserved += Decimal(reservation["amount"])
 
-            decision = check_evm_transaction(transaction, policy, daily_reserved)
+            nonce_occupancy = connection.execute(
+                """SELECT operation_id FROM evm_nonce_occupancies
+                WHERE chain_id = ? AND sender = ? AND nonce = ?
+                  AND status <> 'RELEASED' LIMIT 1""",
+                (str(transaction.chain_id), transaction.from_address, str(transaction.nonce)),
+            ).fetchone()
+            if nonce_occupancy is not None:
+                decision = Decision(
+                    False,
+                    DecisionReason.NONCE_ALREADY_RESERVED,
+                    "The EVM nonce is already reserved by another unresolved authorization.",
+                )
+            else:
+                decision = check_evm_transaction(transaction, policy, daily_reserved)
             operation_id = str(uuid.uuid4())
             reservation_id = f"gateway:{operation_id}"
             status_value = "APPROVED" if decision.allowed else "DENIED"
