@@ -259,6 +259,7 @@ def test_outstanding_evm_reservation_counts_after_utc_midnight(tmp_path):
         policy_id,
         "after-midnight",
         now=datetime(2026, 12, 8, 0, 1, tzinfo=timezone.utc),
+        nonce=2,
     )
 
     assert second is not None and second["allowed"] is False
