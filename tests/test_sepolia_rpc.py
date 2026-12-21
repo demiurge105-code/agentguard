@@ -5,6 +5,8 @@ import urllib.error
 
 import pytest
 
+from agentguard.chains.transactions import EVMTransaction
+
 from agentguard.chains.rpc import (
     ChainStateVerifier,
     JSONRPCProvider,
@@ -548,3 +550,62 @@ def test_jsonrpc_transaction_parser_rejects_unsupported_or_malformed_fields(monk
     with pytest.raises(RPCProviderError) as error:
         provider.get_transaction(TX_HASH)
     assert error.value.code is RPCErrorCode.INVALID_RPC_RESPONSE
+
+
+def _authorized_intent(**changes):
+    values = dict(
+        from_address="0x" + "1" * 40,
+        to="0x" + "2" * 40,
+        nonce=7,
+        max_priority_fee_per_gas=1_000_000_000,
+        max_fee_per_gas=3_000_000_000,
+        gas_limit=21000,
+        value=123,
+    )
+    values.update(changes)
+    return EVMTransaction(**values)
+
+
+def test_authorized_transaction_verification_binds_all_supported_intent_fields():
+    transaction = _transaction()
+    a = FakeProvider("primary", transaction=transaction)
+    b = FakeProvider("secondary", transaction=transaction)
+    verifier = ChainStateVerifier(a, b, TEST_CONFIG)
+    state = verifier.verify_chain_state()
+
+    assert verifier.verify_authorized_transaction(
+        TX_HASH, state, _authorized_intent()
+    ) == transaction
+
+
+@pytest.mark.parametrize("field,value", [
+    ("from_address", "0x" + "3" * 40),
+    ("to", "0x" + "4" * 40),
+    ("nonce", 8),
+    ("value", 124),
+    ("gas_limit", 22000),
+    ("max_fee_per_gas", 4_000_000_000),
+    ("max_priority_fee_per_gas", 1_100_000_000),
+])
+def test_authorized_transaction_verification_rejects_intent_mismatch(field, value):
+    transaction = _transaction()
+    a = FakeProvider("primary", transaction=transaction)
+    b = FakeProvider("secondary", transaction=transaction)
+    verifier = ChainStateVerifier(a, b, TEST_CONFIG)
+    state = verifier.verify_chain_state()
+
+    with pytest.raises(RPCProviderError) as error:
+        verifier.verify_authorized_transaction(
+            TX_HASH, state, _authorized_intent(**{field: value})
+        )
+    assert error.value.code is RPCErrorCode.TRANSACTION_AUTHORIZATION_MISMATCH
+
+
+def test_authorized_transaction_verification_rejects_unvalidated_intent_object():
+    a = FakeProvider("primary", transaction=_transaction())
+    b = FakeProvider("secondary", transaction=_transaction())
+    verifier = ChainStateVerifier(a, b, TEST_CONFIG)
+    state = verifier.verify_chain_state()
+
+    with pytest.raises(ValueError):
+        verifier.verify_authorized_transaction(TX_HASH, state, object())
