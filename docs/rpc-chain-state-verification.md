@@ -237,3 +237,18 @@ claim that two RPC responses prove consensus. Deployments must assess whether th
 two configured endpoints are operationally independent. Live Sepolia behaviour,
 provider-specific quirks, and operational lag thresholds still require validation
 before any settlement integration.
+
+## 14. Authorization binding
+
+The verifier also exposes `verify_authorized_transaction(tx_hash, chain_state, authorized_transaction)`.
+The caller must reconstruct the supplied immutable `EVMTransaction` from the persisted
+authorization snapshot. The method first performs the full dual-provider transaction
+verification, then compares chain ID, sender, recipient, nonce, value, EIP-1559 type,
+gas limit, maximum fee, priority fee, calldata, and access list against the authorized
+intent. Any difference raises the stable
+`TRANSACTION_AUTHORIZATION_MISMATCH` failure.
+
+This check is deliberately separate from persistence and settlement. It does not load
+the authorization row itself, mutate storage, consume the nonce, or release a budget
+reservation. Callers MUST NOT build the expected transaction from the incoming RPC
+response or from the untrusted request after authorization.
