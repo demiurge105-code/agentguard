@@ -1294,3 +1294,46 @@ def test_nonce_migration_backfills_claimed_authorization_as_permanently_occupied
     )
     assert retry["status"] == "CLAIMED"
     assert retry["already_claimed"] is True
+
+
+@pytest.mark.parametrize("corruption", ["missing", "identity"])
+def test_evm_idempotent_retry_fails_closed_on_inconsistent_nonce_occupancy(
+    tmp_path, corruption
+):
+    store, policy_id = make_store(
+        tmp_path / f"nonce-occupancy-idempotent-{corruption}.db"
+    )
+    operation = submit(store, policy_id, "same-idempotency-key")
+    connection = store._connect()
+    try:
+        if corruption == "missing":
+            connection.execute(
+                "DELETE FROM evm_nonce_occupancies WHERE operation_id = ?",
+                (operation["operation_id"],),
+            )
+        else:
+            connection.execute(
+                """UPDATE evm_nonce_occupancies SET nonce = '2'
+                WHERE operation_id = ?""",
+                (operation["operation_id"],),
+            )
+        connection.commit()
+    finally:
+        connection.close()
+
+    with pytest.raises(RuntimeError, match="nonce occupancy|nonce identity"):
+        submit(store, policy_id, "same-idempotency-key")
+
+    connection = store._connect()
+    try:
+        assert connection.execute(
+            "SELECT COUNT(*) FROM gateway_operations"
+        ).fetchone()[0] == 1
+        assert connection.execute(
+            "SELECT COUNT(*) FROM daily_reservations"
+        ).fetchone()[0] == 1
+        assert connection.execute(
+            "SELECT COUNT(*) FROM evm_authorizations"
+        ).fetchone()[0] == 1
+    finally:
+        connection.close()
