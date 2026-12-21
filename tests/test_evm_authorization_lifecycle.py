@@ -142,8 +142,17 @@ def test_revocation_audit_failure_rolls_back_authorization_and_reservation(
 
     authorization = store.get_evm_authorization(operation["operation_id"])
     inspected = store.get_gateway_operation_by_id(operation["operation_id"])
+    connection = store._connect()
+    try:
+        occupancy = connection.execute(
+            "SELECT status FROM evm_nonce_occupancies WHERE operation_id = ?",
+            (operation["operation_id"],),
+        ).fetchone()
+    finally:
+        connection.close()
     assert authorization["revoked_at"] is None
     assert inspected["reservation_status"] == "RESERVED"
+    assert occupancy["status"] == "RESERVED"
     assert len(store.list_gateway_operation_events(operation["operation_id"])) == 1
 
 
@@ -362,39 +371,45 @@ def test_expiry_audit_failure_rolls_back_expiration_and_reservation(tmp_path, mo
 
     authorization = store.get_evm_authorization(operation["operation_id"])
     inspected = store.get_gateway_operation_by_id(operation["operation_id"])
+    connection = store._connect()
+    try:
+        occupancy = connection.execute(
+            "SELECT status FROM evm_nonce_occupancies WHERE operation_id = ?",
+            (operation["operation_id"],),
+        ).fetchone()
+    finally:
+        connection.close()
     assert authorization["expired_at"] is None
     assert inspected["reservation_status"] == "RESERVED"
+    assert occupancy["status"] == "RESERVED"
     assert len(store.list_gateway_operation_events(operation["operation_id"])) == 1
 
 
 def test_claimed_authorization_is_not_expired_or_released(tmp_path):
     store, policy_id = make_store(tmp_path / "claimed-expiry.db")
     operation = submit(store, policy_id)
-    connection = store._connect()
-    try:
-        connection.execute(
-            """UPDATE evm_authorizations
-            SET claimed_at = ?, claim_id = ?, claimed_by = ?
-            WHERE operation_id = ?""",
-            (
-                "2026-12-07T12:01:00+00:00",
-                str(uuid.uuid4()),
-                "test-signer",
-                operation["operation_id"],
-            ),
-        )
-        connection.commit()
-    finally:
-        connection.close()
+    store.claim_evm_authorization(
+        operation["operation_id"], str(uuid.uuid4()), "test-signer",
+        now=datetime(2026, 12, 7, 12, 1, tzinfo=timezone.utc),
+    )
 
     assert store.expire_evm_authorizations(
         datetime(2026, 12, 7, 12, 10, tzinfo=timezone.utc)
     ) == 0
     authorization = store.get_evm_authorization(operation["operation_id"])
     inspected = store.get_gateway_operation_by_id(operation["operation_id"])
+    connection = store._connect()
+    try:
+        occupancy = connection.execute(
+            "SELECT status FROM evm_nonce_occupancies WHERE operation_id = ?",
+            (operation["operation_id"],),
+        ).fetchone()
+    finally:
+        connection.close()
     assert authorization["expired_at"] is None
     assert inspected["authorization_status"] == "CLAIMED"
     assert inspected["reservation_status"] == "RESERVED"
+    assert occupancy["status"] == "CLAIMED"
 
 
 def test_expired_idempotent_retry_does_not_reissue_or_extend_authorization(tmp_path):
@@ -419,22 +434,10 @@ def test_expired_idempotent_retry_does_not_reissue_or_extend_authorization(tmp_p
 def test_claimed_authorization_cannot_be_revoked(tmp_path):
     store, policy_id = make_store(tmp_path / "claimed-revoke.db")
     operation = submit(store, policy_id)
-    connection = store._connect()
-    try:
-        connection.execute(
-            """UPDATE evm_authorizations
-            SET claimed_at = ?, claim_id = ?, claimed_by = ?
-            WHERE operation_id = ?""",
-            (
-                "2026-12-07T12:01:00+00:00",
-                str(uuid.uuid4()),
-                "test-signer",
-                operation["operation_id"],
-            ),
-        )
-        connection.commit()
-    finally:
-        connection.close()
+    store.claim_evm_authorization(
+        operation["operation_id"], str(uuid.uuid4()), "test-signer",
+        now=datetime(2026, 12, 7, 12, 1, tzinfo=timezone.utc),
+    )
 
     with pytest.raises(RuntimeError, match="Claimed EVM authorization"):
         store.revoke_evm_authorization(
@@ -444,8 +447,17 @@ def test_claimed_authorization_cannot_be_revoked(tmp_path):
         )
     authorization = store.get_evm_authorization(operation["operation_id"])
     inspected = store.get_gateway_operation_by_id(operation["operation_id"])
+    connection = store._connect()
+    try:
+        occupancy = connection.execute(
+            "SELECT status FROM evm_nonce_occupancies WHERE operation_id = ?",
+            (operation["operation_id"],),
+        ).fetchone()
+    finally:
+        connection.close()
     assert authorization["revoked_at"] is None
     assert inspected["reservation_status"] == "RESERVED"
+    assert occupancy["status"] == "CLAIMED"
 
 
 
