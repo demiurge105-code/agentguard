@@ -604,7 +604,7 @@ def test_authorized_transaction_verification_rejects_intent_mismatch(field, valu
 def test_settlement_evidence_binds_transaction_receipt_block_and_utc_day():
     from agentguard.chains.rpc import VerifiedSettlementEvidence
 
-    inclusion_timestamp = 1_798_000_000
+    inclusion_timestamp = int(datetime.now(timezone.utc).timestamp()) - 30
     transaction = _transaction()
     receipt = _receipt()
     a = FakeProvider(
@@ -661,8 +661,9 @@ def test_settlement_evidence_rejects_transaction_receipt_inclusion_mismatch():
 def test_settlement_evidence_rejects_inclusion_block_timestamp_disagreement():
     transaction = _transaction()
     receipt = _receipt()
-    a = FakeProvider("primary", transaction=transaction, receipt=receipt, timestamp=1_700_000_000)
-    b = FakeProvider("secondary", transaction=transaction, receipt=receipt, timestamp=1_700_000_001)
+    base_timestamp = int(datetime.now(timezone.utc).timestamp()) - 30
+    a = FakeProvider("primary", transaction=transaction, receipt=receipt, timestamp=base_timestamp)
+    b = FakeProvider("secondary", transaction=transaction, receipt=receipt, timestamp=base_timestamp + 1)
 
     with pytest.raises(RPCProviderError) as error:
         ChainStateVerifier(a, b, TEST_CONFIG).verify_settlement_evidence(
