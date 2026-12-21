@@ -51,10 +51,10 @@ def make_transaction(**overrides):
     return EVMTransaction(**values)
 
 
-def submit(store, policy_id, key="lifecycle", *, now=None, nonce=1):
+def submit(store, policy_id, key="lifecycle", *, now=None, nonce=1, sender=SENDER):
     return store.begin_evm_gateway_operation(
         policy_id,
-        make_transaction(nonce=nonce),
+        make_transaction(nonce=nonce, from_address=sender),
         AGENT_TOKEN,
         key,
         now=now or datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc),
@@ -1055,5 +1055,33 @@ def test_nonce_migration_fails_closed_on_duplicate_outstanding_nonces(tmp_path):
         }
         assert "evm_nonce_occupancies" not in tables
         assert connection.execute("SELECT COUNT(*) FROM evm_authorizations").fetchone()[0] == 2
+    finally:
+        connection.close()
+
+
+def test_same_nonce_is_allowed_for_a_different_sender(tmp_path):
+    store, policy_id = make_store(tmp_path / "nonce-different-sender.db")
+    first = submit(store, policy_id, "nonce-sender-a", nonce=9, sender=SENDER)
+    second_sender = "0x" + "33" * 20
+    second = submit(
+        store, policy_id, "nonce-sender-b", nonce=9, sender=second_sender
+    )
+    assert first["allowed"] is True
+    assert second["allowed"] is True
+
+
+def test_max_uint256_nonce_is_persisted_as_exact_decimal_text(tmp_path):
+    store, policy_id = make_store(tmp_path / "nonce-uint256-max.db")
+    maximum_nonce = (1 << 256) - 1
+    operation = submit(store, policy_id, "nonce-uint256-max", nonce=maximum_nonce)
+    assert operation["allowed"] is True
+
+    connection = store._connect()
+    try:
+        row = connection.execute(
+            "SELECT nonce FROM evm_nonce_occupancies WHERE operation_id = ?",
+            (operation["operation_id"],),
+        ).fetchone()
+        assert row["nonce"] == str(maximum_nonce)
     finally:
         connection.close()
