@@ -409,6 +409,11 @@ class SQLitePolicyStore:
                     ON evm_authorizations(expires_at, expired_at, revoked_at, claimed_at)"""
                 )
 
+                nonce_occupancy_table_existed = connection.execute(
+                    """SELECT 1 FROM sqlite_master
+                    WHERE type = 'table' AND name = 'evm_nonce_occupancies'"""
+                ).fetchone() is not None
+
                 # Keep one durable nonce-occupancy record per authorization.
                 # Released records remain as history; the partial unique index
                 # prevents reuse only while an earlier operation can still
@@ -475,6 +480,10 @@ class SQLitePolicyStore:
                         else "RESERVED"
                     )
                     if existing_occupancy is None:
+                        if nonce_occupancy_table_existed:
+                            raise RuntimeError(
+                                "EVM authorization is missing its nonce occupancy; refusing startup."
+                            )
                         connection.execute(
                             """INSERT INTO evm_nonce_occupancies (
                                 occupancy_id, operation_id, chain_id, sender, nonce,
@@ -525,6 +534,14 @@ class SQLitePolicyStore:
                 ).fetchone()
                 if missing_nonce_occupancy is not None:
                     raise RuntimeError("EVM authorization is missing its nonce occupancy record.")
+                orphan_nonce_occupancy = connection.execute(
+                    """SELECT occupancies.operation_id FROM evm_nonce_occupancies AS occupancies
+                    LEFT JOIN evm_authorizations AS authorizations
+                      ON authorizations.operation_id = occupancies.operation_id
+                    WHERE authorizations.operation_id IS NULL LIMIT 1"""
+                ).fetchone()
+                if orphan_nonce_occupancy is not None:
+                    raise RuntimeError("EVM nonce occupancy has no matching authorization.")
 
                 connection.commit()
 
@@ -1316,6 +1333,9 @@ class SQLitePolicyStore:
         count = 0
         for row in rows:
             operation_id = row["operation_id"]
+            self._assert_evm_nonce_occupancy_consistent(
+                connection, operation_id
+            )
             updated = connection.execute(
                 """UPDATE evm_authorizations SET expired_at = ?
                 WHERE operation_id = ? AND expires_at <= ?
@@ -1394,6 +1414,98 @@ class SQLitePolicyStore:
             connection.close()
         return None if row is None else dict(row)
 
+
+    def _assert_evm_nonce_occupancy_consistent(
+        self,
+        connection: sqlite3.Connection,
+        operation_id: str,
+    ) -> str:
+        """Validate one authorization's durable nonce identity and lifecycle state."""
+        row = connection.execute(
+            """SELECT authorizations.chain_id AS authorization_chain_id,
+                      authorizations.sender AS authorization_sender,
+                      authorizations.canonical_json,
+                      authorizations.claimed_at, authorizations.revoked_at,
+                      authorizations.expired_at,
+                      occupancies.chain_id AS occupancy_chain_id,
+                      occupancies.sender AS occupancy_sender,
+                      occupancies.nonce AS occupancy_nonce,
+                      occupancies.status AS occupancy_status
+            FROM evm_authorizations AS authorizations
+            LEFT JOIN evm_nonce_occupancies AS occupancies
+              ON occupancies.operation_id = authorizations.operation_id
+            WHERE authorizations.operation_id = ?""",
+            (operation_id,),
+        ).fetchone()
+        if row is None or row["occupancy_status"] is None:
+            raise RuntimeError("EVM authorization is missing its nonce occupancy.")
+
+        try:
+            canonical = json.loads(row["canonical_json"])
+            transaction = canonical["transaction"]
+            nonce = transaction["nonce"]
+            if (
+                not isinstance(canonical, dict)
+                or not isinstance(transaction, dict)
+                or type(nonce) is not int
+                or nonce < 0
+                or nonce > (1 << 256) - 1
+                or str(transaction["chain_id"]) != row["authorization_chain_id"]
+                or transaction["from_address"] != row["authorization_sender"]
+            ):
+                raise ValueError("authorization nonce identity is invalid")
+            expected_nonce = str(nonce)
+        except (TypeError, ValueError, KeyError, json.JSONDecodeError) as error:
+            raise RuntimeError(
+                "EVM authorization has an invalid canonical nonce identity."
+            ) from error
+
+        if (
+            row["occupancy_chain_id"] != row["authorization_chain_id"]
+            or row["occupancy_sender"] != row["authorization_sender"]
+            or row["occupancy_nonce"] != expected_nonce
+        ):
+            raise RuntimeError(
+                "EVM nonce occupancy identity does not match its authorization."
+            )
+
+        status = row["occupancy_status"]
+        if row["claimed_at"] is not None:
+            if row["revoked_at"] is not None or row["expired_at"] is not None:
+                raise RuntimeError(
+                    "Claimed EVM authorization has inconsistent release timestamps."
+                )
+            if status in ("RESERVED", "RELEASED"):
+                raise RuntimeError(
+                    "Claimed EVM authorization has inconsistent nonce occupancy."
+                )
+        elif row["revoked_at"] is not None or row["expired_at"] is not None:
+            if status != "RELEASED":
+                raise RuntimeError(
+                    "Released EVM authorization has active nonce occupancy."
+                )
+        elif status != "RESERVED":
+            raise RuntimeError(
+                "Unclaimed EVM authorization has inconsistent nonce occupancy."
+            )
+        return status
+
+    def _assert_wallet_nonce_occupancies_consistent(
+        self,
+        connection: sqlite3.Connection,
+        chain_id: int,
+        sender: str,
+    ) -> None:
+        """Fail closed if any authorization for this wallet has a missing or corrupt occupancy."""
+        rows = connection.execute(
+            """SELECT operation_id FROM evm_authorizations
+            WHERE chain_id = ? AND sender = ?""",
+            (str(chain_id), sender),
+        ).fetchall()
+        for row in rows:
+            self._assert_evm_nonce_occupancy_consistent(
+                connection, row["operation_id"]
+            )
 
     def claim_evm_authorization(
         self,
@@ -1481,8 +1593,9 @@ class SQLitePolicyStore:
                 connection.commit()
                 return None
 
-            if row["nonce_occupancy_status"] is None:
-                raise RuntimeError("EVM authorization is missing its nonce occupancy.")
+            self._assert_evm_nonce_occupancy_consistent(
+                connection, parsed_operation_id
+            )
             if row["revoked_at"] is not None:
                 if row["nonce_occupancy_status"] != "RELEASED":
                     raise RuntimeError("Revoked EVM authorization has active nonce occupancy.")
@@ -1676,8 +1789,9 @@ class SQLitePolicyStore:
                 connection.commit()
                 return None
 
-            if row["nonce_occupancy_status"] is None:
-                raise RuntimeError("EVM authorization is missing its nonce occupancy.")
+            self._assert_evm_nonce_occupancy_consistent(
+                connection, parsed_operation_id
+            )
             if row["claimed_at"] is not None:
                 if row["nonce_occupancy_status"] == "RESERVED" or row["nonce_occupancy_status"] == "RELEASED":
                     raise RuntimeError("Claimed EVM authorization has inconsistent nonce occupancy.")
@@ -2140,6 +2254,9 @@ class SQLitePolicyStore:
                         )
                     daily_reserved += Decimal(reservation["amount"])
 
+            self._assert_wallet_nonce_occupancies_consistent(
+                connection, transaction.chain_id, transaction.from_address
+            )
             nonce_occupancy = connection.execute(
                 """SELECT operation_id FROM evm_nonce_occupancies
                 WHERE chain_id = ? AND sender = ? AND nonce = ?
