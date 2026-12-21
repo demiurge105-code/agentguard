@@ -2196,6 +2196,10 @@ class SQLitePolicyStore:
                     and previous["evm_authorization_id"] is not None
                 ):
                     raise RuntimeError("Stored EVM operation and authorization records are inconsistent.")
+                if previous["status"] == "APPROVED":
+                    self._assert_evm_nonce_occupancy_consistent(
+                        connection, previous["operation_id"]
+                    )
                 operation = self._gateway_operation(previous)
                 connection.commit()
                 return operation
