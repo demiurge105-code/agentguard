@@ -526,6 +526,52 @@ class SQLitePolicyStore:
                     raise RuntimeError(
                         "Duplicate outstanding EVM nonce occupancies detected; refusing migration."
                     ) from error
+
+                index_row = connection.execute(
+                    """SELECT sql FROM sqlite_master
+                    WHERE type = 'index' AND name = 'idx_evm_nonce_occupancy_active'"""
+                ).fetchone()
+                index_metadata = connection.execute(
+                    "PRAGMA index_list('evm_nonce_occupancies')"
+                ).fetchall()
+                active_index = next(
+                    (
+                        index for index in index_metadata
+                        if index["name"] == "idx_evm_nonce_occupancy_active"
+                    ),
+                    None,
+                )
+                index_columns = (
+                    [
+                        column["name"]
+                        for column in connection.execute(
+                            "PRAGMA index_info('idx_evm_nonce_occupancy_active')"
+                        ).fetchall()
+                    ]
+                    if active_index is not None
+                    else []
+                )
+                normalized_index_sql = (
+                    " ".join(index_row["sql"].upper().split())
+                    if index_row is not None and isinstance(index_row["sql"], str)
+                    else ""
+                )
+                expected_index_sql = (
+                    "CREATE UNIQUE INDEX IDX_EVM_NONCE_OCCUPANCY_ACTIVE "
+                    "ON EVM_NONCE_OCCUPANCIES(CHAIN_ID, SENDER, NONCE) "
+                    "WHERE STATUS <> 'RELEASED'"
+                )
+                if (
+                    active_index is None
+                    or active_index["unique"] != 1
+                    or active_index["partial"] != 1
+                    or index_columns != ["chain_id", "sender", "nonce"]
+                    or normalized_index_sql != expected_index_sql
+                ):
+                    raise RuntimeError(
+                        "EVM nonce occupancy uniqueness index is missing or invalid; refusing startup."
+                    )
+
                 missing_nonce_occupancy = connection.execute(
                     """SELECT authorizations.operation_id FROM evm_authorizations AS authorizations
                     LEFT JOIN evm_nonce_occupancies AS occupancies
