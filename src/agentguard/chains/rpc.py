@@ -12,7 +12,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from typing import Any, Protocol
@@ -190,7 +190,7 @@ class RPCProvider(Protocol):
 @dataclass(frozen=True)
 class JSONRPCConfig:
     provider_id: str
-    endpoint_url: str
+    endpoint_url: str = field(repr=False)
     request_timeout_seconds: float = 5.0
     retries: int = 1
 
