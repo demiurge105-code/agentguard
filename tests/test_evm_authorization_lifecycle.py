@@ -1259,3 +1259,38 @@ def test_legacy_migration_preserves_released_nonce_history_and_allows_safe_reuse
         ]
         == "ACTIVE"
     )
+
+
+def test_nonce_migration_backfills_claimed_authorization_as_permanently_occupied(tmp_path):
+    path = tmp_path / "claimed-nonce-occupancy-migration.db"
+    store, policy_id = make_store(path)
+    operation = submit(store, policy_id, "claimed-before-occupancy-migration")
+    claim_id = str(uuid.uuid4())
+    claimed = store.claim_evm_authorization(
+        operation["operation_id"], claim_id, "signer-a", now=CLAIM_NOW
+    )
+    assert claimed["status"] == "CLAIMED"
+
+    connection = store._connect()
+    try:
+        connection.execute("DROP TABLE evm_nonce_occupancies")
+        connection.commit()
+    finally:
+        connection.close()
+
+    migrated_store = SQLitePolicyStore(path)
+    connection = migrated_store._connect()
+    try:
+        occupancy = connection.execute(
+            "SELECT nonce, status FROM evm_nonce_occupancies WHERE operation_id = ?",
+            (operation["operation_id"],),
+        ).fetchone()
+        assert tuple(occupancy) == ("1", "CLAIMED")
+    finally:
+        connection.close()
+
+    retry = migrated_store.claim_evm_authorization(
+        operation["operation_id"], claim_id, "signer-a", now=CLAIM_NOW
+    )
+    assert retry["status"] == "CLAIMED"
+    assert retry["already_claimed"] is True
