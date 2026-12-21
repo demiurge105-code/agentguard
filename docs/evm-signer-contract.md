@@ -309,7 +309,7 @@ Proposed states:
 - `EXPIRED`: validity window ended before claim.
 - `FAILED`: a pre-signing failure only; a trusted Signer proves that no signing operation was invoked and no signed bytes exist.
 - `UNKNOWN`: a signing, broadcast, or chain side effect may have occurred, but the system cannot establish the outcome safely. This state must never be automatically reset to `ACTIVE` or trigger another signature.
-- `REORGED`: a previously confirmed transaction's receipt is no longer in the canonical chain; reservation and nonce occupancy are restored/retained pending reconciliation.
+- `REORGED`: a previously confirmed transaction's receipt is no longer in the canonical chain; settlement is paused chain-wide, any still-outstanding reservation remains held, and nonce occupancy is retained pending manual incident reconciliation.
 
 Allowed transitions:
 
@@ -349,8 +349,8 @@ Every transition must be checked against the authenticated actor's role. An endp
 | `SIGNED -> UNKNOWN` | Authenticated Broadcaster identity or Gateway recovery logic | Ambiguous submission outcome |
 | `BROADCAST -> CONFIRMED` | Chain Tracker service identity only | Verified receipt, canonical block check, transaction hash match, and configured confirmation threshold |
 | `BROADCAST -> UNKNOWN` | Chain Tracker service identity or Gateway recovery logic | Provider disagreement, dropped/replaced transaction ambiguity, or unavailable chain evidence |
-| `CONFIRMED -> REORGED` | Chain Tracker service identity only | Previously settled receipt/block is no longer canonical; append reversal and restore reservation atomically |
-| `REORGED -> CONFIRMED` | Chain Tracker service identity only | Same signed transaction re-included with a newly verified canonical receipt and confirmation threshold |
+| `CONFIRMED -> REORGED` | Chain Tracker service identity only | Previously settled receipt/block is no longer canonical; atomically record the chain incident, pause settlement and new authorizations on that chain, preserve still-outstanding reservations, and retain nonce occupancy; do not automatically reverse a settled ledger entry |
+| `REORGED -> CONFIRMED` | Explicitly authorized incident-reconciliation workflow, followed by Chain Tracker verification | Manual audited reconciliation authorizes resumption; the same signed transaction is independently re-verified against the canonical chain and finality threshold |
 | `REORGED -> UNKNOWN` | Chain Tracker service identity or Gateway recovery logic | Competing nonce consumption or unresolved chain evidence |
 | Exceptional `UNKNOWN` reconciliation | Explicitly authorized operator workflow | Independent evidence, reason, actor, before/after state, and audit record; never automatic re-signing |
 
@@ -438,7 +438,7 @@ A receipt that has reached the configured confirmation threshold may later be re
 - Add `REORGED` as a lifecycle state.
 - Only the Chain Tracker may transition `CONFIRMED -> REORGED`, based on a previously recorded receipt/block reference no longer being canonical and independently verified canonical-chain evidence.
 - On this transition, treat the event as a critical chain-level incident: atomically pause settlement for the affected chain and freeze new authorizations on that chain. Preserve all still-outstanding affected reservations and retain nonce occupancy. Do not automatically append a settlement reversal, recreate a budget hold for an already-settled authorization, release any affected hold, or modify the original settlement record.
-- The reorganization event must record the old receipt/block hash, detection time, chain evidence/source, original settlement ID, reversal ID, actor, and reason.
+- The reorganization incident record must include the old receipt/block hash, detection time, chain evidence/source, affected authorization and original settlement IDs, actor, and reason. If a later manual reconciliation creates a reversal or adjustment, record its entry ID as a separate linked event.
 - If the same signed transaction is later re-included, that evidence is part of the manual incident investigation; it does not automatically resume settlement or transition `REORGED -> CONFIRMED`. Resumption and any append-only accounting correction require an explicit, authenticated, audited reconciliation decision, followed by independent verification of the new canonical receipt and finality threshold. Preserve the original receipt and settlement records.
 - If a different canonical transaction consumes the nonce, or chain evidence remains ambiguous, transition `REORGED -> UNKNOWN` and follow Section 7.7. Reconcile the competing transaction's actual debit before releasing any hold.
 - Do not transition `REORGED` back to `ACTIVE`, `CLAIMED`, or `SIGNED`, and do not create a replacement signature automatically.
