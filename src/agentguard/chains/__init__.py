@@ -7,9 +7,35 @@ from .identifiers import normalize_chain_id
 from .evm import normalize_evm_address
 from .recipients import normalize_recipient
 from .transactions import EVMTransaction
+from .rpc import (
+    ChainStateVerifier,
+    JSONRPCConfig,
+    JSONRPCProvider,
+    ProviderIdentity,
+    RPCBlock,
+    RPCErrorCode,
+    RPCProviderError,
+    RPCReceipt,
+    RPCTransaction,
+    VerifiedChainState,
+    VerifierConfig,
+    parse_quantity,
+)
 
 __all__ = [
     "EVMTransaction",
+    "ChainStateVerifier",
+    "JSONRPCConfig",
+    "JSONRPCProvider",
+    "ProviderIdentity",
+    "RPCBlock",
+    "RPCErrorCode",
+    "RPCProviderError",
+    "RPCReceipt",
+    "RPCTransaction",
+    "VerifiedChainState",
+    "VerifierConfig",
+    "parse_quantity",
     "normalize_chain_id",
     "normalize_evm_address",
     "normalize_recipient",
