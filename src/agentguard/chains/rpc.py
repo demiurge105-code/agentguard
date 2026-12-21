@@ -16,12 +16,11 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Protocol
-from uuid import uuid4
 
 SEPOLIA_CHAIN_ID = 11155111
 _MAX_UINT256 = (1 << 256) - 1
-_QUANTITY_RE = re.compile(r"0x(?:0|[1-9a-fA-F][0-9a-fA-F]*)\\Z")
-_HASH_RE = re.compile(r"0x[0-9a-fA-F]{64}\\Z")
+_QUANTITY_RE = re.compile(r"0x(?:0|[1-9a-fA-F][0-9a-fA-F]*)\Z")
+_HASH_RE = re.compile(r"0x[0-9a-fA-F]{64}\Z")
 
 
 class RPCErrorCode(str, Enum):
@@ -174,7 +173,11 @@ class JSONRPCProvider:
             raise RPCProviderError(
                 RPCErrorCode.VERIFICATION_DEADLINE_EXCEEDED, self.identity.provider_id
             )
+        call_deadline = time.monotonic() + request_timeout
         for attempt in range(self._config.retries + 1):
+            attempt_timeout = call_deadline - time.monotonic()
+            if attempt_timeout <= 0:
+                raise RPCProviderError(RPCErrorCode.RPC_TIMEOUT, self.identity.provider_id, retryable=True)
             request = urllib.request.Request(
                 self._config.endpoint_url,
                 data=payload,
@@ -182,12 +185,17 @@ class JSONRPCProvider:
                 method="POST",
             )
             try:
-                with urllib.request.urlopen(request, timeout=request_timeout) as response:
+                with urllib.request.urlopen(request, timeout=attempt_timeout) as response:
                     raw = response.read(2_000_001)
                 if len(raw) > 2_000_000:
                     raise RPCProviderError(RPCErrorCode.INVALID_RPC_RESPONSE, self.identity.provider_id)
                 decoded = json.loads(raw.decode("utf-8"))
-                if not isinstance(decoded, dict) or decoded.get("jsonrpc") != "2.0" or decoded.get("id") != request_id:
+                if (
+                    not isinstance(decoded, dict)
+                    or decoded.get("jsonrpc") != "2.0"
+                    or type(decoded.get("id")) is not int
+                    or decoded.get("id") != request_id
+                ):
                     raise RPCProviderError(RPCErrorCode.INVALID_RPC_RESPONSE, self.identity.provider_id)
                 if "error" in decoded:
                     # Never expose provider error messages; they may echo credentials or request data.
@@ -197,6 +205,10 @@ class JSONRPCProvider:
                 return decoded["result"]
             except RPCProviderError:
                 raise
+            except urllib.error.HTTPError as error:
+                if attempt < self._config.retries and (error.code == 429 or error.code >= 500):
+                    continue
+                raise RPCProviderError(RPCErrorCode.RPC_UNAVAILABLE, self.identity.provider_id) from None
             except (TimeoutError, urllib.error.URLError) as error:
                 timed_out = isinstance(error, TimeoutError) or isinstance(getattr(error, "reason", None), TimeoutError)
                 code = RPCErrorCode.RPC_TIMEOUT if timed_out else RPCErrorCode.RPC_UNAVAILABLE
@@ -364,8 +376,17 @@ class ChainStateVerifier:
 
     def verify_receipt(self, tx_hash: str, chain_state: VerifiedChainState) -> RPCReceipt:
         tx_hash = _hash(tx_hash, "transaction_hash")
-        if not isinstance(chain_state, VerifiedChainState) or chain_state.chain_id != SEPOLIA_CHAIN_ID:
-            raise ValueError("A verified Sepolia chain state is required.")
+        if (
+            not isinstance(chain_state, VerifiedChainState)
+            or chain_state.chain_id != SEPOLIA_CHAIN_ID
+            or chain_state.provider_ids != tuple(p.identity.provider_id for p in self._providers)
+            or chain_state.observed_at.tzinfo is None
+            or (datetime.now(timezone.utc) - chain_state.observed_at).total_seconds()
+               > self._config.max_finalized_age_seconds
+            or chain_state.checkpoint_number < 0
+            or not _HASH_RE.fullmatch(chain_state.checkpoint_hash)
+        ):
+            raise ValueError("A fresh verified Sepolia chain state from these providers is required.")
         deadline = time.monotonic() + self._config.overall_timeout_seconds
         receipts = tuple(
             p.get_transaction_receipt(tx_hash, self._timeout(deadline))
