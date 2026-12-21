@@ -1493,6 +1493,10 @@ class SQLitePolicyStore:
                     raise RuntimeError("Expired EVM authorization has active nonce occupancy.")
                 connection.commit()
                 return {"operation_id": parsed_operation_id, "status": "EXPIRED"}
+            if row["claimed_at"] is None and row["nonce_occupancy_status"] != "RESERVED":
+                raise RuntimeError("Unclaimed EVM authorization has inconsistent nonce occupancy.")
+            if row["claimed_at"] is not None and row["nonce_occupancy_status"] in ("RESERVED", "RELEASED"):
+                raise RuntimeError("Claimed EVM authorization has inconsistent nonce occupancy.")
 
             try:
                 current_policy = Policy(
@@ -1679,6 +1683,8 @@ class SQLitePolicyStore:
                     raise RuntimeError("Claimed EVM authorization has inconsistent nonce occupancy.")
                 raise RuntimeError("Claimed EVM authorization cannot be revoked.")
             if row["expired_at"] is not None:
+                if row["nonce_occupancy_status"] != "RELEASED":
+                    raise RuntimeError("Expired EVM authorization has active nonce occupancy.")
                 raise RuntimeError("Expired EVM authorization cannot be revoked.")
             if row["revoked_at"] is not None:
                 if row["nonce_occupancy_status"] != "RELEASED":
