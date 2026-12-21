@@ -408,6 +408,124 @@ class SQLitePolicyStore:
                     """CREATE INDEX IF NOT EXISTS idx_evm_authorizations_expiry
                     ON evm_authorizations(expires_at, expired_at, revoked_at, claimed_at)"""
                 )
+
+                # Keep one durable nonce-occupancy record per authorization.
+                # Released records remain as history; the partial unique index
+                # prevents reuse only while an earlier operation can still
+                # consume or conflict with the nonce.
+                connection.execute(
+                    """CREATE TABLE IF NOT EXISTS evm_nonce_occupancies (
+                        occupancy_id TEXT PRIMARY KEY,
+                        operation_id TEXT NOT NULL UNIQUE,
+                        chain_id TEXT NOT NULL,
+                        sender TEXT NOT NULL,
+                        nonce TEXT NOT NULL CHECK (
+                            nonce <> '' AND nonce NOT GLOB '*[^0-9]*'
+                            AND (nonce = '0' OR substr(nonce, 1, 1) <> '0')
+                        ),
+                        status TEXT NOT NULL CHECK (status IN (
+                            'RESERVED', 'CLAIMED', 'SIGNED', 'BROADCAST',
+                            'UNKNOWN', 'REORGED', 'CONSUMED', 'RELEASED'
+                        )),
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL,
+                        FOREIGN KEY (operation_id) REFERENCES evm_authorizations(operation_id)
+                    )"""
+                )
+                legacy_nonce_rows = connection.execute(
+                    """SELECT operation_id, chain_id, sender, canonical_json,
+                              created_at, revoked_at, expired_at, claimed_at
+                    FROM evm_authorizations"""
+                ).fetchall()
+                for authorization in legacy_nonce_rows:
+                    existing_occupancy = connection.execute(
+                        """SELECT chain_id, sender, nonce, status
+                        FROM evm_nonce_occupancies WHERE operation_id = ?""",
+                        (authorization["operation_id"],),
+                    ).fetchone()
+                    try:
+                        canonical = json.loads(authorization["canonical_json"])
+                        transaction_snapshot = canonical["transaction"]
+                        nonce = transaction_snapshot["nonce"]
+                        if (
+                            type(nonce) is not int
+                            or nonce < 0
+                            or nonce > (1 << 256) - 1
+                            or str(transaction_snapshot["chain_id"]) != authorization["chain_id"]
+                            or transaction_snapshot["from_address"] != authorization["sender"]
+                        ):
+                            raise ValueError("nonce or transaction identity is invalid")
+                        nonce_text = str(nonce)
+                    except (TypeError, ValueError, KeyError, json.JSONDecodeError) as error:
+                        raise RuntimeError(
+                            "EVM nonce occupancy migration found an invalid authorization transaction snapshot."
+                        ) from error
+
+                    if authorization["claimed_at"] is not None and (
+                        authorization["revoked_at"] is not None
+                        or authorization["expired_at"] is not None
+                    ):
+                        raise RuntimeError(
+                            "EVM nonce occupancy migration found an authorization both claimed and released."
+                        )
+                    expected_status = (
+                        "RELEASED"
+                        if authorization["revoked_at"] is not None or authorization["expired_at"] is not None
+                        else "CLAIMED" if authorization["claimed_at"] is not None
+                        else "RESERVED"
+                    )
+                    if existing_occupancy is None:
+                        connection.execute(
+                            """INSERT INTO evm_nonce_occupancies (
+                                occupancy_id, operation_id, chain_id, sender, nonce,
+                                status, created_at, updated_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                            (
+                                str(uuid.uuid4()), authorization["operation_id"],
+                                authorization["chain_id"], authorization["sender"],
+                                nonce_text, expected_status, authorization["created_at"],
+                                authorization["created_at"],
+                            ),
+                        )
+                    elif (
+                        existing_occupancy["chain_id"] != authorization["chain_id"]
+                        or existing_occupancy["sender"] != authorization["sender"]
+                        or existing_occupancy["nonce"] != nonce_text
+                        or (
+                            expected_status == "RELEASED"
+                            and existing_occupancy["status"] != "RELEASED"
+                        )
+                        or (
+                            expected_status == "CLAIMED"
+                            and existing_occupancy["status"] == "RESERVED"
+                        )
+                        or (
+                            expected_status == "RESERVED"
+                            and existing_occupancy["status"] != "RESERVED"
+                        )
+                    ):
+                        raise RuntimeError(
+                            "EVM nonce occupancy does not match its authorization lifecycle; refusing startup."
+                        )
+                try:
+                    connection.execute(
+                        """CREATE UNIQUE INDEX IF NOT EXISTS idx_evm_nonce_occupancy_active
+                        ON evm_nonce_occupancies(chain_id, sender, nonce)
+                        WHERE status <> 'RELEASED'"""
+                    )
+                except sqlite3.IntegrityError as error:
+                    raise RuntimeError(
+                        "Duplicate outstanding EVM nonce occupancies detected; refusing migration."
+                    ) from error
+                missing_nonce_occupancy = connection.execute(
+                    """SELECT operation_id FROM evm_authorizations AS authorizations
+                    LEFT JOIN evm_nonce_occupancies AS occupancies
+                      ON occupancies.operation_id = authorizations.operation_id
+                    WHERE occupancies.operation_id IS NULL LIMIT 1"""
+                ).fetchone()
+                if missing_nonce_occupancy is not None:
+                    raise RuntimeError("EVM authorization is missing its nonce occupancy record.")
+
                 connection.commit()
 
                 connection.execute(
