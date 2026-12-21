@@ -26,6 +26,21 @@ HASH_B = "0x" + "b" * 64
 TX_HASH = "0x" + "c" * 64
 
 
+class FakeOpener:
+    def __init__(self, handler):
+        self.handler = handler
+
+    def open(self, request, timeout):
+        return self.handler(request, timeout)
+
+
+def patch_rpc_transport(monkeypatch, handler):
+    monkeypatch.setattr(
+        "urllib.request.build_opener",
+        lambda *handlers: FakeOpener(handler),
+    )
+
+
 class FakeProvider:
     def __init__(self, provider_id, *, chain_id=SEPOLIA_CHAIN_ID, height=100,
                  checkpoint_hash=HASH_A, timestamp=None, receipt=None,
@@ -94,6 +109,8 @@ def test_provider_config_requires_https_and_bounded_retry():
         JSONRPCConfig("primary", "http://127.0.0.1.evil.example/rpc")
     with pytest.raises(ValueError):
         JSONRPCConfig("primary", "https://example.com:invalid/rpc")
+    with pytest.raises(ValueError):
+        JSONRPCConfig("primary", "https://user:pass@example.com/rpc")
     with pytest.raises(ValueError):
         JSONRPCConfig("primary", "https://example.com/rpc", retries=2)
     assert JSONRPCConfig("primary", "https://example.com/rpc").retries == 1
@@ -266,7 +283,7 @@ def test_jsonrpc_adapter_normalizes_chain_id_and_block(monkeypatch):
     def fake_urlopen(request, timeout):
         return io.BytesIO(json.dumps(responses.pop(0)).encode())
 
-    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    patch_rpc_transport(monkeypatch, fake_urlopen)
     provider = JSONRPCProvider(JSONRPCConfig("primary", "https://rpc.example/key-secret"))
     assert provider.get_chain_id() == SEPOLIA_CHAIN_ID
     assert provider.get_latest_block() == RPCBlock(100, HASH_A, 1)
@@ -279,7 +296,7 @@ def test_jsonrpc_provider_error_does_not_leak_endpoint_secret(monkeypatch):
         payload = {"jsonrpc": "2.0", "id": 1, "error": {"message": secret}}
         return io.BytesIO(json.dumps(payload).encode())
 
-    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    patch_rpc_transport(monkeypatch, fake_urlopen)
     config = JSONRPCConfig("primary", f"https://rpc.example/{secret}")
     provider = JSONRPCProvider(config)
     assert secret not in repr(config)
@@ -354,7 +371,7 @@ def test_jsonrpc_adapter_rejects_noncanonical_quantity_response(monkeypatch):
         payload = {"jsonrpc": "2.0", "id": 1, "result": "0x01"}
         return io.BytesIO(json.dumps(payload).encode())
 
-    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    patch_rpc_transport(monkeypatch, fake_urlopen)
     provider = JSONRPCProvider(JSONRPCConfig("primary", "https://rpc.example"))
     with pytest.raises(RPCProviderError) as error:
         provider.get_chain_id()
@@ -371,7 +388,7 @@ def test_jsonrpc_adapter_retries_one_transient_read_within_bound(monkeypatch):
         payload = {"jsonrpc": "2.0", "id": 1, "result": hex(SEPOLIA_CHAIN_ID)}
         return io.BytesIO(json.dumps(payload).encode())
 
-    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    patch_rpc_transport(monkeypatch, fake_urlopen)
     provider = JSONRPCProvider(JSONRPCConfig("primary", "https://rpc.example", retries=1))
     assert provider.get_chain_id() == SEPOLIA_CHAIN_ID
     assert len(attempts) == 2
@@ -384,9 +401,27 @@ def test_jsonrpc_adapter_stops_after_bounded_retry_exhaustion(monkeypatch):
         attempts.append(timeout)
         raise urllib.error.URLError(TimeoutError())
 
-    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    patch_rpc_transport(monkeypatch, fake_urlopen)
     provider = JSONRPCProvider(JSONRPCConfig("primary", "https://rpc.example", retries=1))
     with pytest.raises(RPCProviderError) as error:
         provider.get_chain_id()
     assert error.value.code is RPCErrorCode.RPC_TIMEOUT
     assert len(attempts) == 2
+
+
+
+def test_jsonrpc_adapter_does_not_follow_redirects(monkeypatch):
+    attempts = []
+
+    def fake_open(request, timeout):
+        attempts.append(request.full_url)
+        raise urllib.error.HTTPError(
+            request.full_url, 302, "Found", {}, io.BytesIO(b"")
+        )
+
+    patch_rpc_transport(monkeypatch, fake_open)
+    provider = JSONRPCProvider(JSONRPCConfig("primary", "https://rpc.example"))
+    with pytest.raises(RPCProviderError) as error:
+        provider.get_chain_id()
+    assert error.value.code is RPCErrorCode.RPC_UNAVAILABLE
+    assert attempts == ["https://rpc.example"]
