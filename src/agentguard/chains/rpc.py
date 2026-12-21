@@ -13,7 +13,7 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from enum import Enum
 from typing import Any, Protocol
 
@@ -314,7 +314,7 @@ class JSONRPCProvider:
 @dataclass(frozen=True)
 class VerifierConfig:
     max_finalized_age_seconds: int = 1800
-    max_provider_lag_blocks: int = 32
+    max_provider_lag_blocks: int
     overall_timeout_seconds: float = 15.0
 
     def __post_init__(self) -> None:
@@ -335,12 +335,12 @@ class ChainStateVerifier:
         self,
         provider_a: RPCProvider,
         provider_b: RPCProvider,
-        config: VerifierConfig | None = None,
+        config: VerifierConfig,
     ) -> None:
         if provider_a is provider_b or provider_a.identity.provider_id == provider_b.identity.provider_id:
             raise ValueError("Two distinct RPC providers with distinct IDs are required.")
         self._providers = (provider_a, provider_b)
-        self._config = config or VerifierConfig()
+        self._config = config
 
     def _timeout(self, deadline: float) -> float:
         remaining = deadline - time.monotonic()
@@ -381,9 +381,11 @@ class ChainStateVerifier:
             or chain_state.chain_id != SEPOLIA_CHAIN_ID
             or chain_state.provider_ids != tuple(p.identity.provider_id for p in self._providers)
             or chain_state.observed_at.tzinfo is None
+            or chain_state.observed_at.utcoffset() is None
+            or chain_state.observed_at > datetime.now(timezone.utc) + timedelta(seconds=60)
             or (datetime.now(timezone.utc) - chain_state.observed_at).total_seconds()
                > self._config.max_finalized_age_seconds
-            or chain_state.checkpoint_number < 0
+            or chain_state.checkpoint_number != min(chain_state.finalized_heights)
             or not _HASH_RE.fullmatch(chain_state.checkpoint_hash)
         ):
             raise ValueError("A fresh verified Sepolia chain state from these providers is required.")
