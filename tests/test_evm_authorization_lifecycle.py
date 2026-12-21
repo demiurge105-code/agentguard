@@ -1253,4 +1253,9 @@ def test_legacy_migration_preserves_released_nonce_history_and_allows_safe_reuse
 
     retry = submit(migrated_store, policy_id, "after-legacy-revoke")
     assert retry is not None and retry["allowed"] is True
-    assert retry["authorization_status"] == "ACTIVE"
+    assert (
+        migrated_store.get_gateway_operation_by_id(retry["operation_id"])[
+            "authorization_status"
+        ]
+        == "ACTIVE"
+    )
