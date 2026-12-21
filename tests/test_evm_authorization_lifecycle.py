@@ -317,6 +317,15 @@ def test_authorization_expires_at_exact_boundary_and_releases_reservation(tmp_pa
     assert expired["expired_at"] == "2026-12-07T12:05:00+00:00"
     assert inspected["authorization_status"] == "EXPIRED"
     assert inspected["reservation_status"] == "RELEASED"
+    connection = store._connect()
+    try:
+        occupancy = connection.execute(
+            "SELECT status FROM evm_nonce_occupancies WHERE operation_id = ?",
+            (operation["operation_id"],),
+        ).fetchone()
+        assert occupancy["status"] == "RELEASED"
+    finally:
+        connection.close()
     events = store.list_gateway_operation_events(operation["operation_id"])
     assert [event["event_type"] for event in events].count("EVM_AUTHORIZATION_EXPIRED") == 1
     integrity = store.verify_gateway_operation_events(operation["operation_id"])
