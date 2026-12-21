@@ -1287,6 +1287,16 @@ class SQLitePolicyStore:
                 operation["policy_hash"],
             ),
         )
+        connection.execute(
+            """INSERT INTO evm_nonce_occupancies (
+                occupancy_id, operation_id, chain_id, sender, nonce,
+                status, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, 'RESERVED', ?, ?)""",
+            (
+                str(uuid.uuid4()), binding.operation_id, str(binding.chain_id),
+                binding.sender, str(binding.transaction.nonce), created_at, created_at,
+            ),
+        )
 
     def _expire_evm_authorizations_in_transaction(self, connection: sqlite3.Connection, timestamp: str) -> int:
         """Expire due unclaimed authorizations inside the caller's write transaction."""
@@ -1322,6 +1332,13 @@ class SQLitePolicyStore:
             )
             if released.rowcount != 1:
                 raise RuntimeError("Expired EVM authorization has no active reservation to release.")
+            occupancy = connection.execute(
+                """UPDATE evm_nonce_occupancies SET status = 'RELEASED', updated_at = ?
+                WHERE operation_id = ? AND status = 'RESERVED'""",
+                (timestamp, operation_id),
+            )
+            if occupancy.rowcount != 1:
+                raise RuntimeError("Expired EVM authorization has no releasable nonce occupancy.")
             changed = connection.execute(
                 """UPDATE gateway_operations SET updated_at = ?
                 WHERE operation_id = ? AND status = 'APPROVED'""",
@@ -1442,6 +1459,7 @@ class SQLitePolicyStore:
                           authorizations.policy_hash,
                           operations.status AS operation_status,
                           reservations.reservation_status,
+                          occupancies.status AS nonce_occupancy_status,
                           policies.max_transaction, policies.daily_limit,
                           policies.allowed_recipients, policies.chain_id,
                           policies.max_gas_cost, policies.max_gas_limit, policies.max_fee_per_gas,
@@ -1454,6 +1472,8 @@ class SQLitePolicyStore:
                 LEFT JOIN daily_reservations AS reservations
                   ON reservations.policy_id = authorizations.policy_id
                  AND reservations.request_id = 'gateway:' || authorizations.operation_id
+                LEFT JOIN evm_nonce_occupancies AS occupancies
+                  ON occupancies.operation_id = authorizations.operation_id
                 WHERE authorizations.operation_id = ?""",
                 (parsed_operation_id,),
             ).fetchone()
@@ -1461,10 +1481,16 @@ class SQLitePolicyStore:
                 connection.commit()
                 return None
 
+            if row["nonce_occupancy_status"] is None:
+                raise RuntimeError("EVM authorization is missing its nonce occupancy.")
             if row["revoked_at"] is not None:
+                if row["nonce_occupancy_status"] != "RELEASED":
+                    raise RuntimeError("Revoked EVM authorization has active nonce occupancy.")
                 connection.commit()
                 return {"operation_id": parsed_operation_id, "status": "REVOKED"}
             if row["expired_at"] is not None or row["expires_at"] <= timestamp:
+                if row["nonce_occupancy_status"] != "RELEASED":
+                    raise RuntimeError("Expired EVM authorization has active nonce occupancy.")
                 connection.commit()
                 return {"operation_id": parsed_operation_id, "status": "EXPIRED"}
 
@@ -1508,6 +1534,8 @@ class SQLitePolicyStore:
                 return {"operation_id": parsed_operation_id, "status": "POLICY_STALE"}
 
             if row["claimed_at"] is not None:
+                if row["nonce_occupancy_status"] == "RESERVED" or row["nonce_occupancy_status"] == "RELEASED":
+                    raise RuntimeError("Claimed EVM authorization has inconsistent nonce occupancy.")
                 if row["claim_id"] == canonical_claim_id and row["claimed_by"] == signer_id:
                     connection.commit()
                     return {
@@ -1530,6 +1558,8 @@ class SQLitePolicyStore:
             if row["operation_status"] != "APPROVED" or row["reservation_status"] != "RESERVED":
                 connection.commit()
                 return {"operation_id": parsed_operation_id, "status": "NOT_ACTIVE"}
+            if row["nonce_occupancy_status"] != "RESERVED":
+                raise RuntimeError("Active EVM authorization has inconsistent nonce occupancy.")
 
             updated = connection.execute(
                 """UPDATE evm_authorizations
@@ -1542,6 +1572,13 @@ class SQLitePolicyStore:
             )
             if updated.rowcount != 1:
                 raise RuntimeError("EVM authorization changed while attempting Claim.")
+            occupancy_updated = connection.execute(
+                """UPDATE evm_nonce_occupancies SET status = 'CLAIMED', updated_at = ?
+                WHERE operation_id = ? AND status = 'RESERVED'""",
+                (timestamp, parsed_operation_id),
+            )
+            if occupancy_updated.rowcount != 1:
+                raise RuntimeError("EVM nonce occupancy changed while attempting Claim.")
 
             operation_updated = connection.execute(
                 """UPDATE gateway_operations SET updated_at = ?
@@ -1618,13 +1655,16 @@ class SQLitePolicyStore:
                           authorizations.expired_at,
                           authorizations.claimed_at,
                           operations.status AS operation_status,
-                          reservations.reservation_status
+                          reservations.reservation_status,
+                          occupancies.status AS nonce_occupancy_status
                 FROM evm_authorizations AS authorizations
                 JOIN gateway_operations AS operations
                   ON operations.operation_id = authorizations.operation_id
                 LEFT JOIN daily_reservations AS reservations
                   ON reservations.policy_id = authorizations.policy_id
                  AND reservations.request_id = 'gateway:' || authorizations.operation_id
+                LEFT JOIN evm_nonce_occupancies AS occupancies
+                  ON occupancies.operation_id = authorizations.operation_id
                 WHERE authorizations.operation_id = ?""",
                 (parsed_operation_id,),
             ).fetchone()
@@ -1632,11 +1672,17 @@ class SQLitePolicyStore:
                 connection.commit()
                 return None
 
+            if row["nonce_occupancy_status"] is None:
+                raise RuntimeError("EVM authorization is missing its nonce occupancy.")
             if row["claimed_at"] is not None:
+                if row["nonce_occupancy_status"] == "RESERVED" or row["nonce_occupancy_status"] == "RELEASED":
+                    raise RuntimeError("Claimed EVM authorization has inconsistent nonce occupancy.")
                 raise RuntimeError("Claimed EVM authorization cannot be revoked.")
             if row["expired_at"] is not None:
                 raise RuntimeError("Expired EVM authorization cannot be revoked.")
             if row["revoked_at"] is not None:
+                if row["nonce_occupancy_status"] != "RELEASED":
+                    raise RuntimeError("Revoked EVM authorization has active nonce occupancy.")
                 result = {
                     "operation_id": parsed_operation_id,
                     "revoked_at": row["revoked_at"],
@@ -1648,6 +1694,7 @@ class SQLitePolicyStore:
             if (
                 row["operation_status"] != "APPROVED"
                 or row["reservation_status"] != "RESERVED"
+                or row["nonce_occupancy_status"] != "RESERVED"
             ):
                 raise RuntimeError(
                     "EVM authorization is not in an active revocable state."
@@ -1673,6 +1720,13 @@ class SQLitePolicyStore:
                 raise RuntimeError(
                     "EVM authorization has no active reservation to release."
                 )
+            occupancy_cursor = connection.execute(
+                """UPDATE evm_nonce_occupancies SET status = 'RELEASED', updated_at = ?
+                WHERE operation_id = ? AND status = 'RESERVED'""",
+                (timestamp, parsed_operation_id),
+            )
+            if occupancy_cursor.rowcount != 1:
+                raise RuntimeError("EVM authorization has no releasable nonce occupancy.")
 
             operation_cursor = connection.execute(
                 """UPDATE gateway_operations
