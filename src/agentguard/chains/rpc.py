@@ -201,11 +201,15 @@ class JSONRPCConfig:
     def __post_init__(self) -> None:
         if not isinstance(self.provider_id, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", self.provider_id):
             raise ValueError("provider_id must be a short non-secret identifier.")
-        if not isinstance(self.endpoint_url, str):
+        if (
+            not isinstance(self.endpoint_url, str)
+            or any(ord(character) <= 32 or ord(character) == 127 for character in self.endpoint_url)
+        ):
             raise ValueError("endpoint_url must be a valid HTTPS endpoint.")
         try:
             parsed_endpoint = urlsplit(self.endpoint_url)
             hostname = parsed_endpoint.hostname
+            parsed_endpoint.port  # Force validation of an explicitly supplied port.
         except ValueError:
             raise ValueError("endpoint_url must be a valid HTTPS endpoint.") from None
         secure_https = parsed_endpoint.scheme == "https" and bool(hostname)
