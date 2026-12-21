@@ -1,6 +1,6 @@
 # RPC & Chain State Verification Specification v0.1
 
-**Status:** Architecture specification; not implemented  
+**Status:** Read-only Sepolia JSON-RPC adapters and dual-provider verifier implemented; settlement integration not implemented  
 **Initial network:** Ethereum Sepolia  
 **Chain ID:** `11155111` (`eip155:11155111`)  
 **Scope:** Read-only chain-state verification for a future EVM native-transfer integration
@@ -211,6 +211,29 @@ Before enabling settlement against RPC data, tests MUST cover:
 
 ## 12. Implementation boundary
 
-This specification does not claim that any of these components exist in the current repository. Before implementation, inspect the current code and design the provider models, verifier, settlement integration, migrations, and tests as separate, reviewable changes.
+The read-only provider models, JSON-RPC adapters, and dual-provider verifier described here are implemented in `src/agentguard/chains/rpc.py`. Settlement integration, accounting migrations, signing, broadcasting, and reorganization recovery are not implemented. Keep each of those future components as a separate, reviewable change, and inspect the current code before integrating them.
 
 The existing Decimal simulation policy and legacy reservation rows MUST remain compatible. The future wei-based EVM accounting model must be versioned and introduced through an explicit migration; existing reservation amounts MUST NOT be silently reinterpreted.
+
+
+## 13. Implemented read-only boundary
+
+The initial implementation lives in `src/agentguard/chains/rpc.py` and is exported from
+`agentguard.chains`. It uses the Python standard library HTTP client and exposes
+immutable normalized block, transaction, receipt, provider-identity, and verified
+checkpoint models. Configure exactly two `JSONRPCProvider` instances with distinct
+non-secret provider IDs and separately supplied endpoint URLs, then pass both to
+`ChainStateVerifier`.
+
+The verifier requires an explicit `max_provider_lag_blocks` configuration; no
+unmeasured provider-lag default is silently selected. The 30-minute finalized-head
+age and 5-second per-request timeout / one retry defaults remain provisional testnet
+starting points. The verifier applies an overall deadline, bounded to 60 seconds.
+Provider endpoints are not returned in evidence or included in sanitized failures.
+
+The implementation is read-only and has no storage dependency. It does not perform
+settlement, release reservations, infer non-execution from a missing receipt, or
+claim that two RPC responses prove consensus. Deployments must assess whether the
+two configured endpoints are operationally independent. Live Sepolia behaviour,
+provider-specific quirks, and operational lag thresholds still require validation
+before any settlement integration.

@@ -1,0 +1,528 @@
+"""Read-only, dual-provider Sepolia JSON-RPC observations and verification.
+
+This module deliberately has no dependency on AgentGuard storage or policy code.
+Provider URLs are treated as secrets and are never included in public metadata or
+exception messages.
+"""
+from __future__ import annotations
+
+import json
+import re
+import threading
+import time
+import urllib.error
+import urllib.request
+from urllib.parse import urlsplit
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from enum import Enum
+from typing import Any, Protocol
+
+SEPOLIA_CHAIN_ID = 11155111
+_MAX_UINT256 = (1 << 256) - 1
+_QUANTITY_RE = re.compile(r"0x(?:0|[1-9a-fA-F][0-9a-fA-F]*)\Z")
+_HASH_RE = re.compile(r"0x[0-9a-fA-F]{64}\Z")
+
+
+class RPCErrorCode(str, Enum):
+    RPC_UNAVAILABLE = "RPC_UNAVAILABLE"
+    RPC_TIMEOUT = "RPC_TIMEOUT"
+    CHAIN_ID_MISMATCH = "CHAIN_ID_MISMATCH"
+    RPC_STALE_DATA = "RPC_STALE_DATA"
+    RPC_PROVIDER_LAG = "RPC_PROVIDER_LAG"
+    FINALITY_UNAVAILABLE = "FINALITY_UNAVAILABLE"
+    BLOCK_HASH_MISMATCH = "BLOCK_HASH_MISMATCH"
+    RECEIPT_NOT_FOUND = "RECEIPT_NOT_FOUND"
+    RECEIPT_MISMATCH = "RECEIPT_MISMATCH"
+    INVALID_RPC_RESPONSE = "INVALID_RPC_RESPONSE"
+    VERIFICATION_DEADLINE_EXCEEDED = "VERIFICATION_DEADLINE_EXCEEDED"
+
+
+class RPCProviderError(RuntimeError):
+    """Sanitized typed failure; never stores raw payloads or endpoint URLs."""
+
+    def __init__(
+        self,
+        code: RPCErrorCode,
+        provider_id: str,
+        *,
+        retryable: bool = False,
+    ) -> None:
+        self.code = code
+        self.provider_id = provider_id
+        self.retryable = retryable
+        super().__init__(f"{code.value} from provider {provider_id}")
+
+
+def parse_quantity(value: Any, field_name: str, *, max_value: int = _MAX_UINT256) -> int:
+    """Parse a canonical JSON-RPC QUANTITY without float or permissive coercion."""
+    if not isinstance(value, str) or not _QUANTITY_RE.fullmatch(value):
+        raise ValueError(f"{field_name} must be a canonical JSON-RPC quantity.")
+    result = int(value[2:], 16)
+    if result > max_value:
+        raise ValueError(f"{field_name} exceeds its allowed range.")
+    return result
+
+
+def _hash(value: Any, field_name: str) -> str:
+    if not isinstance(value, str) or not _HASH_RE.fullmatch(value):
+        raise ValueError(f"{field_name} must be a 32-byte hexadecimal hash.")
+    return value.lower()
+
+
+@dataclass(frozen=True)
+class ProviderIdentity:
+    provider_id: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.provider_id, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", self.provider_id):
+            raise ValueError("provider_id must be a short non-secret identifier.")
+
+
+def _uint(value: Any, field_name: str, *, max_value: int = _MAX_UINT256) -> int:
+    if type(value) is not int or value < 0 or value > max_value:
+        raise ValueError(f"{field_name} must be a non-negative integer in range.")
+    return value
+
+
+@dataclass(frozen=True)
+class RPCBlock:
+    number: int
+    block_hash: str
+    timestamp: int
+
+    def __post_init__(self) -> None:
+        _uint(self.number, "block.number")
+        _uint(self.timestamp, "block.timestamp", max_value=(1 << 64) - 1)
+        object.__setattr__(self, "block_hash", _hash(self.block_hash, "block.hash"))
+
+
+@dataclass(frozen=True)
+class RPCTransaction:
+    transaction_hash: str
+    block_number: int | None
+    block_hash: str | None
+    sender: str
+    recipient: str | None
+    nonce: int
+    value: int
+    transaction_type: int | None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "transaction_hash", _hash(self.transaction_hash, "transaction.hash"))
+        if self.block_number is not None:
+            _uint(self.block_number, "transaction.block_number")
+        if self.block_hash is not None:
+            object.__setattr__(self, "block_hash", _hash(self.block_hash, "transaction.block_hash"))
+        if (self.block_number is None) != (self.block_hash is None):
+            raise ValueError("transaction inclusion fields must both be present or absent.")
+        if not isinstance(self.sender, str) or not re.fullmatch(r"0x[0-9a-fA-F]{40}", self.sender):
+            raise ValueError("transaction.sender must be a 20-byte address.")
+        object.__setattr__(self, "sender", self.sender.lower())
+        if self.recipient is not None:
+            if not isinstance(self.recipient, str) or not re.fullmatch(r"0x[0-9a-fA-F]{40}", self.recipient):
+                raise ValueError("transaction.recipient must be a 20-byte address or None.")
+            object.__setattr__(self, "recipient", self.recipient.lower())
+        _uint(self.nonce, "transaction.nonce")
+        _uint(self.value, "transaction.value")
+        if self.transaction_type is not None:
+            _uint(self.transaction_type, "transaction.type", max_value=0x7f)
+
+
+@dataclass(frozen=True)
+class RPCReceipt:
+    transaction_hash: str
+    block_number: int
+    block_hash: str
+    status: int
+    gas_used: int
+    effective_gas_price: int
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "transaction_hash", _hash(self.transaction_hash, "receipt.transaction_hash"))
+        _uint(self.block_number, "receipt.block_number")
+        object.__setattr__(self, "block_hash", _hash(self.block_hash, "receipt.block_hash"))
+        if type(self.status) is not int or self.status not in (0, 1):
+            raise ValueError("receipt.status must be 0 or 1.")
+        _uint(self.gas_used, "receipt.gas_used")
+        _uint(self.effective_gas_price, "receipt.effective_gas_price")
+
+
+@dataclass(frozen=True)
+class VerifiedChainState:
+    chain_id: int
+    checkpoint_number: int
+    checkpoint_hash: str
+    provider_ids: tuple[str, str]
+    finalized_heights: tuple[int, int]
+    observed_at: datetime
+    verifier_version: str = "1"
+
+    def __post_init__(self) -> None:
+        if self.chain_id != SEPOLIA_CHAIN_ID:
+            raise ValueError("verified chain state must target Sepolia.")
+        _uint(self.checkpoint_number, "checkpoint_number")
+        object.__setattr__(self, "checkpoint_hash", _hash(self.checkpoint_hash, "checkpoint_hash"))
+        if (
+            not isinstance(self.provider_ids, tuple)
+            or len(self.provider_ids) != 2
+            or not all(isinstance(item, str) and item for item in self.provider_ids)
+            or self.provider_ids[0] == self.provider_ids[1]
+        ):
+            raise ValueError("verified chain state requires two distinct provider IDs.")
+        if not isinstance(self.finalized_heights, tuple) or len(self.finalized_heights) != 2:
+            raise ValueError("verified chain state requires two finalized heights.")
+        for height in self.finalized_heights:
+            _uint(height, "finalized_height")
+        if self.checkpoint_number != min(self.finalized_heights):
+            raise ValueError("checkpoint must equal the lower finalized height.")
+        if not isinstance(self.observed_at, datetime) or self.observed_at.tzinfo is None or self.observed_at.utcoffset() is None:
+            raise ValueError("observed_at must be timezone-aware.")
+
+
+class RPCProvider(Protocol):
+    identity: ProviderIdentity
+
+    def get_chain_id(self, timeout: float | None = None) -> int: ...
+    def get_latest_block(self, timeout: float | None = None) -> RPCBlock: ...
+    def get_finalized_block(self, timeout: float | None = None) -> RPCBlock: ...
+    def get_block(self, number: int, timeout: float | None = None) -> RPCBlock: ...
+    def get_transaction(self, tx_hash: str, timeout: float | None = None) -> RPCTransaction | None: ...
+    def get_transaction_receipt(self, tx_hash: str, timeout: float | None = None) -> RPCReceipt | None: ...
+
+
+@dataclass(frozen=True)
+class JSONRPCConfig:
+    provider_id: str
+    endpoint_url: str = field(repr=False)
+    request_timeout_seconds: float = 5.0
+    retries: int = 1
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.provider_id, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", self.provider_id):
+            raise ValueError("provider_id must be a short non-secret identifier.")
+        if (
+            not isinstance(self.endpoint_url, str)
+            or any(ord(character) <= 32 or ord(character) == 127 or character == "\\" for character in self.endpoint_url)
+        ):
+            raise ValueError("endpoint_url must be a valid HTTPS endpoint.")
+        try:
+            parsed_endpoint = urlsplit(self.endpoint_url)
+            hostname = parsed_endpoint.hostname
+            parsed_endpoint.port  # Force validation of an explicitly supplied port.
+            has_userinfo = parsed_endpoint.username is not None or parsed_endpoint.password is not None
+        except ValueError:
+            raise ValueError("endpoint_url must be a valid HTTPS endpoint.") from None
+        secure_https = parsed_endpoint.scheme == "https" and bool(hostname)
+        local_http = (
+            parsed_endpoint.scheme == "http"
+            and hostname in {"localhost", "127.0.0.1", "::1"}
+        )
+        if not (secure_https or local_http) or parsed_endpoint.fragment or has_userinfo:
+            raise ValueError("endpoint_url must use HTTPS (HTTP is allowed only for loopback hosts).")
+        if isinstance(self.request_timeout_seconds, bool) or not isinstance(self.request_timeout_seconds, (int, float)):
+            raise ValueError("request_timeout_seconds must be numeric.")
+        if not 0.1 <= self.request_timeout_seconds <= 30:
+            raise ValueError("request_timeout_seconds must be between 0.1 and 30 seconds.")
+        if type(self.retries) is not int or self.retries not in (0, 1):
+            raise ValueError("retries must be 0 or 1.")
+
+
+class _RejectRedirects(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, request, file_pointer, code, message, headers, new_url):
+        # RPC endpoints must not silently redirect to a different host or transport.
+        return None
+
+
+class JSONRPCProvider:
+    """Small stdlib JSON-RPC adapter; no provider SDK objects escape this class."""
+
+    def __init__(self, config: JSONRPCConfig) -> None:
+        self._config = config
+        self.identity = ProviderIdentity(config.provider_id)
+        self._opener = urllib.request.build_opener(_RejectRedirects())
+        self._id_lock = threading.Lock()
+        self._request_id = 0
+
+    def _next_id(self) -> int:
+        with self._id_lock:
+            self._request_id += 1
+            return self._request_id
+
+    def _call(self, method: str, params: list[Any], timeout: float | None = None) -> Any:
+        request_id = self._next_id()
+        payload = json.dumps(
+            {"jsonrpc": "2.0", "id": request_id, "method": method, "params": params},
+            separators=(",", ":"),
+        ).encode("utf-8")
+        request_timeout = self._config.request_timeout_seconds if timeout is None else min(
+            self._config.request_timeout_seconds, timeout
+        )
+        if request_timeout <= 0:
+            raise RPCProviderError(
+                RPCErrorCode.VERIFICATION_DEADLINE_EXCEEDED, self.identity.provider_id
+            )
+        call_deadline = time.monotonic() + request_timeout
+        for attempt in range(self._config.retries + 1):
+            attempt_timeout = call_deadline - time.monotonic()
+            if attempt_timeout <= 0:
+                raise RPCProviderError(RPCErrorCode.RPC_TIMEOUT, self.identity.provider_id, retryable=True)
+            request = urllib.request.Request(
+                self._config.endpoint_url,
+                data=payload,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            try:
+                with self._opener.open(request, timeout=attempt_timeout) as response:
+                    raw = response.read(2_000_001)
+                if len(raw) > 2_000_000:
+                    raise RPCProviderError(RPCErrorCode.INVALID_RPC_RESPONSE, self.identity.provider_id)
+                decoded = json.loads(raw.decode("utf-8"))
+                if (
+                    not isinstance(decoded, dict)
+                    or decoded.get("jsonrpc") != "2.0"
+                    or type(decoded.get("id")) is not int
+                    or decoded.get("id") != request_id
+                ):
+                    raise RPCProviderError(RPCErrorCode.INVALID_RPC_RESPONSE, self.identity.provider_id)
+                if "error" in decoded:
+                    # Never expose provider error messages; they may echo credentials or request data.
+                    raise RPCProviderError(RPCErrorCode.RPC_UNAVAILABLE, self.identity.provider_id)
+                if "result" not in decoded:
+                    raise RPCProviderError(RPCErrorCode.INVALID_RPC_RESPONSE, self.identity.provider_id)
+                return decoded["result"]
+            except RPCProviderError:
+                raise
+            except urllib.error.HTTPError as error:
+                if attempt < self._config.retries and (error.code == 429 or error.code >= 500):
+                    continue
+                raise RPCProviderError(RPCErrorCode.RPC_UNAVAILABLE, self.identity.provider_id) from None
+            except (TimeoutError, urllib.error.URLError) as error:
+                timed_out = isinstance(error, TimeoutError) or isinstance(getattr(error, "reason", None), TimeoutError)
+                code = RPCErrorCode.RPC_TIMEOUT if timed_out else RPCErrorCode.RPC_UNAVAILABLE
+                if attempt < self._config.retries:
+                    continue
+                raise RPCProviderError(code, self.identity.provider_id, retryable=True) from None
+            except (UnicodeDecodeError, json.JSONDecodeError, OSError, ValueError):
+                raise RPCProviderError(RPCErrorCode.INVALID_RPC_RESPONSE, self.identity.provider_id) from None
+        raise RPCProviderError(RPCErrorCode.RPC_UNAVAILABLE, self.identity.provider_id)
+
+    def get_chain_id(self, timeout: float | None = None) -> int:
+        try:
+            return parse_quantity(self._call("eth_chainId", [], timeout), "chain_id")
+        except ValueError:
+            raise RPCProviderError(RPCErrorCode.INVALID_RPC_RESPONSE, self.identity.provider_id) from None
+
+    def _block(self, value: Any) -> RPCBlock:
+        if not isinstance(value, dict):
+            raise ValueError("block must be an object")
+        number = parse_quantity(value.get("number"), "block.number")
+        timestamp = parse_quantity(value.get("timestamp"), "block.timestamp", max_value=(1 << 64) - 1)
+        return RPCBlock(number, _hash(value.get("hash"), "block.hash"), timestamp)
+
+    def get_latest_block(self, timeout: float | None = None) -> RPCBlock:
+        try:
+            return self._block(self._call("eth_getBlockByNumber", ["latest", False], timeout))
+        except ValueError:
+            raise RPCProviderError(RPCErrorCode.INVALID_RPC_RESPONSE, self.identity.provider_id) from None
+
+    def get_finalized_block(self, timeout: float | None = None) -> RPCBlock:
+        try:
+            result = self._call("eth_getBlockByNumber", ["finalized", False], timeout)
+            if result is None:
+                raise RPCProviderError(RPCErrorCode.FINALITY_UNAVAILABLE, self.identity.provider_id)
+            return self._block(result)
+        except ValueError:
+            raise RPCProviderError(RPCErrorCode.INVALID_RPC_RESPONSE, self.identity.provider_id) from None
+
+    def get_block(self, number: int, timeout: float | None = None) -> RPCBlock:
+        if type(number) is not int or number < 0 or number > _MAX_UINT256:
+            raise ValueError("block number must be a non-negative uint256 integer.")
+        try:
+            return self._block(self._call("eth_getBlockByNumber", [hex(number), False], timeout))
+        except ValueError:
+            raise RPCProviderError(RPCErrorCode.INVALID_RPC_RESPONSE, self.identity.provider_id) from None
+
+    def get_transaction(self, tx_hash: str, timeout: float | None = None) -> RPCTransaction | None:
+        tx_hash = _hash(tx_hash, "transaction_hash")
+        result = self._call("eth_getTransactionByHash", [tx_hash], timeout)
+        if result is None:
+            return None
+        try:
+            if not isinstance(result, dict):
+                raise ValueError("transaction must be an object")
+            returned_hash = _hash(result.get("hash"), "transaction.hash")
+            if returned_hash != tx_hash:
+                raise ValueError("transaction hash mismatch")
+            block_number = None if result.get("blockNumber") is None else parse_quantity(result["blockNumber"], "transaction.blockNumber")
+            block_hash = None if result.get("blockHash") is None else _hash(result["blockHash"], "transaction.blockHash")
+            if (block_number is None) != (block_hash is None):
+                raise ValueError("partial transaction inclusion")
+            sender = result.get("from")
+            recipient = result.get("to")
+            if not isinstance(sender, str) or not re.fullmatch(r"0x[0-9a-fA-F]{40}", sender):
+                raise ValueError("invalid sender")
+            if recipient is not None and (not isinstance(recipient, str) or not re.fullmatch(r"0x[0-9a-fA-F]{40}", recipient)):
+                raise ValueError("invalid recipient")
+            tx_type = None if result.get("type") is None else parse_quantity(result["type"], "transaction.type", max_value=0x7f)
+            return RPCTransaction(
+                returned_hash, block_number, block_hash, sender.lower(),
+                None if recipient is None else recipient.lower(),
+                parse_quantity(result.get("nonce"), "transaction.nonce"),
+                parse_quantity(result.get("value"), "transaction.value"),
+                tx_type,
+            )
+        except ValueError:
+            raise RPCProviderError(RPCErrorCode.INVALID_RPC_RESPONSE, self.identity.provider_id) from None
+
+    def get_transaction_receipt(self, tx_hash: str, timeout: float | None = None) -> RPCReceipt | None:
+        tx_hash = _hash(tx_hash, "transaction_hash")
+        result = self._call("eth_getTransactionReceipt", [tx_hash], timeout)
+        if result is None:
+            return None
+        try:
+            if not isinstance(result, dict):
+                raise ValueError("receipt must be an object")
+            returned_hash = _hash(result.get("transactionHash"), "receipt.transactionHash")
+            if returned_hash != tx_hash:
+                raise ValueError("receipt transaction hash mismatch")
+            status = parse_quantity(result.get("status"), "receipt.status", max_value=1)
+            return RPCReceipt(
+                returned_hash,
+                parse_quantity(result.get("blockNumber"), "receipt.blockNumber"),
+                _hash(result.get("blockHash"), "receipt.blockHash"),
+                status,
+                parse_quantity(result.get("gasUsed"), "receipt.gasUsed"),
+                parse_quantity(result.get("effectiveGasPrice"), "receipt.effectiveGasPrice"),
+            )
+        except ValueError:
+            raise RPCProviderError(RPCErrorCode.INVALID_RPC_RESPONSE, self.identity.provider_id) from None
+
+
+@dataclass(frozen=True)
+class VerifierConfig:
+    max_provider_lag_blocks: int
+    max_finalized_age_seconds: int = 1800
+    overall_timeout_seconds: float = 15.0
+
+    def __post_init__(self) -> None:
+        if type(self.max_finalized_age_seconds) is not int or not 1 <= self.max_finalized_age_seconds <= 86400:
+            raise ValueError("max_finalized_age_seconds must be between 1 and 86400.")
+        if type(self.max_provider_lag_blocks) is not int or not 0 <= self.max_provider_lag_blocks <= 10000:
+            raise ValueError("max_provider_lag_blocks must be between 0 and 10000.")
+        if isinstance(self.overall_timeout_seconds, bool) or not isinstance(self.overall_timeout_seconds, (int, float)):
+            raise ValueError("overall_timeout_seconds must be numeric.")
+        if not 0.1 <= self.overall_timeout_seconds <= 60:
+            raise ValueError("overall_timeout_seconds must be between 0.1 and 60 seconds.")
+
+
+class ChainStateVerifier:
+    """Corroborates two configured providers; never writes to AgentGuard storage."""
+
+    def __init__(
+        self,
+        provider_a: RPCProvider,
+        provider_b: RPCProvider,
+        config: VerifierConfig,
+    ) -> None:
+        if provider_a is provider_b or provider_a.identity.provider_id == provider_b.identity.provider_id:
+            raise ValueError("Two distinct RPC providers with distinct IDs are required.")
+        self._providers = (provider_a, provider_b)
+        self._config = config
+
+    def _timeout(self, deadline: float) -> float:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise RPCProviderError(RPCErrorCode.VERIFICATION_DEADLINE_EXCEEDED, "verifier")
+        return remaining
+
+    def _verify_chain_state(self, deadline: float) -> VerifiedChainState:
+        chain_ids = tuple(p.get_chain_id(self._timeout(deadline)) for p in self._providers)
+        if any(chain_id != SEPOLIA_CHAIN_ID for chain_id in chain_ids):
+            raise RPCProviderError(RPCErrorCode.CHAIN_ID_MISMATCH, "verifier")
+        finalized = tuple(p.get_finalized_block(self._timeout(deadline)) for p in self._providers)
+        now = datetime.now(timezone.utc)
+        now_epoch = int(now.timestamp())
+        for provider, block in zip(self._providers, finalized):
+            if block.timestamp > now_epoch + 60 or now_epoch - block.timestamp > self._config.max_finalized_age_seconds:
+                raise RPCProviderError(RPCErrorCode.RPC_STALE_DATA, provider.identity.provider_id)
+        heights = (finalized[0].number, finalized[1].number)
+        if abs(heights[0] - heights[1]) > self._config.max_provider_lag_blocks:
+            raise RPCProviderError(RPCErrorCode.RPC_PROVIDER_LAG, "verifier")
+        checkpoint = min(heights)
+        blocks = tuple(p.get_block(checkpoint, self._timeout(deadline)) for p in self._providers)
+        if any(block.number != checkpoint for block in blocks):
+            raise RPCProviderError(RPCErrorCode.INVALID_RPC_RESPONSE, "verifier")
+        if blocks[0].block_hash != blocks[1].block_hash:
+            raise RPCProviderError(RPCErrorCode.BLOCK_HASH_MISMATCH, "verifier")
+        return VerifiedChainState(
+            SEPOLIA_CHAIN_ID, checkpoint, blocks[0].block_hash,
+            (self._providers[0].identity.provider_id, self._providers[1].identity.provider_id),
+            heights, now,
+        )
+
+    def verify_chain_state(self) -> VerifiedChainState:
+        deadline = time.monotonic() + self._config.overall_timeout_seconds
+        return self._verify_chain_state(deadline)
+
+    def verify_receipt(self, tx_hash: str, chain_state: VerifiedChainState) -> RPCReceipt:
+        tx_hash = _hash(tx_hash, "transaction_hash")
+        now = datetime.now(timezone.utc)
+        if (
+            not isinstance(chain_state, VerifiedChainState)
+            or chain_state.chain_id != SEPOLIA_CHAIN_ID
+            or chain_state.provider_ids != tuple(p.identity.provider_id for p in self._providers)
+            or chain_state.observed_at.tzinfo is None
+            or chain_state.observed_at.utcoffset() is None
+            or chain_state.observed_at > now + timedelta(seconds=60)
+            or (now - chain_state.observed_at).total_seconds()
+               > self._config.max_finalized_age_seconds
+            or chain_state.checkpoint_number != min(chain_state.finalized_heights)
+            or not _HASH_RE.fullmatch(chain_state.checkpoint_hash)
+        ):
+            raise ValueError("A fresh verified Sepolia chain state from these providers is required.")
+
+        deadline = time.monotonic() + self._config.overall_timeout_seconds
+        current_state = self._verify_chain_state(deadline)
+        if current_state.checkpoint_number < chain_state.checkpoint_number:
+            raise RPCProviderError(RPCErrorCode.BLOCK_HASH_MISMATCH, "verifier")
+
+        # Re-check the previously accepted checkpoint. A post-finality reorg must
+        # not be hidden by a later, otherwise internally consistent checkpoint.
+        prior_checkpoint_blocks = tuple(
+            p.get_block(chain_state.checkpoint_number, self._timeout(deadline))
+            for p in self._providers
+        )
+        if (
+            prior_checkpoint_blocks[0].number != chain_state.checkpoint_number
+            or prior_checkpoint_blocks[1].number != chain_state.checkpoint_number
+            or prior_checkpoint_blocks[0].block_hash != chain_state.checkpoint_hash
+            or prior_checkpoint_blocks[1].block_hash != chain_state.checkpoint_hash
+        ):
+            raise RPCProviderError(RPCErrorCode.BLOCK_HASH_MISMATCH, "verifier")
+
+        receipts = tuple(
+            p.get_transaction_receipt(tx_hash, self._timeout(deadline))
+            for p in self._providers
+        )
+        if any(receipt is None for receipt in receipts):
+            raise RPCProviderError(RPCErrorCode.RECEIPT_NOT_FOUND, "verifier")
+        first, second = receipts
+        assert first is not None and second is not None
+        if first.transaction_hash != tx_hash or first != second:
+            raise RPCProviderError(RPCErrorCode.RECEIPT_MISMATCH, "verifier")
+        if first.block_number > current_state.checkpoint_number:
+            raise RPCProviderError(RPCErrorCode.RECEIPT_MISMATCH, "verifier")
+        blocks = tuple(
+            p.get_block(first.block_number, self._timeout(deadline))
+            for p in self._providers
+        )
+        if (
+            blocks[0].number != first.block_number
+            or blocks[1].number != first.block_number
+            or blocks[0].block_hash != blocks[1].block_hash
+            or blocks[0].block_hash != first.block_hash
+        ):
+            raise RPCProviderError(RPCErrorCode.BLOCK_HASH_MISMATCH, "verifier")
+        return first
