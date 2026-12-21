@@ -88,8 +88,15 @@ def test_provider_config_requires_https_and_bounded_retry():
     with pytest.raises(ValueError):
         JSONRPCConfig("primary", "http://example.com/rpc")
     with pytest.raises(ValueError):
+        JSONRPCConfig("primary", "http://localhost.evil.example/rpc")
+    with pytest.raises(ValueError):
+        JSONRPCConfig("primary", "http://127.0.0.1.evil.example/rpc")
+    with pytest.raises(ValueError):
+        JSONRPCConfig("primary", "https://example.com:invalid/rpc")
+    with pytest.raises(ValueError):
         JSONRPCConfig("primary", "https://example.com/rpc", retries=2)
     assert JSONRPCConfig("primary", "https://example.com/rpc").retries == 1
+    assert JSONRPCConfig("local", "http://localhost:8545").provider_id == "local"
 
 
 def test_verifier_accepts_matching_finalized_checkpoint():
