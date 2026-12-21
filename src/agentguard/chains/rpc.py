@@ -218,7 +218,7 @@ class JSONRPCConfig:
             and hostname in {"localhost", "127.0.0.1", "::1"}
         )
         if not (secure_https or local_http) or parsed_endpoint.fragment:
-            raise ValueError("endpoint_url must use HTTPS (HTTP is allowed only for loopback hosts)."
+            raise ValueError("endpoint_url must use HTTPS (HTTP is allowed only for loopback hosts).")
         if isinstance(self.request_timeout_seconds, bool) or not isinstance(self.request_timeout_seconds, (int, float)):
             raise ValueError("request_timeout_seconds must be numeric.")
         if not 0.1 <= self.request_timeout_seconds <= 30:
