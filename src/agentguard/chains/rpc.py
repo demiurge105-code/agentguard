@@ -75,11 +75,22 @@ class ProviderIdentity:
     provider_id: str
 
 
+def _uint(value: Any, field_name: str, *, max_value: int = _MAX_UINT256) -> int:
+    if type(value) is not int or value < 0 or value > max_value:
+        raise ValueError(f"{field_name} must be a non-negative integer in range.")
+    return value
+
+
 @dataclass(frozen=True)
 class RPCBlock:
     number: int
     block_hash: str
     timestamp: int
+
+    def __post_init__(self) -> None:
+        _uint(self.number, "block.number")
+        _uint(self.timestamp, "block.timestamp", max_value=(1 << 64) - 1)
+        object.__setattr__(self, "block_hash", _hash(self.block_hash, "block.hash"))
 
 
 @dataclass(frozen=True)
@@ -93,6 +104,26 @@ class RPCTransaction:
     value: int
     transaction_type: int | None
 
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "transaction_hash", _hash(self.transaction_hash, "transaction.hash"))
+        if self.block_number is not None:
+            _uint(self.block_number, "transaction.block_number")
+        if self.block_hash is not None:
+            object.__setattr__(self, "block_hash", _hash(self.block_hash, "transaction.block_hash"))
+        if (self.block_number is None) != (self.block_hash is None):
+            raise ValueError("transaction inclusion fields must both be present or absent.")
+        if not isinstance(self.sender, str) or not re.fullmatch(r"0x[0-9a-fA-F]{40}", self.sender):
+            raise ValueError("transaction.sender must be a 20-byte address.")
+        object.__setattr__(self, "sender", self.sender.lower())
+        if self.recipient is not None:
+            if not isinstance(self.recipient, str) or not re.fullmatch(r"0x[0-9a-fA-F]{40}", self.recipient):
+                raise ValueError("transaction.recipient must be a 20-byte address or None.")
+            object.__setattr__(self, "recipient", self.recipient.lower())
+        _uint(self.nonce, "transaction.nonce")
+        _uint(self.value, "transaction.value")
+        if self.transaction_type is not None:
+            _uint(self.transaction_type, "transaction.type", max_value=0x7f)
+
 
 @dataclass(frozen=True)
 class RPCReceipt:
@@ -102,6 +133,15 @@ class RPCReceipt:
     status: int
     gas_used: int
     effective_gas_price: int
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "transaction_hash", _hash(self.transaction_hash, "receipt.transaction_hash"))
+        _uint(self.block_number, "receipt.block_number")
+        object.__setattr__(self, "block_hash", _hash(self.block_hash, "receipt.block_hash"))
+        if type(self.status) is not int or self.status not in (0, 1):
+            raise ValueError("receipt.status must be 0 or 1.")
+        _uint(self.gas_used, "receipt.gas_used")
+        _uint(self.effective_gas_price, "receipt.effective_gas_price")
 
 
 @dataclass(frozen=True)
@@ -113,6 +153,27 @@ class VerifiedChainState:
     finalized_heights: tuple[int, int]
     observed_at: datetime
     verifier_version: str = "1"
+
+    def __post_init__(self) -> None:
+        if self.chain_id != SEPOLIA_CHAIN_ID:
+            raise ValueError("verified chain state must target Sepolia.")
+        _uint(self.checkpoint_number, "checkpoint_number")
+        object.__setattr__(self, "checkpoint_hash", _hash(self.checkpoint_hash, "checkpoint_hash"))
+        if (
+            not isinstance(self.provider_ids, tuple)
+            or len(self.provider_ids) != 2
+            or not all(isinstance(item, str) and item for item in self.provider_ids)
+            or self.provider_ids[0] == self.provider_ids[1]
+        ):
+            raise ValueError("verified chain state requires two distinct provider IDs.")
+        if not isinstance(self.finalized_heights, tuple) or len(self.finalized_heights) != 2:
+            raise ValueError("verified chain state requires two finalized heights.")
+        for height in self.finalized_heights:
+            _uint(height, "finalized_height")
+        if self.checkpoint_number != min(self.finalized_heights):
+            raise ValueError("checkpoint must equal the lower finalized height.")
+        if not isinstance(self.observed_at, datetime) or self.observed_at.tzinfo is None or self.observed_at.utcoffset() is None:
+            raise ValueError("observed_at must be timezone-aware.")
 
 
 class RPCProvider(Protocol):
@@ -398,7 +459,7 @@ class ChainStateVerifier:
             raise RPCProviderError(RPCErrorCode.RECEIPT_NOT_FOUND, "verifier")
         first, second = receipts
         assert first is not None and second is not None
-        if first != second:
+        if first.transaction_hash != tx_hash or first != second:
             raise RPCProviderError(RPCErrorCode.RECEIPT_MISMATCH, "verifier")
         if first.block_number > chain_state.checkpoint_number:
             raise RPCProviderError(RPCErrorCode.RECEIPT_MISMATCH, "verifier")
