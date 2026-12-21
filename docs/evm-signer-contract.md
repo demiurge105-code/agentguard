@@ -437,7 +437,7 @@ A receipt that has reached the configured confirmation threshold may later be re
 
 - Add `REORGED` as a lifecycle state.
 - Only the Chain Tracker may transition `CONFIRMED -> REORGED`, based on a previously recorded receipt/block reference no longer being canonical and independently verified canonical-chain evidence.
-- On this transition, atomically freeze new spending for the affected wallet/policy, append a settlement-reversal entry linked to the original settlement, restore the full original `maximum_debit_wei` reservation to its original `reservation_utc_day`, and retain nonce occupancy. Do not delete or overwrite the original settlement record.
+- On this transition, atomically freeze new spending for the affected wallet/policy, append a settlement-reversal entry linked to the original settlement, restore the full original `maximum_debit_wei` hold against the current UTC day's reserved budget, and retain nonce occupancy. Do not delete or overwrite the original settlement record.
 - The reorganization event must record the old receipt/block hash, detection time, chain evidence/source, original settlement ID, reversal ID, actor, and reason.
 - If the same signed transaction is later re-included, the Chain Tracker may transition `REORGED -> CONFIRMED` only after independently verifying the new canonical receipt and confirmation threshold. Create a new settlement linked to the reorg event; do not mutate the old receipt record.
 - If a different canonical transaction consumes the nonce, or chain evidence remains ambiguous, transition `REORGED -> UNKNOWN` and follow Section 7.7. Reconcile the competing transaction's actual debit before releasing any hold.
