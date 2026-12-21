@@ -1,6 +1,7 @@
 from datetime import datetime, timezone
 import io
 import json
+import urllib.error
 
 import pytest
 
@@ -345,3 +346,47 @@ def test_receipt_verification_rejects_finalized_height_rollback():
     with pytest.raises(RPCProviderError) as error:
         verifier.verify_receipt(TX_HASH, accepted)
     assert error.value.code is RPCErrorCode.BLOCK_HASH_MISMATCH
+
+
+
+def test_jsonrpc_adapter_rejects_noncanonical_quantity_response(monkeypatch):
+    def fake_urlopen(request, timeout):
+        payload = {"jsonrpc": "2.0", "id": 1, "result": "0x01"}
+        return io.BytesIO(json.dumps(payload).encode())
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    provider = JSONRPCProvider(JSONRPCConfig("primary", "https://rpc.example"))
+    with pytest.raises(RPCProviderError) as error:
+        provider.get_chain_id()
+    assert error.value.code is RPCErrorCode.INVALID_RPC_RESPONSE
+
+
+def test_jsonrpc_adapter_retries_one_transient_read_within_bound(monkeypatch):
+    attempts = []
+
+    def fake_urlopen(request, timeout):
+        attempts.append(timeout)
+        if len(attempts) == 1:
+            raise urllib.error.URLError(TimeoutError())
+        payload = {"jsonrpc": "2.0", "id": 1, "result": hex(SEPOLIA_CHAIN_ID)}
+        return io.BytesIO(json.dumps(payload).encode())
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    provider = JSONRPCProvider(JSONRPCConfig("primary", "https://rpc.example", retries=1))
+    assert provider.get_chain_id() == SEPOLIA_CHAIN_ID
+    assert len(attempts) == 2
+
+
+def test_jsonrpc_adapter_stops_after_bounded_retry_exhaustion(monkeypatch):
+    attempts = []
+
+    def fake_urlopen(request, timeout):
+        attempts.append(timeout)
+        raise urllib.error.URLError(TimeoutError())
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    provider = JSONRPCProvider(JSONRPCConfig("primary", "https://rpc.example", retries=1))
+    with pytest.raises(RPCProviderError) as error:
+        provider.get_chain_id()
+    assert error.value.code is RPCErrorCode.RPC_TIMEOUT
+    assert len(attempts) == 2
