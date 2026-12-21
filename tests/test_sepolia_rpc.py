@@ -311,3 +311,30 @@ def test_normalized_models_reject_bool_and_invalid_values():
         RPCReceipt(TX_HASH, 1, HASH_A, True, 21000, 1)
     with pytest.raises(ValueError):
         RPCTransaction(TX_HASH, None, HASH_A, "0x" + "1" * 40, None, 0, 0, 2)
+
+
+def test_receipt_verification_detects_reorg_of_previously_accepted_checkpoint():
+    receipt = _receipt()
+    a = FakeProvider("primary", receipt=receipt)
+    b = FakeProvider("secondary", receipt=receipt)
+    verifier = ChainStateVerifier(a, b, TEST_CONFIG)
+    accepted = verifier.verify_chain_state()
+    # Both providers now agree on a different hash at the already accepted height.
+    a.checkpoint_hash = HASH_B
+    b.checkpoint_hash = HASH_B
+    with pytest.raises(RPCProviderError) as error:
+        verifier.verify_receipt(TX_HASH, accepted)
+    assert error.value.code is RPCErrorCode.BLOCK_HASH_MISMATCH
+
+
+def test_receipt_verification_rejects_finalized_height_rollback():
+    receipt = _receipt()
+    a = FakeProvider("primary", receipt=receipt)
+    b = FakeProvider("secondary", receipt=receipt)
+    verifier = ChainStateVerifier(a, b, TEST_CONFIG)
+    accepted = verifier.verify_chain_state()
+    a.height = 99
+    b.height = 99
+    with pytest.raises(RPCProviderError) as error:
+        verifier.verify_receipt(TX_HASH, accepted)
+    assert error.value.code is RPCErrorCode.BLOCK_HASH_MISMATCH
