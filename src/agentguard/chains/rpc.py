@@ -409,8 +409,7 @@ class ChainStateVerifier:
             raise RPCProviderError(RPCErrorCode.VERIFICATION_DEADLINE_EXCEEDED, "verifier")
         return remaining
 
-    def verify_chain_state(self) -> VerifiedChainState:
-        deadline = time.monotonic() + self._config.overall_timeout_seconds
+    def _verify_chain_state(self, deadline: float) -> VerifiedChainState:
         chain_ids = tuple(p.get_chain_id(self._timeout(deadline)) for p in self._providers)
         if any(chain_id != SEPOLIA_CHAIN_ID for chain_id in chain_ids):
             raise RPCProviderError(RPCErrorCode.CHAIN_ID_MISMATCH, "verifier")
@@ -435,22 +434,46 @@ class ChainStateVerifier:
             heights, now,
         )
 
+    def verify_chain_state(self) -> VerifiedChainState:
+        deadline = time.monotonic() + self._config.overall_timeout_seconds
+        return self._verify_chain_state(deadline)
+
     def verify_receipt(self, tx_hash: str, chain_state: VerifiedChainState) -> RPCReceipt:
         tx_hash = _hash(tx_hash, "transaction_hash")
+        now = datetime.now(timezone.utc)
         if (
             not isinstance(chain_state, VerifiedChainState)
             or chain_state.chain_id != SEPOLIA_CHAIN_ID
             or chain_state.provider_ids != tuple(p.identity.provider_id for p in self._providers)
             or chain_state.observed_at.tzinfo is None
             or chain_state.observed_at.utcoffset() is None
-            or chain_state.observed_at > datetime.now(timezone.utc) + timedelta(seconds=60)
-            or (datetime.now(timezone.utc) - chain_state.observed_at).total_seconds()
+            or chain_state.observed_at > now + timedelta(seconds=60)
+            or (now - chain_state.observed_at).total_seconds()
                > self._config.max_finalized_age_seconds
             or chain_state.checkpoint_number != min(chain_state.finalized_heights)
             or not _HASH_RE.fullmatch(chain_state.checkpoint_hash)
         ):
             raise ValueError("A fresh verified Sepolia chain state from these providers is required.")
+
         deadline = time.monotonic() + self._config.overall_timeout_seconds
+        current_state = self._verify_chain_state(deadline)
+        if current_state.checkpoint_number < chain_state.checkpoint_number:
+            raise RPCProviderError(RPCErrorCode.BLOCK_HASH_MISMATCH, "verifier")
+
+        # Re-check the previously accepted checkpoint. A post-finality reorg must
+        # not be hidden by a later, otherwise internally consistent checkpoint.
+        prior_checkpoint_blocks = tuple(
+            p.get_block(chain_state.checkpoint_number, self._timeout(deadline))
+            for p in self._providers
+        )
+        if (
+            prior_checkpoint_blocks[0].number != chain_state.checkpoint_number
+            or prior_checkpoint_blocks[1].number != chain_state.checkpoint_number
+            or prior_checkpoint_blocks[0].block_hash != chain_state.checkpoint_hash
+            or prior_checkpoint_blocks[1].block_hash != chain_state.checkpoint_hash
+        ):
+            raise RPCProviderError(RPCErrorCode.BLOCK_HASH_MISMATCH, "verifier")
+
         receipts = tuple(
             p.get_transaction_receipt(tx_hash, self._timeout(deadline))
             for p in self._providers
@@ -461,7 +484,7 @@ class ChainStateVerifier:
         assert first is not None and second is not None
         if first.transaction_hash != tx_hash or first != second:
             raise RPCProviderError(RPCErrorCode.RECEIPT_MISMATCH, "verifier")
-        if first.block_number > chain_state.checkpoint_number:
+        if first.block_number > current_state.checkpoint_number:
             raise RPCProviderError(RPCErrorCode.RECEIPT_MISMATCH, "verifier")
         blocks = tuple(
             p.get_block(first.block_number, self._timeout(deadline))
