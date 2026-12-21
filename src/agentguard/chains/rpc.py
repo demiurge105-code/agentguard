@@ -18,6 +18,8 @@ from datetime import datetime, timedelta, timezone
 from enum import Enum
 from typing import Any, Protocol
 
+from .transactions import EVMTransaction
+
 SEPOLIA_CHAIN_ID = 11155111
 _MAX_UINT256 = (1 << 256) - 1
 _QUANTITY_RE = re.compile(r"0x(?:0|[1-9a-fA-F][0-9a-fA-F]*)\Z")
@@ -34,6 +36,7 @@ class RPCErrorCode(str, Enum):
     BLOCK_HASH_MISMATCH = "BLOCK_HASH_MISMATCH"
     RECEIPT_NOT_FOUND = "RECEIPT_NOT_FOUND"
     RECEIPT_MISMATCH = "RECEIPT_MISMATCH"
+    TRANSACTION_AUTHORIZATION_MISMATCH = "TRANSACTION_AUTHORIZATION_MISMATCH"
     INVALID_RPC_RESPONSE = "INVALID_RPC_RESPONSE"
     VERIFICATION_DEADLINE_EXCEEDED = "VERIFICATION_DEADLINE_EXCEEDED"
 
@@ -554,6 +557,54 @@ class ChainStateVerifier:
         ):
             raise RPCProviderError(RPCErrorCode.INVALID_RPC_RESPONSE, "verifier")
         return first
+
+    def verify_authorized_transaction(
+        self,
+        tx_hash: str,
+        chain_state: VerifiedChainState,
+        authorized_transaction: EVMTransaction,
+    ) -> RPCTransaction:
+        """Verify dual-provider evidence and bind every supported field to the immutable intent.
+
+        The caller must construct authorized_transaction from the persisted
+        authorization snapshot, not from untrusted request data. This method
+        performs no storage mutation and does not treat the unsigned signing
+        digest as the mined transaction hash.
+        """
+        if not isinstance(authorized_transaction, EVMTransaction):
+            raise ValueError("authorized_transaction must be a validated EVMTransaction.")
+        observed = self.verify_transaction(tx_hash, chain_state)
+        expected = (
+            authorized_transaction.chain_id,
+            authorized_transaction.from_address,
+            authorized_transaction.to,
+            authorized_transaction.nonce,
+            authorized_transaction.value,
+            2,
+            authorized_transaction.gas_limit,
+            authorized_transaction.max_fee_per_gas,
+            authorized_transaction.max_priority_fee_per_gas,
+            authorized_transaction.data,
+            (),
+        )
+        actual = (
+            SEPOLIA_CHAIN_ID,
+            observed.sender,
+            observed.recipient,
+            observed.nonce,
+            observed.value,
+            observed.transaction_type,
+            observed.gas_limit,
+            observed.max_fee_per_gas,
+            observed.max_priority_fee_per_gas,
+            observed.data,
+            observed.access_list,
+        )
+        if actual != expected:
+            raise RPCProviderError(
+                RPCErrorCode.TRANSACTION_AUTHORIZATION_MISMATCH, "verifier"
+            )
+        return observed
 
     def verify_receipt(self, tx_hash: str, chain_state: VerifiedChainState) -> RPCReceipt:
         tx_hash = _hash(tx_hash, "transaction_hash")
