@@ -518,7 +518,7 @@ class SQLitePolicyStore:
                         "Duplicate outstanding EVM nonce occupancies detected; refusing migration."
                     ) from error
                 missing_nonce_occupancy = connection.execute(
-                    """SELECT operation_id FROM evm_authorizations AS authorizations
+                    """SELECT authorizations.operation_id FROM evm_authorizations AS authorizations
                     LEFT JOIN evm_nonce_occupancies AS occupancies
                       ON occupancies.operation_id = authorizations.operation_id
                     WHERE occupancies.operation_id IS NULL LIMIT 1"""
