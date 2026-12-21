@@ -15,6 +15,8 @@ from agentguard.chains.rpc import (
     parse_quantity,
 )
 
+TEST_CONFIG = VerifierConfig(max_provider_lag_blocks=32)
+
 HASH_A = "0x" + "a" * 64
 HASH_B = "0x" + "b" * 64
 TX_HASH = "0x" + "c" * 64
@@ -101,14 +103,14 @@ def test_verifier_accepts_matching_finalized_checkpoint():
 def test_verifier_rejects_same_provider_twice():
     provider = FakeProvider("same")
     with pytest.raises(ValueError):
-        ChainStateVerifier(provider, provider)
+        ChainStateVerifier(provider, provider, TEST_CONFIG)
 
 
 def test_verifier_rejects_wrong_chain():
     a = FakeProvider("primary", chain_id=1)
     b = FakeProvider("secondary")
     with pytest.raises(RPCProviderError) as error:
-        ChainStateVerifier(a, b).verify_chain_state()
+        ChainStateVerifier(a, b, TEST_CONFIG).verify_chain_state()
     assert error.value.code is RPCErrorCode.CHAIN_ID_MISMATCH
 
 
@@ -117,7 +119,7 @@ def test_verifier_rejects_stale_finalized_head():
     a = FakeProvider("primary", timestamp=old)
     b = FakeProvider("secondary", timestamp=old)
     with pytest.raises(RPCProviderError) as error:
-        ChainStateVerifier(a, b).verify_chain_state()
+        ChainStateVerifier(a, b, TEST_CONFIG).verify_chain_state()
     assert error.value.code is RPCErrorCode.RPC_STALE_DATA
 
 
@@ -125,7 +127,7 @@ def test_verifier_rejects_excessive_provider_lag():
     a = FakeProvider("primary", height=100)
     b = FakeProvider("secondary", height=60)
     with pytest.raises(RPCProviderError) as error:
-        ChainStateVerifier(a, b).verify_chain_state()
+        ChainStateVerifier(a, b, TEST_CONFIG).verify_chain_state()
     assert error.value.code is RPCErrorCode.RPC_PROVIDER_LAG
 
 
@@ -133,7 +135,7 @@ def test_verifier_rejects_checkpoint_hash_disagreement():
     a = FakeProvider("primary", checkpoint_hash=HASH_A)
     b = FakeProvider("secondary", checkpoint_hash=HASH_B)
     with pytest.raises(RPCProviderError) as error:
-        ChainStateVerifier(a, b).verify_chain_state()
+        ChainStateVerifier(a, b, TEST_CONFIG).verify_chain_state()
     assert error.value.code is RPCErrorCode.BLOCK_HASH_MISMATCH
 
 
@@ -141,7 +143,7 @@ def test_verifier_propagates_provider_timeout_without_fallback():
     a = FakeProvider("primary", fail="finalized")
     b = FakeProvider("secondary")
     with pytest.raises(RPCProviderError) as error:
-        ChainStateVerifier(a, b).verify_chain_state()
+        ChainStateVerifier(a, b, TEST_CONFIG).verify_chain_state()
     assert error.value.code is RPCErrorCode.RPC_TIMEOUT
     assert "secondary" not in a.calls
 
@@ -163,7 +165,7 @@ def test_receipt_requires_matching_dual_provider_evidence():
     receipt = _receipt()
     a = FakeProvider("primary", receipt=receipt)
     b = FakeProvider("secondary", receipt=receipt)
-    verifier = ChainStateVerifier(a, b)
+    verifier = ChainStateVerifier(a, b, TEST_CONFIG)
     state = verifier.verify_chain_state()
     assert verifier.verify_receipt(TX_HASH, state) == receipt
     assert "receipt" in a.calls and "receipt" in b.calls
@@ -173,7 +175,7 @@ def test_receipt_missing_from_one_provider_is_not_negative_execution_proof():
     receipt = _receipt()
     a = FakeProvider("primary", receipt=receipt)
     b = FakeProvider("secondary", receipt=None)
-    verifier = ChainStateVerifier(a, b)
+    verifier = ChainStateVerifier(a, b, TEST_CONFIG)
     state = verifier.verify_chain_state()
     with pytest.raises(RPCProviderError) as error:
         verifier.verify_receipt(TX_HASH, state)
@@ -190,7 +192,7 @@ def test_receipt_missing_from_one_provider_is_not_negative_execution_proof():
 def test_receipt_field_disagreement_fails_closed(other):
     a = FakeProvider("primary", receipt=_receipt())
     b = FakeProvider("secondary", receipt=other)
-    verifier = ChainStateVerifier(a, b)
+    verifier = ChainStateVerifier(a, b, TEST_CONFIG)
     state = verifier.verify_chain_state()
     with pytest.raises(RPCProviderError) as error:
         verifier.verify_receipt(TX_HASH, state)
@@ -201,7 +203,7 @@ def test_receipt_above_finalized_checkpoint_is_rejected():
     receipt = _receipt(block_number=101)
     a = FakeProvider("primary", receipt=receipt)
     b = FakeProvider("secondary", receipt=receipt)
-    verifier = ChainStateVerifier(a, b)
+    verifier = ChainStateVerifier(a, b, TEST_CONFIG)
     state = verifier.verify_chain_state()
     with pytest.raises(RPCProviderError) as error:
         verifier.verify_receipt(TX_HASH, state)
@@ -212,7 +214,7 @@ def test_receipt_block_must_match_both_canonical_block_observations():
     receipt = _receipt()
     a = FakeProvider("primary", receipt=receipt, receipt_block_hash=HASH_A)
     b = FakeProvider("secondary", receipt=receipt, receipt_block_hash=HASH_B)
-    verifier = ChainStateVerifier(a, b)
+    verifier = ChainStateVerifier(a, b, TEST_CONFIG)
     state = verifier.verify_chain_state()
     with pytest.raises(RPCProviderError) as error:
         verifier.verify_receipt(TX_HASH, state)
@@ -223,8 +225,8 @@ def test_receipt_evidence_cannot_be_reused_with_other_provider_pair():
     receipt = _receipt()
     a = FakeProvider("primary", receipt=receipt)
     b = FakeProvider("secondary", receipt=receipt)
-    state = ChainStateVerifier(a, b).verify_chain_state()
-    other = ChainStateVerifier(FakeProvider("third"), FakeProvider("fourth"))
+    state = ChainStateVerifier(a, b, TEST_CONFIG).verify_chain_state()
+    other = ChainStateVerifier(FakeProvider("third"), FakeProvider("fourth"), TEST_CONFIG)
     with pytest.raises(ValueError):
         other.verify_receipt(TX_HASH, state)
 
@@ -232,7 +234,7 @@ def test_receipt_evidence_cannot_be_reused_with_other_provider_pair():
 def test_verification_is_read_only_and_repeatable():
     a = FakeProvider("primary")
     b = FakeProvider("secondary")
-    verifier = ChainStateVerifier(a, b)
+    verifier = ChainStateVerifier(a, b, TEST_CONFIG)
     first = verifier.verify_chain_state()
     second = verifier.verify_chain_state()
     assert first.checkpoint_hash == second.checkpoint_hash
