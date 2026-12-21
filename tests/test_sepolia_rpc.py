@@ -287,6 +287,11 @@ def test_verifier_overall_deadline_is_enforced():
             time.sleep(0.06)
             return super().get_chain_id(timeout)
 
+        def get_finalized_block(self, timeout=None):
+            import time
+            time.sleep(0.06)
+            return super().get_finalized_block(timeout)
+
     a = SlowProvider("primary")
     b = FakeProvider("secondary")
     verifier = ChainStateVerifier(
