@@ -497,7 +497,7 @@ class SQLitePolicyStore:
                         )
                         or (
                             expected_status == "CLAIMED"
-                            and existing_occupancy["status"] == "RESERVED"
+                            and existing_occupancy["status"] in ("RESERVED", "RELEASED")
                         )
                         or (
                             expected_status == "RESERVED"
