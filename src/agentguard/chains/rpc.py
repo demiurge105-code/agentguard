@@ -168,6 +168,47 @@ class RPCReceipt:
 
 
 @dataclass(frozen=True)
+class VerifiedSettlementEvidence:
+    """Dual-provider finalized evidence for one supported native ETH transfer."""
+
+    chain_state: VerifiedChainState
+    transaction: RPCTransaction
+    receipt: RPCReceipt
+    inclusion_block: RPCBlock
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.chain_state, VerifiedChainState):
+            raise ValueError("chain_state must be verified.")
+        if not isinstance(self.transaction, RPCTransaction):
+            raise ValueError("transaction must be a normalized RPCTransaction.")
+        if not isinstance(self.receipt, RPCReceipt):
+            raise ValueError("receipt must be a normalized RPCReceipt.")
+        if not isinstance(self.inclusion_block, RPCBlock):
+            raise ValueError("inclusion_block must be a normalized RPCBlock.")
+        if (
+            self.transaction.block_number != self.receipt.block_number
+            or self.transaction.block_hash != self.receipt.block_hash
+            or self.receipt.block_number != self.inclusion_block.number
+            or self.receipt.block_hash != self.inclusion_block.block_hash
+            or self.transaction.transaction_hash != self.receipt.transaction_hash
+            or self.inclusion_block.number > self.chain_state.checkpoint_number
+        ):
+            raise ValueError("Settlement evidence does not describe one finalized inclusion.")
+        # datetime supports timestamps only through year 9999. Reject absurd
+        # provider values here instead of allowing platform-dependent overflow.
+        if self.inclusion_block.timestamp > 253402300799:
+            raise ValueError("inclusion block timestamp is outside the supported UTC range.")
+        if self.inclusion_block.timestamp > int(datetime.now(timezone.utc).timestamp()) + 60:
+            raise ValueError("inclusion block timestamp is unexpectedly in the future.")
+
+    @property
+    def inclusion_utc_day(self) -> str:
+        return datetime.fromtimestamp(
+            self.inclusion_block.timestamp, timezone.utc
+        ).date().isoformat()
+
+
+@dataclass(frozen=True)
 class VerifiedChainState:
     chain_id: int
     checkpoint_number: int
@@ -605,6 +646,52 @@ class ChainStateVerifier:
                 RPCErrorCode.TRANSACTION_AUTHORIZATION_MISMATCH, "verifier"
             )
         return observed
+
+    def verify_settlement_evidence(
+        self,
+        tx_hash: str,
+        authorized_transaction: EVMTransaction,
+    ) -> VerifiedSettlementEvidence:
+        """Corroborate transaction, receipt, canonical inclusion block and finality.
+
+        The returned object is an observation, not a cryptographic proof. The
+        caller must still bind it to the persisted authorization and atomically
+        re-check local lifecycle state before accepting settlement.
+        """
+        tx_hash = _hash(tx_hash, "transaction_hash")
+        if not isinstance(authorized_transaction, EVMTransaction):
+            raise ValueError("authorized_transaction must be a validated EVMTransaction.")
+
+        chain_state = self.verify_chain_state()
+        transaction = self.verify_authorized_transaction(
+            tx_hash, chain_state, authorized_transaction
+        )
+        receipt = self.verify_receipt(tx_hash, chain_state)
+        if (
+            transaction.transaction_hash != receipt.transaction_hash
+            or transaction.block_number != receipt.block_number
+            or transaction.block_hash != receipt.block_hash
+            or receipt.block_number > chain_state.checkpoint_number
+        ):
+            raise RPCProviderError(RPCErrorCode.RECEIPT_MISMATCH, "verifier")
+
+        deadline = time.monotonic() + self._config.overall_timeout_seconds
+        blocks = tuple(
+            provider.get_block(receipt.block_number, self._timeout(deadline))
+            for provider in self._providers
+        )
+        if (
+            blocks[0] != blocks[1]
+            or blocks[0].number != receipt.block_number
+            or blocks[0].block_hash != receipt.block_hash
+        ):
+            raise RPCProviderError(RPCErrorCode.BLOCK_HASH_MISMATCH, "verifier")
+        try:
+            return VerifiedSettlementEvidence(
+                chain_state, transaction, receipt, blocks[0]
+            )
+        except ValueError:
+            raise RPCProviderError(RPCErrorCode.INVALID_RPC_RESPONSE, "verifier") from None
 
     def verify_receipt(self, tx_hash: str, chain_state: VerifiedChainState) -> RPCReceipt:
         tx_hash = _hash(tx_hash, "transaction_hash")
