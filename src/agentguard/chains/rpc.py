@@ -654,19 +654,34 @@ class ChainStateVerifier:
     ) -> VerifiedSettlementEvidence:
         """Corroborate transaction, receipt, canonical inclusion block and finality.
 
-        The returned object is an observation, not a cryptographic proof. The
-        caller must still bind it to the persisted authorization and atomically
-        re-check local lifecycle state before accepting settlement.
+        All provider reads share one overall deadline. The returned object is an
+        observation, not cryptographic proof; storage must still bind it to the
+        persisted authorization and atomically re-check local lifecycle state.
         """
         tx_hash = _hash(tx_hash, "transaction_hash")
         if not isinstance(authorized_transaction, EVMTransaction):
             raise ValueError("authorized_transaction must be a validated EVMTransaction.")
 
-        chain_state = self.verify_chain_state()
-        transaction = self.verify_authorized_transaction(
+        deadline = time.monotonic() + self._config.overall_timeout_seconds
+        chain_state = self._verify_chain_state(deadline)
+
+        def verifier_with_remaining_deadline() -> "ChainStateVerifier":
+            remaining = self._timeout(deadline)
+            if remaining < 0.1:
+                raise RPCProviderError(
+                    RPCErrorCode.VERIFICATION_DEADLINE_EXCEEDED, "verifier"
+                )
+            config = VerifierConfig(
+                max_provider_lag_blocks=self._config.max_provider_lag_blocks,
+                max_finalized_age_seconds=self._config.max_finalized_age_seconds,
+                overall_timeout_seconds=min(60.0, remaining),
+            )
+            return ChainStateVerifier(self._providers[0], self._providers[1], config)
+
+        transaction = verifier_with_remaining_deadline().verify_authorized_transaction(
             tx_hash, chain_state, authorized_transaction
         )
-        receipt = self.verify_receipt(tx_hash, chain_state)
+        receipt = verifier_with_remaining_deadline().verify_receipt(tx_hash, chain_state)
         if (
             transaction.transaction_hash != receipt.transaction_hash
             or transaction.block_number != receipt.block_number
@@ -675,7 +690,6 @@ class ChainStateVerifier:
         ):
             raise RPCProviderError(RPCErrorCode.RECEIPT_MISMATCH, "verifier")
 
-        deadline = time.monotonic() + self._config.overall_timeout_seconds
         blocks = tuple(
             provider.get_block(receipt.block_number, self._timeout(deadline))
             for provider in self._providers
