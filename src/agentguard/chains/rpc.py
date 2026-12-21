@@ -313,8 +313,8 @@ class JSONRPCProvider:
 
 @dataclass(frozen=True)
 class VerifierConfig:
-    max_finalized_age_seconds: int = 1800
     max_provider_lag_blocks: int
+    max_finalized_age_seconds: int = 1800
     overall_timeout_seconds: float = 15.0
 
     def __post_init__(self) -> None:
