@@ -12,6 +12,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from urllib.parse import urlsplit
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from enum import Enum
@@ -44,14 +45,13 @@ class RPCProviderError(RuntimeError):
         self,
         code: RPCErrorCode,
         provider_id: str,
-        message: str | None = None,
         *,
         retryable: bool = False,
     ) -> None:
         self.code = code
         self.provider_id = provider_id
         self.retryable = retryable
-        super().__init__(message or f"{code.value} from provider {provider_id}")
+        super().__init__(f"{code.value} from provider {provider_id}")
 
 
 def parse_quantity(value: Any, field_name: str, *, max_value: int = _MAX_UINT256) -> int:
@@ -73,6 +73,10 @@ def _hash(value: Any, field_name: str) -> str:
 @dataclass(frozen=True)
 class ProviderIdentity:
     provider_id: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.provider_id, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", self.provider_id):
+            raise ValueError("provider_id must be a short non-secret identifier.")
 
 
 def _uint(value: Any, field_name: str, *, max_value: int = _MAX_UINT256) -> int:
@@ -197,8 +201,20 @@ class JSONRPCConfig:
     def __post_init__(self) -> None:
         if not isinstance(self.provider_id, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", self.provider_id):
             raise ValueError("provider_id must be a short non-secret identifier.")
-        if not isinstance(self.endpoint_url, str) or not self.endpoint_url.startswith(("https://", "http://127.0.0.1", "http://localhost")):
-            raise ValueError("endpoint_url must use HTTPS (HTTP is allowed only for localhost).")
+        if not isinstance(self.endpoint_url, str):
+            raise ValueError("endpoint_url must be a valid HTTPS endpoint.")
+        try:
+            parsed_endpoint = urlsplit(self.endpoint_url)
+            hostname = parsed_endpoint.hostname
+        except ValueError:
+            raise ValueError("endpoint_url must be a valid HTTPS endpoint.") from None
+        secure_https = parsed_endpoint.scheme == "https" and bool(hostname)
+        local_http = (
+            parsed_endpoint.scheme == "http"
+            and hostname in {"localhost", "127.0.0.1", "::1"}
+        )
+        if not (secure_https or local_http) or parsed_endpoint.fragment:
+            raise ValueError("endpoint_url must use HTTPS (HTTP is allowed only for loopback hosts)."
         if isinstance(self.request_timeout_seconds, bool) or not isinstance(self.request_timeout_seconds, (int, float)):
             raise ValueError("request_timeout_seconds must be numeric.")
         if not 0.1 <= self.request_timeout_seconds <= 30:
