@@ -211,7 +211,7 @@ Before enabling settlement against RPC data, tests MUST cover:
 
 ## 12. Implementation boundary
 
-This specification does not claim that any of these components exist in the current repository. Before implementation, inspect the current code and design the provider models, verifier, settlement integration, migrations, and tests as separate, reviewable changes.
+The read-only provider models, JSON-RPC adapters, and dual-provider verifier described here are implemented in `src/agentguard/chains/rpc.py`. Settlement integration, accounting migrations, signing, broadcasting, and reorganization recovery are not implemented. Keep each of those future components as a separate, reviewable change, and inspect the current code before integrating them.
 
 The existing Decimal simulation policy and legacy reservation rows MUST remain compatible. The future wei-based EVM accounting model must be versioned and introduced through an explicit migration; existing reservation amounts MUST NOT be silently reinterpreted.
 
