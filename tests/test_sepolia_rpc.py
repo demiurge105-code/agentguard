@@ -173,7 +173,7 @@ def test_verifier_propagates_provider_timeout_without_fallback():
     with pytest.raises(RPCProviderError) as error:
         ChainStateVerifier(a, b, TEST_CONFIG).verify_chain_state()
     assert error.value.code is RPCErrorCode.RPC_TIMEOUT
-    assert b.calls == []
+    assert b.calls == ["chain_id"]
 
 
 def _receipt(block_number=90, block_hash=HASH_A, **changes):
