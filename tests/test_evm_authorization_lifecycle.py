@@ -1228,3 +1228,29 @@ def test_startup_does_not_silently_recreate_a_missing_existing_nonce_occupancy(t
         ).fetchone()[0] == 1
     finally:
         connection.close()
+
+
+def test_legacy_migration_preserves_released_nonce_history_and_allows_safe_reuse(tmp_path):
+    path = tmp_path / "legacy-revoked-nonce-migration.db"
+    store, policy_id = make_store(path)
+    operation = submit(store, policy_id, "legacy-revoked")
+    store.revoke_evm_authorization(
+        operation["operation_id"], "Owner cancelled before Claim.", now=CLAIM_NOW
+    )
+
+    _downgrade_evm_authorizations_to_legacy_schema(path)
+    migrated_store = SQLitePolicyStore(path)
+
+    connection = migrated_store._connect()
+    try:
+        occupancy = connection.execute(
+            "SELECT nonce, status FROM evm_nonce_occupancies WHERE operation_id = ?",
+            (operation["operation_id"],),
+        ).fetchone()
+        assert tuple(occupancy) == ("1", "RELEASED")
+    finally:
+        connection.close()
+
+    retry = submit(migrated_store, policy_id, "after-legacy-revoke")
+    assert retry is not None and retry["allowed"] is True
+    assert retry["authorization_status"] == "ACTIVE"
