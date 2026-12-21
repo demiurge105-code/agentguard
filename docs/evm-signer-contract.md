@@ -370,7 +370,7 @@ Once claim succeeds, the Signer may already be about to use the wallet key. A la
 
 **Implemented today:** the Gateway assigns a fixed 5-minute TTL using server-side UTC time. The expiry migration backfills legacy authorizations from their original `created_at` without renewing the deadline on restart. `expire_evm_authorizations()` expires due, unclaimed, unrevoked authorizations atomically, releases their `RESERVED` daily reservation, updates the operation timestamp, and appends an audit event. New EVM operation creation also performs lazy expiry inside its write transaction. There is no background scheduler, configurable TTL, or implemented 15-minute maximum.
 
-The existing `claimed_at` guard prevents expiry and revocation from acting on a claimed row, but there is not yet a real Claim operation that sets it. Under the proposed contract, expiry must prevent a new Claim at or after `expires_at`; it must not cancel an authorization already claimed or invalidate a signature that may already exist.
+The storage-level Claim primitive now sets `claimed_at` atomically with `claim_id`, `claimed_by`, and the audit event. Expiry prevents a new Claim at or after `expires_at`; it does not cancel an authorization already claimed or invalidate a signature that may already exist. The authenticated Signer Claim protocol and permit return path are not implemented.
 
 ### 7.4 Reservation accounting
 
@@ -545,7 +545,7 @@ Threats and expected handling:
 
 The current policy store already persists a monotonic `policy_version` and a canonical `policy_hash` fingerprint for policy rules. This is implemented policy metadata, not proof that the full Signer invalidation contract exists.
 
-Still required before Signer integration: define and implement how policy changes invalidate outstanding unclaimed authorizations, and verify the stored policy version/hash atomically at Claim time. The Claim implementation must bind the authorization to the exact policy revision used for the original decision. Do not imply that policy-change invalidation or Claim-time enforcement is already implemented.
+Still required before Signer integration: define and implement how policy changes invalidate outstanding unclaimed authorizations. The storage-level Claim already compares the authorization's persisted policy version/hash with the current policy version/hash and recomputed policy fingerprint atomically. The remaining gap is lifecycle handling when a policy is changed: invalidate every still-unclaimed authorization from the prior revision, release only its pre-claim reservation, and append audit events. Do not imply that policy-change invalidation is already implemented.
 
 When a policy changes:
 - increment its version;
