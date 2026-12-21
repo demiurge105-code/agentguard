@@ -1,9 +1,12 @@
 from datetime import datetime, timezone
+import io
+import json
 
 import pytest
 
 from agentguard.chains.rpc import (
     ChainStateVerifier,
+    JSONRPCProvider,
     JSONRPCConfig,
     RPCBlock,
     RPCErrorCode,
@@ -241,3 +244,65 @@ def test_verification_is_read_only_and_repeatable():
     assert a.calls.count("chain_id") == 2
     assert b.calls.count("chain_id") == 2
     assert all(call in {"chain_id", "finalized", "block"} for call in a.calls + b.calls)
+
+
+
+def test_jsonrpc_adapter_normalizes_chain_id_and_block(monkeypatch):
+    responses = [
+        {"jsonrpc": "2.0", "id": 1, "result": hex(SEPOLIA_CHAIN_ID)},
+        {"jsonrpc": "2.0", "id": 2, "result": {
+            "number": "0x64", "hash": HASH_A, "timestamp": "0x1"
+        }},
+    ]
+
+    def fake_urlopen(request, timeout):
+        return io.BytesIO(json.dumps(responses.pop(0)).encode())
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    provider = JSONRPCProvider(JSONRPCConfig("primary", "https://rpc.example/key-secret"))
+    assert provider.get_chain_id() == SEPOLIA_CHAIN_ID
+    assert provider.get_latest_block() == RPCBlock(100, HASH_A, 1)
+
+
+def test_jsonrpc_provider_error_does_not_leak_endpoint_secret(monkeypatch):
+    secret = "super-secret-api-key"
+
+    def fake_urlopen(request, timeout):
+        payload = {"jsonrpc": "2.0", "id": 1, "error": {"message": secret}}
+        return io.BytesIO(json.dumps(payload).encode())
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    config = JSONRPCConfig("primary", f"https://rpc.example/{secret}")
+    provider = JSONRPCProvider(config)
+    assert secret not in repr(config)
+    with pytest.raises(RPCProviderError) as error:
+        provider.get_chain_id()
+    assert secret not in str(error.value)
+
+
+def test_verifier_overall_deadline_is_enforced():
+    class SlowProvider(FakeProvider):
+        def get_chain_id(self, timeout=None):
+            import time
+            time.sleep(0.06)
+            return super().get_chain_id(timeout)
+
+    a = SlowProvider("primary")
+    b = FakeProvider("secondary")
+    verifier = ChainStateVerifier(
+        a, b, VerifierConfig(max_provider_lag_blocks=32, overall_timeout_seconds=0.1)
+    )
+    with pytest.raises(RPCProviderError) as error:
+        verifier.verify_chain_state()
+    assert error.value.code is RPCErrorCode.VERIFICATION_DEADLINE_EXCEEDED
+
+
+def test_normalized_models_reject_bool_and_invalid_values():
+    from agentguard.chains.rpc import RPCTransaction
+
+    with pytest.raises(ValueError):
+        RPCBlock(True, HASH_A, 1)
+    with pytest.raises(ValueError):
+        RPCReceipt(TX_HASH, 1, HASH_A, True, 21000, 1)
+    with pytest.raises(ValueError):
+        RPCTransaction(TX_HASH, None, HASH_A, "0x" + "1" * 40, None, 0, 0, 2)
