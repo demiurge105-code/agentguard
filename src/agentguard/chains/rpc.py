@@ -107,6 +107,11 @@ class RPCTransaction:
     nonce: int
     value: int
     transaction_type: int | None
+    gas_limit: int | None = None
+    max_fee_per_gas: int | None = None
+    max_priority_fee_per_gas: int | None = None
+    data: str | None = None
+    access_list: tuple[object, ...] = ()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "transaction_hash", _hash(self.transaction_hash, "transaction.hash"))
@@ -127,6 +132,17 @@ class RPCTransaction:
         _uint(self.value, "transaction.value")
         if self.transaction_type is not None:
             _uint(self.transaction_type, "transaction.type", max_value=0x7f)
+        for name in ("gas_limit", "max_fee_per_gas", "max_priority_fee_per_gas"):
+            value = getattr(self, name)
+            if value is not None:
+                _uint(value, f"transaction.{name}")
+        if self.data is not None and (
+            not isinstance(self.data, str)
+            or not re.fullmatch(r"0x(?:[0-9a-fA-F]{2})*", self.data)
+        ):
+            raise ValueError("transaction.data must be even-length hexadecimal data.")
+        if not isinstance(self.access_list, tuple) or self.access_list:
+            raise ValueError("Only an empty access list is supported.")
 
 
 @dataclass(frozen=True)
@@ -366,12 +382,23 @@ class JSONRPCProvider:
             if recipient is not None and (not isinstance(recipient, str) or not re.fullmatch(r"0x[0-9a-fA-F]{40}", recipient)):
                 raise ValueError("invalid recipient")
             tx_type = None if result.get("type") is None else parse_quantity(result["type"], "transaction.type", max_value=0x7f)
+            access_list = result.get("accessList")
+            if not isinstance(access_list, list) or access_list:
+                raise ValueError("Only an explicitly empty access list is supported.")
+            data = result.get("input")
+            if not isinstance(data, str) or data != "0x":
+                raise ValueError("Only empty transaction input is supported.")
             return RPCTransaction(
                 returned_hash, block_number, block_hash, sender.lower(),
                 None if recipient is None else recipient.lower(),
                 parse_quantity(result.get("nonce"), "transaction.nonce"),
                 parse_quantity(result.get("value"), "transaction.value"),
                 tx_type,
+                parse_quantity(result.get("gas"), "transaction.gas"),
+                parse_quantity(result.get("maxFeePerGas"), "transaction.maxFeePerGas"),
+                parse_quantity(result.get("maxPriorityFeePerGas"), "transaction.maxPriorityFeePerGas"),
+                data,
+                (),
             )
         except ValueError:
             raise RPCProviderError(RPCErrorCode.INVALID_RPC_RESPONSE, self.identity.provider_id) from None
@@ -465,6 +492,68 @@ class ChainStateVerifier:
     def verify_chain_state(self) -> VerifiedChainState:
         deadline = time.monotonic() + self._config.overall_timeout_seconds
         return self._verify_chain_state(deadline)
+
+    def verify_transaction(self, tx_hash: str, chain_state: VerifiedChainState) -> RPCTransaction:
+        """Return one transaction corroborated by both providers and the accepted checkpoint."""
+        tx_hash = _hash(tx_hash, "transaction_hash")
+        now = datetime.now(timezone.utc)
+        if (
+            not isinstance(chain_state, VerifiedChainState)
+            or chain_state.chain_id != SEPOLIA_CHAIN_ID
+            or chain_state.provider_ids != tuple(p.identity.provider_id for p in self._providers)
+            or chain_state.observed_at.tzinfo is None
+            or chain_state.observed_at.utcoffset() is None
+            or chain_state.observed_at > now + timedelta(seconds=60)
+            or (now - chain_state.observed_at).total_seconds() > self._config.max_finalized_age_seconds
+            or chain_state.checkpoint_number != min(chain_state.finalized_heights)
+        ):
+            raise ValueError("A fresh verified Sepolia chain state from these providers is required.")
+
+        deadline = time.monotonic() + self._config.overall_timeout_seconds
+        current_state = self._verify_chain_state(deadline)
+        if current_state.checkpoint_number < chain_state.checkpoint_number:
+            raise RPCProviderError(RPCErrorCode.BLOCK_HASH_MISMATCH, "verifier")
+        prior_blocks = tuple(
+            p.get_block(chain_state.checkpoint_number, self._timeout(deadline))
+            for p in self._providers
+        )
+        if any(
+            block.number != chain_state.checkpoint_number
+            or block.block_hash != chain_state.checkpoint_hash
+            for block in prior_blocks
+        ):
+            raise RPCProviderError(RPCErrorCode.BLOCK_HASH_MISMATCH, "verifier")
+
+        transactions = tuple(
+            p.get_transaction(tx_hash, self._timeout(deadline))
+            for p in self._providers
+        )
+        if any(transaction is None for transaction in transactions):
+            raise RPCProviderError(RPCErrorCode.RECEIPT_NOT_FOUND, "verifier")
+        first, second = transactions
+        assert first is not None and second is not None
+        if first != second or first.transaction_hash != tx_hash:
+            raise RPCProviderError(RPCErrorCode.RECEIPT_MISMATCH, "verifier")
+        if (
+            first.block_number is None
+            or first.block_hash is None
+            or first.block_number > current_state.checkpoint_number
+        ):
+            raise RPCProviderError(RPCErrorCode.RECEIPT_MISMATCH, "verifier")
+        included_blocks = tuple(
+            p.get_block(first.block_number, self._timeout(deadline))
+            for p in self._providers
+        )
+        if any(block.number != first.block_number or block.block_hash != first.block_hash for block in included_blocks):
+            raise RPCProviderError(RPCErrorCode.BLOCK_HASH_MISMATCH, "verifier")
+        if first.transaction_type != 2 or any(
+            value is None for value in (
+                first.gas_limit, first.max_fee_per_gas,
+                first.max_priority_fee_per_gas, first.data,
+            )
+        ):
+            raise RPCProviderError(RPCErrorCode.INVALID_RPC_RESPONSE, "verifier")
+        return first
 
     def verify_receipt(self, tx_hash: str, chain_state: VerifiedChainState) -> RPCReceipt:
         tx_hash = _hash(tx_hash, "transaction_hash")
