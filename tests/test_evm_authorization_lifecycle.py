@@ -1095,3 +1095,124 @@ def test_max_uint256_nonce_is_persisted_as_exact_decimal_text(tmp_path):
         assert row["nonce"] == str(maximum_nonce)
     finally:
         connection.close()
+
+
+@pytest.mark.parametrize("action", ["claim", "revoke", "expire"])
+@pytest.mark.parametrize("corruption", ["missing", "identity"])
+def test_lifecycle_fails_closed_on_missing_or_corrupt_nonce_occupancy(
+    tmp_path, action, corruption
+):
+    store, policy_id = make_store(
+        tmp_path / f"nonce-occupancy-{action}-{corruption}.db"
+    )
+    operation = submit(store, policy_id, f"{action}-{corruption}")
+    connection = store._connect()
+    try:
+        if corruption == "missing":
+            connection.execute(
+                "DELETE FROM evm_nonce_occupancies WHERE operation_id = ?",
+                (operation["operation_id"],),
+            )
+        else:
+            connection.execute(
+                """UPDATE evm_nonce_occupancies SET nonce = '2'
+                WHERE operation_id = ?""",
+                (operation["operation_id"],),
+            )
+        connection.commit()
+    finally:
+        connection.close()
+
+    with pytest.raises(RuntimeError, match="nonce occupancy|nonce identity"):
+        if action == "claim":
+            store.claim_evm_authorization(
+                operation["operation_id"], str(uuid.uuid4()), "signer-a", now=CLAIM_NOW
+            )
+        elif action == "revoke":
+            store.revoke_evm_authorization(
+                operation["operation_id"], "Owner requested revocation.", now=CLAIM_NOW
+            )
+        else:
+            store.expire_evm_authorizations(
+                datetime(2026, 12, 7, 12, 5, tzinfo=timezone.utc)
+            )
+
+    authorization = store.get_evm_authorization(operation["operation_id"])
+    inspected = store.get_gateway_operation_by_id(operation["operation_id"])
+    assert authorization["claimed_at"] is None
+    assert authorization["revoked_at"] is None
+    assert authorization["expired_at"] is None
+    assert inspected["reservation_status"] == "RESERVED"
+    assert len(store.list_gateway_operation_events(operation["operation_id"])) == 1
+
+
+@pytest.mark.parametrize("corruption", ["missing", "identity"])
+def test_new_authorization_fails_closed_when_wallet_occupancy_is_inconsistent(
+    tmp_path, corruption
+):
+    store, policy_id = make_store(
+        tmp_path / f"nonce-occupancy-new-request-{corruption}.db"
+    )
+    first = submit(store, policy_id, "first-wallet-authorization")
+    connection = store._connect()
+    try:
+        if corruption == "missing":
+            connection.execute(
+                "DELETE FROM evm_nonce_occupancies WHERE operation_id = ?",
+                (first["operation_id"],),
+            )
+        else:
+            connection.execute(
+                """UPDATE evm_nonce_occupancies SET nonce = '2'
+                WHERE operation_id = ?""",
+                (first["operation_id"],),
+            )
+        connection.commit()
+    finally:
+        connection.close()
+
+    with pytest.raises(RuntimeError, match="nonce occupancy|nonce identity"):
+        submit(store, policy_id, "second-wallet-authorization")
+
+    connection = store._connect()
+    try:
+        assert connection.execute(
+            "SELECT COUNT(*) FROM gateway_operations"
+        ).fetchone()[0] == 1
+        assert connection.execute(
+            "SELECT COUNT(*) FROM daily_reservations"
+        ).fetchone()[0] == 1
+        assert connection.execute(
+            "SELECT COUNT(*) FROM evm_authorizations"
+        ).fetchone()[0] == 1
+    finally:
+        connection.close()
+
+
+def test_startup_does_not_silently_recreate_a_missing_existing_nonce_occupancy(tmp_path):
+    path = tmp_path / "nonce-occupancy-missing-on-restart.db"
+    store, policy_id = make_store(path)
+    operation = submit(store, policy_id, "existing-occupancy")
+    connection = store._connect()
+    try:
+        connection.execute(
+            "DELETE FROM evm_nonce_occupancies WHERE operation_id = ?",
+            (operation["operation_id"],),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    with pytest.raises(RuntimeError, match="missing its nonce occupancy"):
+        SQLitePolicyStore(path)
+
+    connection = sqlite3.connect(path)
+    try:
+        assert connection.execute(
+            "SELECT COUNT(*) FROM evm_nonce_occupancies"
+        ).fetchone()[0] == 0
+        assert connection.execute(
+            "SELECT COUNT(*) FROM evm_authorizations"
+        ).fetchone()[0] == 1
+    finally:
+        connection.close()
