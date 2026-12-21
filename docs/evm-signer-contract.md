@@ -407,7 +407,7 @@ A `BROADCAST` state alone never releases a reservation. A timeout, missing trans
 
 ### 7.5 Nonce uniqueness and conflicts
 
-The Gateway must enforce atomic uniqueness for outstanding nonce claims keyed by `(chain_id, sender, nonce)`. This is a durable database invariant, not merely an application-level check or in-process mutex. The first implementation should use a dedicated nonce-occupancy table with a database `UNIQUE(chain_id, sender, nonce)` constraint and a foreign key/reference to the authorization. Occupancy rows are created, updated, and released in the same SQLite write transaction as the corresponding authorization and reservation changes.
+The Gateway must enforce atomic uniqueness for outstanding nonce claims keyed by `(chain_id, sender, nonce)`. This is a durable database invariant, not merely an application-level check or in-process mutex. The implementation uses a dedicated nonce-occupancy table with one historical row per authorization and a database partial unique index on `(chain_id, sender, nonce)` for every status except `RELEASED`. This preserves released history while allowing a nonce to be authorized again only after a safe pre-Claim release. The table references the authorization, and occupancy rows are created, transitioned, and released in the same SQLite write transaction as the corresponding authorization and reservation changes. Store nonce values as canonical decimal strings rather than relying on SQLite's signed 64-bit integer range.
 
 The occupancy record must distinguish at least: reserved-before-claim, claimed/signing-possible, signed/broadcast, confirmed-consumed, and unresolved/reorged. A row remains unique while the nonce may still be used by the approved signed transaction or while the outcome is uncertain.
 
@@ -590,7 +590,7 @@ The recommended sequence is:
 
 1. **Review and accept this RFC.** The first-release architecture decisions are recorded in Section 16; do not implement until the remaining gates are reviewed.
 2. **Claim v1 storage and lifecycle — storage stage implemented in PR #91.** The migration, policy revision snapshot, atomic Claim primitive, idempotency rules, audit event, and Claim/revoke/expiry tests are in place. Authenticated IPC, permit audience validation, policy-change invalidation, and permit retrieval remain.
-3. **Authorization accounting.** Add reservation settlement/release rules, nonce uniqueness, and reconciliation without real keys.
+3. **Authorization accounting.** Gateway-side atomic nonce occupancy is implemented in PR #104. Remaining work: reservation settlement/release rules and reconciliation for externally consumed or replaced nonces, without real keys.
 4. **Signed permit envelope.** Define canonical encoding, key storage/rotation, and cross-language test vectors.
 5. **Mock Signer.** Verify permits and lifecycle behavior without wallet keys or real signing.
 6. **User-controlled Sepolia Signer.** Add wallet binding, nonce coordination, signing journal, and sender recovery.
@@ -616,7 +616,7 @@ Each stage should be a small, independently reviewed change. Do not implement a 
 - Define and test the exact IPC protocol and OS peer-credential checks for supported platforms.
 - Define permit key generation, OS secret-store adapters, rotation, and recovery behavior.
 - Define JCS/Ed25519 test vectors and strict parser behavior.
-- Add atomic wallet/nonce uniqueness in the Gateway store and define reconciliation for externally consumed or replaced nonces.
+- Gateway-side atomic wallet/nonce occupancy is implemented in PR #104: a partial unique index protects every non-released `(chain_id, sender, nonce)` claim, with atomic Claim/expiry/revocation transitions. Still define and implement reconciliation for externally consumed or replaced nonces, including verified chain-state evidence.
 - Implement reservation settlement from verified receipts, including reverted transactions and reorg handling; retain reservations for unresolved `UNKNOWN` outcomes.
 - Implement policy-change invalidation for outstanding unclaimed authorizations; Claim-time policy version/hash comparison is implemented, but policy updates and invalidation are not.
 - Define and verify permit audience binding to the authenticated Signer identity.

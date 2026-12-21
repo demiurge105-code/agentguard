@@ -1327,6 +1327,10 @@ def _create_evm_operation_for_storage(
         connection = store._connect()
         try:
             connection.execute(
+                "DELETE FROM evm_nonce_occupancies WHERE operation_id = ?",
+                (operation["operation_id"],),
+            )
+            connection.execute(
                 "DELETE FROM evm_authorizations WHERE operation_id = ?",
                 (operation["operation_id"],),
             )
