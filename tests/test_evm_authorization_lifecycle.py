@@ -51,10 +51,10 @@ def make_transaction(**overrides):
     return EVMTransaction(**values)
 
 
-def submit(store, policy_id, key="lifecycle", *, now=None):
+def submit(store, policy_id, key="lifecycle", *, now=None, nonce=1):
     return store.begin_evm_gateway_operation(
         policy_id,
-        make_transaction(),
+        make_transaction(nonce=nonce),
         AGENT_TOKEN,
         key,
         now=now or datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc),
@@ -444,6 +444,7 @@ def _downgrade_evm_authorizations_to_legacy_schema(path):
     connection = sqlite3.connect(path)
     try:
         connection.execute("PRAGMA foreign_keys = OFF")
+        connection.execute("DROP TABLE IF EXISTS evm_nonce_occupancies")
         connection.execute(
             """CREATE TABLE evm_authorizations_legacy (
                 operation_id TEXT PRIMARY KEY,
@@ -503,6 +504,15 @@ def test_legacy_authorization_migration_backfills_original_expiry_once(tmp_path)
     assert authorization["policy_version"] == 1
     assert len(authorization["policy_hash"]) == 64
     assert migrated_store.get_gateway_operation_by_id(operation_id)["reservation_status"] == "RESERVED"
+    occupancy = migrated_store._connect()
+    try:
+        row = occupancy.execute(
+            "SELECT chain_id, sender, nonce, status FROM evm_nonce_occupancies WHERE operation_id = ?",
+            (operation_id,),
+        ).fetchone()
+        assert tuple(row) == ("11155111", SENDER, "1", "RESERVED")
+    finally:
+        occupancy.close()
 
     # A restart must preserve the backfilled deadline rather than renew it.
     restarted_store = SQLitePolicyStore(path)
@@ -649,8 +659,8 @@ def test_claim_rejects_different_claim_or_signer_identity(
 
 def test_claim_id_cannot_be_reused_for_another_authorization(tmp_path):
     store, policy_id = make_store(tmp_path / "claim-id-global-unique.db")
-    first = submit(store, policy_id, "claim-one")
-    second = submit(store, policy_id, "claim-two")
+    first = submit(store, policy_id, "claim-one", nonce=1)
+    second = submit(store, policy_id, "claim-two", nonce=2)
     claim_id = str(uuid.uuid4())
 
     store.claim_evm_authorization(first["operation_id"], claim_id, "signer-a", now=CLAIM_NOW)
@@ -917,3 +927,133 @@ def test_claim_retry_does_not_return_claim_after_gas_caps_are_removed(tmp_path):
         operation["operation_id"], claim_id, "signer-a", now=CLAIM_NOW
     )
     assert retry == {"operation_id": operation["operation_id"], "status": "POLICY_STALE"}
+
+
+def test_nonce_occupancy_blocks_duplicate_and_releases_only_before_claim(tmp_path):
+    store, policy_id = make_store(tmp_path / "nonce-occupancy-revoke.db")
+    first = submit(store, policy_id, "nonce-first")
+    assert first is not None and first["allowed"] is True
+
+    duplicate = submit(store, policy_id, "nonce-duplicate")
+    assert duplicate is not None and duplicate["allowed"] is False
+    assert duplicate["reason_code"] == "nonce_already_reserved"
+    assert duplicate["reservation_status"] == "NOT_RESERVED"
+    assert store.get_evm_authorization(duplicate["operation_id"]) is None
+
+    store.revoke_evm_authorization(
+        first["operation_id"], "Owner cancelled before Claim.", now=CLAIM_NOW
+    )
+    released = store._connect()
+    try:
+        row = released.execute(
+            "SELECT status FROM evm_nonce_occupancies WHERE operation_id = ?",
+            (first["operation_id"],),
+        ).fetchone()
+        assert row["status"] == "RELEASED"
+    finally:
+        released.close()
+
+    retry = submit(store, policy_id, "nonce-after-release")
+    assert retry is not None and retry["allowed"] is True
+
+
+def test_claim_marks_nonce_occupied_and_blocks_a_second_authorization(tmp_path):
+    store, policy_id = make_store(tmp_path / "nonce-occupancy-claim.db")
+    first = submit(store, policy_id, "nonce-claim")
+    store.claim_evm_authorization(
+        first["operation_id"], str(uuid.uuid4()), "signer-a", now=CLAIM_NOW
+    )
+
+    connection = store._connect()
+    try:
+        row = connection.execute(
+            "SELECT status FROM evm_nonce_occupancies WHERE operation_id = ?",
+            (first["operation_id"],),
+        ).fetchone()
+        assert row["status"] == "CLAIMED"
+    finally:
+        connection.close()
+
+    duplicate = submit(store, policy_id, "nonce-after-claim")
+    assert duplicate is not None and duplicate["allowed"] is False
+    assert duplicate["reason_code"] == "nonce_already_reserved"
+
+
+def test_claim_audit_failure_rolls_back_nonce_occupancy_transition(tmp_path, monkeypatch):
+    store, policy_id = make_store(tmp_path / "nonce-occupancy-claim-rollback.db")
+    operation = submit(store, policy_id, "nonce-claim-rollback")
+
+    def fail_audit(*args, **kwargs):
+        raise RuntimeError("audit write failed")
+
+    monkeypatch.setattr(store, "_insert_gateway_event", fail_audit)
+    with pytest.raises(RuntimeError, match="audit write failed"):
+        store.claim_evm_authorization(
+            operation["operation_id"], str(uuid.uuid4()), "signer-a", now=CLAIM_NOW
+        )
+
+    authorization = store.get_evm_authorization(operation["operation_id"])
+    connection = store._connect()
+    try:
+        occupancy = connection.execute(
+            "SELECT status FROM evm_nonce_occupancies WHERE operation_id = ?",
+            (operation["operation_id"],),
+        ).fetchone()
+    finally:
+        connection.close()
+    assert authorization["claimed_at"] is None
+    assert occupancy["status"] == "RESERVED"
+
+
+def test_concurrent_nonce_submissions_allow_exactly_one_authorization(tmp_path):
+    path = tmp_path / "nonce-occupancy-concurrent.db"
+    store, policy_id = make_store(path)
+    stores = [store] + [SQLitePolicyStore(path) for _ in range(5)]
+
+    def submit_from(index):
+        return submit(stores[index % len(stores)], policy_id, f"nonce-race-{index}", nonce=77)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(submit_from, range(8)))
+
+    assert sum(result["allowed"] is True for result in results) == 1
+    assert sum(result["reason_code"] == "nonce_already_reserved" for result in results) == 7
+
+
+def test_nonce_migration_fails_closed_on_duplicate_outstanding_nonces(tmp_path):
+    path = tmp_path / "nonce-occupancy-duplicate-migration.db"
+    store, policy_id = make_store(path)
+    first = submit(store, policy_id, "migration-first", nonce=1)
+    second = submit(store, policy_id, "migration-second", nonce=2)
+    assert first["allowed"] is True and second["allowed"] is True
+
+    connection = sqlite3.connect(path)
+    try:
+        row = connection.execute(
+            "SELECT canonical_json FROM evm_authorizations WHERE operation_id = ?",
+            (second["operation_id"],),
+        ).fetchone()
+        canonical = row[0].replace('"nonce":2', '"nonce":1')
+        connection.execute(
+            "UPDATE evm_authorizations SET canonical_json = ? WHERE operation_id = ?",
+            (canonical, second["operation_id"]),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    _downgrade_evm_authorizations_to_legacy_schema(path)
+    with pytest.raises(RuntimeError, match="Duplicate outstanding EVM nonce"):
+        SQLitePolicyStore(path)
+
+    connection = sqlite3.connect(path)
+    try:
+        tables = {
+            row[0] for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            )
+        }
+        assert "evm_nonce_occupancies" not in tables
+        assert connection.execute("SELECT COUNT(*) FROM evm_authorizations").fetchone()[0] == 2
+    finally:
+        connection.close()
