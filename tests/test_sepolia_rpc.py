@@ -44,14 +44,18 @@ def patch_rpc_transport(monkeypatch, handler):
 class FakeProvider:
     def __init__(self, provider_id, *, chain_id=SEPOLIA_CHAIN_ID, height=100,
                  checkpoint_hash=HASH_A, timestamp=None, receipt=None,
-                 receipt_block_hash=None, fail=None):
+                 transaction=None, receipt_block_hash=None, fail=None):
         self.identity = ProviderIdentity(provider_id)
         self.chain_id = chain_id
         self.height = height
         self.checkpoint_hash = checkpoint_hash
         self.timestamp = int(datetime.now(timezone.utc).timestamp()) if timestamp is None else timestamp
         self.receipt = receipt
-        self.receipt_block_hash = receipt_block_hash or (receipt.block_hash if receipt else HASH_A)
+        self.transaction = transaction
+        self.receipt_block_hash = receipt_block_hash or (
+            receipt.block_hash if receipt else
+            transaction.block_hash if transaction and transaction.block_hash else HASH_A
+        )
         self.fail = fail
         self.calls = []
 
@@ -78,7 +82,7 @@ class FakeProvider:
 
     def get_transaction(self, tx_hash, timeout=None):
         self._check("transaction")
-        return None
+        return self.transaction
 
     def get_transaction_receipt(self, tx_hash, timeout=None):
         self._check("receipt")
@@ -425,3 +429,122 @@ def test_jsonrpc_adapter_does_not_follow_redirects(monkeypatch):
         provider.get_chain_id()
     assert error.value.code is RPCErrorCode.RPC_UNAVAILABLE
     assert attempts == ["https://rpc.example"]
+
+
+def _transaction(**changes):
+    from agentguard.chains.rpc import RPCTransaction
+
+    values = dict(
+        transaction_hash=TX_HASH,
+        block_number=90,
+        block_hash=HASH_A,
+        sender="0x" + "1" * 40,
+        recipient="0x" + "2" * 40,
+        nonce=7,
+        value=123,
+        transaction_type=2,
+        gas_limit=21000,
+        max_fee_per_gas=3_000_000_000,
+        max_priority_fee_per_gas=1_000_000_000,
+        data="0x",
+        access_list=(),
+    )
+    values.update(changes)
+    return RPCTransaction(**values)
+
+
+def test_transaction_verification_requires_matching_full_dual_provider_evidence():
+    transaction = _transaction()
+    a = FakeProvider("primary", transaction=transaction)
+    b = FakeProvider("secondary", transaction=transaction)
+    verifier = ChainStateVerifier(a, b, TEST_CONFIG)
+    state = verifier.verify_chain_state()
+    assert verifier.verify_transaction(TX_HASH, state) == transaction
+    assert "transaction" in a.calls and "transaction" in b.calls
+
+
+@pytest.mark.parametrize("field,value", [
+    ("sender", "0x" + "3" * 40),
+    ("recipient", "0x" + "4" * 40),
+    ("nonce", 8),
+    ("value", 124),
+    ("transaction_type", 0),
+    ("gas_limit", 22000),
+    ("max_fee_per_gas", 4_000_000_000),
+    ("max_priority_fee_per_gas", 1_100_000_000),
+    ("data", "0x1234"),
+])
+def test_transaction_verification_rejects_provider_field_disagreement(field, value):
+    a = FakeProvider("primary", transaction=_transaction())
+    b = FakeProvider("secondary", transaction=_transaction(**{field: value}))
+    verifier = ChainStateVerifier(a, b, TEST_CONFIG)
+    state = verifier.verify_chain_state()
+    with pytest.raises(RPCProviderError) as error:
+        verifier.verify_transaction(TX_HASH, state)
+    assert error.value.code is RPCErrorCode.RECEIPT_MISMATCH
+
+
+def test_transaction_verification_rejects_unmined_transaction():
+    transaction = _transaction(block_number=None, block_hash=None)
+    a = FakeProvider("primary", transaction=transaction)
+    b = FakeProvider("secondary", transaction=transaction)
+    verifier = ChainStateVerifier(a, b, TEST_CONFIG)
+    state = verifier.verify_chain_state()
+    with pytest.raises(RPCProviderError) as error:
+        verifier.verify_transaction(TX_HASH, state)
+    assert error.value.code is RPCErrorCode.RECEIPT_MISMATCH
+
+
+def test_jsonrpc_transaction_parser_requires_complete_supported_type2_fields(monkeypatch):
+    response = {
+        "jsonrpc": "2.0", "id": 1, "result": {
+            "hash": TX_HASH, "blockNumber": "0x5a", "blockHash": HASH_A,
+            "from": "0x" + "1" * 40, "to": "0x" + "2" * 40,
+            "nonce": "0x7", "value": "0x7b", "type": "0x2",
+            "gas": "0x5208", "maxFeePerGas": "0xb2d05e00",
+            "maxPriorityFeePerGas": "0x3b9aca00", "input": "0x",
+            "accessList": [],
+        }
+    }
+
+    def fake_urlopen(request, timeout):
+        return io.BytesIO(json.dumps(response).encode())
+
+    patch_rpc_transport(monkeypatch, fake_urlopen)
+    provider = JSONRPCProvider(JSONRPCConfig("primary", "https://rpc.example"))
+    parsed = provider.get_transaction(TX_HASH)
+    assert parsed is not None
+    assert parsed.gas_limit == 21000
+    assert parsed.max_fee_per_gas == 3_000_000_000
+    assert parsed.max_priority_fee_per_gas == 1_000_000_000
+    assert parsed.data == "0x"
+    assert parsed.access_list == ()
+
+
+@pytest.mark.parametrize("field,value", [
+    ("gas", "0x01"),
+    ("maxFeePerGas", "0x00"),
+    ("maxPriorityFeePerGas", "0x-1"),
+    ("input", "0x1234"),
+    ("accessList", [{"address": "0x" + "1" * 40, "storageKeys": []}]),
+])
+def test_jsonrpc_transaction_parser_rejects_unsupported_or_malformed_fields(monkeypatch, field, value):
+    result = {
+        "hash": TX_HASH, "blockNumber": "0x5a", "blockHash": HASH_A,
+        "from": "0x" + "1" * 40, "to": "0x" + "2" * 40,
+        "nonce": "0x7", "value": "0x7b", "type": "0x2",
+        "gas": "0x5208", "maxFeePerGas": "0xb2d05e00",
+        "maxPriorityFeePerGas": "0x3b9aca00", "input": "0x",
+        "accessList": [],
+    }
+    result[field] = value
+    response = {"jsonrpc": "2.0", "id": 1, "result": result}
+
+    def fake_urlopen(request, timeout):
+        return io.BytesIO(json.dumps(response).encode())
+
+    patch_rpc_transport(monkeypatch, fake_urlopen)
+    provider = JSONRPCProvider(JSONRPCConfig("primary", "https://rpc.example"))
+    with pytest.raises(RPCProviderError) as error:
+        provider.get_transaction(TX_HASH)
+    assert error.value.code is RPCErrorCode.INVALID_RPC_RESPONSE
