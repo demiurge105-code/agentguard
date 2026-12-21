@@ -203,13 +203,14 @@ class JSONRPCConfig:
             raise ValueError("provider_id must be a short non-secret identifier.")
         if (
             not isinstance(self.endpoint_url, str)
-            or any(ord(character) <= 32 or ord(character) == 127 for character in self.endpoint_url)
+            or any(ord(character) <= 32 or ord(character) == 127 or character == "\\" for character in self.endpoint_url)
         ):
             raise ValueError("endpoint_url must be a valid HTTPS endpoint.")
         try:
             parsed_endpoint = urlsplit(self.endpoint_url)
             hostname = parsed_endpoint.hostname
             parsed_endpoint.port  # Force validation of an explicitly supplied port.
+            has_userinfo = parsed_endpoint.username is not None or parsed_endpoint.password is not None
         except ValueError:
             raise ValueError("endpoint_url must be a valid HTTPS endpoint.") from None
         secure_https = parsed_endpoint.scheme == "https" and bool(hostname)
@@ -217,7 +218,7 @@ class JSONRPCConfig:
             parsed_endpoint.scheme == "http"
             and hostname in {"localhost", "127.0.0.1", "::1"}
         )
-        if not (secure_https or local_http) or parsed_endpoint.fragment:
+        if not (secure_https or local_http) or parsed_endpoint.fragment or has_userinfo:
             raise ValueError("endpoint_url must use HTTPS (HTTP is allowed only for loopback hosts).")
         if isinstance(self.request_timeout_seconds, bool) or not isinstance(self.request_timeout_seconds, (int, float)):
             raise ValueError("request_timeout_seconds must be numeric.")
@@ -227,12 +228,19 @@ class JSONRPCConfig:
             raise ValueError("retries must be 0 or 1.")
 
 
+class _RejectRedirects(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, request, file_pointer, code, message, headers, new_url):
+        # RPC endpoints must not silently redirect to a different host or transport.
+        return None
+
+
 class JSONRPCProvider:
     """Small stdlib JSON-RPC adapter; no provider SDK objects escape this class."""
 
     def __init__(self, config: JSONRPCConfig) -> None:
         self._config = config
         self.identity = ProviderIdentity(config.provider_id)
+        self._opener = urllib.request.build_opener(_RejectRedirects())
         self._id_lock = threading.Lock()
         self._request_id = 0
 
@@ -266,7 +274,7 @@ class JSONRPCProvider:
                 method="POST",
             )
             try:
-                with urllib.request.urlopen(request, timeout=attempt_timeout) as response:
+                with self._opener.open(request, timeout=attempt_timeout) as response:
                     raw = response.read(2_000_001)
                 if len(raw) > 2_000_000:
                     raise RPCProviderError(RPCErrorCode.INVALID_RPC_RESPONSE, self.identity.provider_id)
