@@ -1775,3 +1775,15 @@ async def test_evm_finality_reconciliation_requires_owner_auth_and_dual_provider
     assert denied.status_code == 401
     assert unavailable.status_code == 503
     assert "not configured" in unavailable.json()["detail"]
+
+
+def test_sepolia_finality_verifier_rejects_same_provider_endpoint(monkeypatch):
+    monkeypatch.setenv(
+        "AGENTGUARD_SEPOLIA_RPC_PRIMARY_URL", "https://rpc.example.test/v1/key"
+    )
+    monkeypatch.setenv(
+        "AGENTGUARD_SEPOLIA_RPC_SECONDARY_URL", "https://rpc.example.test/v1/key"
+    )
+
+    with pytest.raises(ValueError, match="distinct endpoint URLs"):
+        api_module._build_evm_finality_verifier_from_env()
