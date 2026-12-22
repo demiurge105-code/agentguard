@@ -12,7 +12,7 @@ This RFC defines a future boundary between the AgentGuard EVM Gateway and a sepa
 
 **AgentGuard must never receive, store, or manage a user's wallet private key.** The user controls the Signer and its wallet keys. AgentGuard evaluates policy and issues a narrowly scoped authorization for one immutable transaction. The Signer independently verifies that authorization and signs only the exact approved transaction. A separate Broadcaster submits signed bytes.
 
-This document is a design proposal. Authorization expiry, policy revision snapshots, and the internal storage-level Claim primitive are implemented. The authenticated Signer boundary, Claim IPC/API, permit format and signing, permit retrieval, and policy-change invalidation are not implemented.
+This document remains a design proposal. The repository now implements EVM proposal authorization, policy-revision snapshots, authorization expiry/revocation, atomic nonce occupancy, verified Sepolia settlement, immutable settlement/incident evidence, a durable finality watcher, and owner-operated chain-pause reconciliation. These are Gateway/storage capabilities; they do not constitute an authenticated Signer protocol. The authenticated Signer boundary, permit format/signature, permit retrieval, protected IPC, policy-change invalidation, wallet binding, signing, and broadcasting remain unimplemented.
 
 ## 2. Current implementation vs. proposed contract
 
@@ -22,8 +22,12 @@ This document is a design proposal. Authorization expiry, policy revision snapsh
 - The Gateway authenticates the agent token, applies the EVM Policy Engine, and atomically stores the operation, maximum-debit reservation, audit event, and allowed authorization binding.
 - The authorization binding stores the full canonical transaction snapshot, including `from_address`; the EIP-1559 signing digest itself does **not** include the sender.
 - The owner can revoke an active authorization. Revocation, reservation release, operation timestamp update, and audit event are committed in one SQLite write transaction.
-- The internal `SQLitePolicyStore.claim_evm_authorization()` storage primitive atomically records `claimed_at`, `claim_id`, and `claimed_by`, appends `EVM_AUTHORIZATION_CLAIMED`, and retains the reservation.
+- The internal `SQLitePolicyStore.claim_evm_authorization()` storage primitive atomically records `claimed_at`, `claim_id`, and `claimed_by`, appends `EVM_AUTHORIZATION_CLAIMED`, and retains the reservation. This is not an authenticated Signer claim endpoint and does not return a signed permit.
 - EVM authorizations persist the policy version/hash snapshot used at issuance; the storage-level Claim rejects a mismatched current policy revision.
+- A partial unique database index protects outstanding `(chain_id, sender, nonce)` occupancy claims; atomic nonce reservation/claim/expiry/revocation transitions are implemented.
+- `SQLitePolicyStore.settle_evm_authorization()` verifies the persisted transaction authorization against dual-provider Sepolia transaction/receipt/block/finality evidence and atomically records actual debit, reservation/nonce transitions, settlement evidence, and audit state. This is an internal storage/API primitive; there is no public settlement endpoint and no transaction broadcast.
+- The `evm_settlements`, `evm_chain_incidents`, and `evm_chain_pauses` records support immutable settlement/incident evidence and a durable chain pause.
+- `agentguard-finality-watcher` re-verifies accepted settlements using a durable cursor, lease, and fencing token. Owner-authenticated endpoints expose bounded incident state and perform explicit dual-provider reconciliation before removing a chain pause.
 - Operation inspection exposes `ACTIVE`, `CLAIMED`, `REVOKED`, `EXPIRED`, or `NOT_ISSUED` authorization status.
 - EVM operations are not placed in the generic execution queue.
 
@@ -34,12 +38,13 @@ This document is a design proposal. Authorization expiry, policy revision snapsh
 - A cryptographically signed permit or permit retrieval.
 - The complete authenticated Claim protocol that returns the exact stored permit.
 - Policy-change invalidation of outstanding authorizations.
-- Reservation settlement/release across the full authorization lifecycle.
+- A public/authenticated settlement adapter that connects a future Broadcaster/Chain Tracker lifecycle to the internal settlement primitive.
+- Full reconciliation of externally consumed/replaced nonces and signer-level `UNKNOWN` outcomes.
 - Signer-side durable idempotency and recovery journal.
-- Wallet ownership verification, live nonce checks, or signing.
-- Broadcasting, receipt tracking, or finality checks.
+- Wallet ownership verification, Signer identity/audience binding, live pending-nonce checks, or signing.
+- Broadcasting or a complete post-broadcast transaction lifecycle.
 
-The current `EVMAuthorizationBinding` is an application data model, not a signed permit and not a signer-ready capability. The authorization row persists `expires_at`, `expired_at`, `claimed_at`, `claim_id`, and `claimed_by`. The storage-level Claim primitive is implemented; the authenticated Signer Claim protocol, permit issuance/retrieval, and IPC adapter are not.
+The current `EVMAuthorizationBinding` is an application data model, not a signed permit and not a signer-ready capability. The authorization row persists `expires_at`, `expired_at`, `claimed_at`, `claim_id`, and `claimed_by`. The storage-level Claim primitive is implemented; authenticated Signer identity, audience validation, permit issuance/retrieval, and IPC/API adapter are not. The finality reconciliation endpoint verifies accepted settlement evidence and clears a chain pause; it is not a general-purpose reconciliation mechanism for signer or broadcaster `UNKNOWN` states.
 
 ## 3. Goals and non-goals
 
@@ -376,7 +381,7 @@ The storage-level Claim primitive now sets `claimed_at` atomically with `claim_i
 
 The Gateway reserves `maximum_debit_wei` when it creates an allowed authorization. A reservation is a policy-budget hold, not proof that the wallet has sufficient on-chain balance. Reservation accounting is separate from authorization lifecycle: changing an authorization state must not implicitly release funds unless this section explicitly permits it. Reservation-ledger changes, lifecycle changes, and their audit events must be committed atomically.
 
-**Implementation boundary:** this is a proposed future accounting model, not the current database behavior. Today `daily_reservations` stores one `amount`, `utc_day`, and `reservation_status` per policy/request; EVM rows currently hold the maximum debit as `RESERVED` and there is no settlement/reversal ledger, immutable `reservation_utc_day` field, or reorg freeze mechanism. Before Signer integration, add a durable ledger (or an equivalently auditable schema) that preserves the original reservation and appends idempotent reserve, settlement, release, and reversal entries. Treat the original reservation day as immutable. The ledger must be the defined source of truth for daily usage; do not overload the existing `amount` column with changing meanings or silently rewrite historical rows.
+**Current implementation boundary:** EVM accounting is separate from the legacy Decimal `daily_reservations` semantics. The EVM-specific `evm_settlements` table stores immutable accepted settlement evidence, including the original reservation day/maximum debit and the actual transfer value, actual gas fee, and actual debit. Settlement revalidates the persisted authorization and, in one SQLite write transaction, inserts settlement evidence, transitions the maximum-debit reservation out of outstanding-reserved accounting, marks nonce occupancy consumed, and appends the operation audit event. A reverted transaction records gas cost but no transferred value. Actual spend is attributed to the UTC day of canonical inclusion. EVM budget aggregation accounts for outstanding EVM reservations across UTC rollover and settled spend on the inclusion day; it does not reinterpret legacy Decimal rows. The chain incident and pause tables preserve post-finality incident state. These are implemented for the current Sepolia native-ETH Type 2 scope; they are not a general multi-chain ledger or a signer-level recovery journal. No automatic settlement reversal, reservation recreation, or nonce release occurs after a post-finality incident.
 
 **Budget-day rule:** settled actual spend is attributed to the UTC calendar day of the transaction's inclusion in a canonical block (`inclusion_utc_day`), not the day the authorization was created or the day finality was later established. Preserve `reservation_utc_day` as immutable provenance, but do not use it to assign the settled debit. While an authorization remains unresolved, its full `maximum_debit_wei` remains a live hold against the daily budget across UTC midnight. At each UTC rollover, transfer that hold from the previous day's reserved usage to the new day's reserved usage; never release it merely because the day changed. This prevents later-day spending from consuming budget that may still be needed by the pending transaction. Once canonical finality is established, remove the outstanding hold and book the verified actual debit to `inclusion_utc_day`. If finality arrives days after inclusion, the debit still belongs to the inclusion day, while the hold remains active through the intervening days until settlement. A reorganization before the configured finality condition is met leaves the full reservation in place and does not trigger a replacement transaction. A reorganization detected after accepted finality is a critical chain-level incident: pause settlement for the affected chain, preserve all still-outstanding affected reservations, freeze new authorizations on that chain, and require manual investigation. Do not automatically reverse a settled debit, recreate a reservation, release a hold, or resume settlement. Any ledger correction or reservation change must follow an explicit, authenticated, audited reconciliation decision after the incident is understood. The daily limit is a policy spending limit, not a wallet-balance or available-funds calculation.
 
@@ -443,7 +448,7 @@ A receipt that has reached the configured confirmation threshold may later be re
 - If a different canonical transaction consumes the nonce, or chain evidence remains ambiguous, transition `REORGED -> UNKNOWN` and follow Section 7.7. Reconcile the competing transaction's actual debit before releasing any hold.
 - Do not transition `REORGED` back to `ACTIVE`, `CLAIMED`, or `SIGNED`, and do not create a replacement signature automatically.
 
-The spending-freeze scope for a post-finality reorganization is the affected chain: pause settlement and block new AgentGuard authorizations on that chain until manual investigation is complete. Also retain wallet-wide nonce occupancy for the affected `chain_id + sender` and freeze the originating policy. These freeze records and checks must be durable and atomic with the incident event. The chain-wide pause may be lifted only by an explicit, authenticated, audited reconciliation workflow after canonical chain evidence, nonce occupancy, and reservation accounting have been reviewed and made consistent. Confirmation thresholds reduce reorg risk; they do not make reorganization impossible.
+The implemented Sepolia behavior is chain-wide: the finality watcher records an immutable incident and atomically creates a durable Sepolia pause; new EVM authorizations/claims and settlement paths fail closed while that pause is active. Existing accepted settlement evidence is preserved, and consumed nonce occupancy is not released. The owner reconciliation endpoint re-verifies every accepted settlement against both configured providers, records per-settlement evidence, and removes the pause atomically only if the settlement snapshot, active pause, and incident-ledger watermark remain unchanged. The current reconciliation snapshot digest covers settlement rows and their persisted authorization snapshots; it does **not** independently digest or reconcile nonce-occupancy and reservation rows, identify external transactions that consumed a wallet nonce, or create separate wallet-wide/policy freeze records. Those broader checks remain a gate before a real Signer/Broadcaster lifecycle is enabled. The shared admin bearer token maps to one `owner-api` principal and does not distinguish multiple human operators. Confirmation thresholds reduce reorg risk; they do not make reorganization impossible.
 
 ### 7.7 UNKNOWN and exceptional reconciliation
 
@@ -588,16 +593,17 @@ No automatic fallback may bypass the Gateway or policy checks. No generic worker
 
 The recommended sequence is:
 
-1. **Review and accept this RFC.** The first-release architecture decisions are recorded in Section 16; do not implement until the remaining gates are reviewed.
-2. **Claim v1 storage and lifecycle — storage stage implemented in PR #91.** The migration, policy revision snapshot, atomic Claim primitive, idempotency rules, audit event, and Claim/revoke/expiry tests are in place. Authenticated IPC, permit audience validation, policy-change invalidation, and permit retrieval remain.
-3. **Authorization accounting.** Gateway-side atomic nonce occupancy is implemented in PR #104. Remaining work: reservation settlement/release rules and reconciliation for externally consumed or replaced nonces, without real keys.
-4. **Signed permit envelope.** Define canonical encoding, key storage/rotation, and cross-language test vectors.
-5. **Mock Signer.** Verify permits and lifecycle behavior without wallet keys or real signing.
-6. **User-controlled Sepolia Signer.** Add wallet binding, nonce coordination, signing journal, and sender recovery.
-7. **Separate Broadcaster.** Submit only signed bytes and reconcile ambiguous outcomes.
-8. **Chain tracking.** Add receipt/confirmation handling only after the previous stages are reliable.
+1. **Review and accept this RFC.** Reconcile the current implementation inventory and resolve the remaining gates in Section 16 before any signing or IPC implementation.
+2. **Authorization storage and lifecycle — partially implemented.** PR #91 introduced expiry and the storage-level Claim primitive; PR #104 added atomic EVM nonce occupancy. The authenticated Signer Claim protocol, permit audience validation, and policy-change invalidation remain absent.
+3. **EVM settlement and finality — implemented for the current Sepolia scope.** PR #114 added atomic settlement from dual-provider verified receipts, immutable settlement evidence, exact integer debit accounting, and nonce consumption. PR #115 added the durable finality watcher, incident/pause handling, and owner-operated manual reconciliation. This does not provide a public settlement endpoint, signer-level `UNKNOWN` recovery, or external nonce reconciliation.
+4. **Close pre-Signer lifecycle gaps.** Define policy-change invalidation, external nonce-consumption/replacement reconciliation, and the additional nonce/reservation integrity checks required before a chain pause can be safely lifted in a Signer-enabled deployment.
+5. **Signed permit envelope.** Finalize JCS canonicalization, fixed-domain Ed25519 signing, OS-protected issuer-key storage/rotation/recovery, audience binding, and cross-language test vectors.
+6. **Mock Signer.** Verify permit parsing, audience/wallet binding, claim/revoke/expiry races, journal recovery, and failure behavior without wallet keys or real signing.
+7. **Authenticated local Signer boundary.** Implement platform-specific protected IPC and peer-identity checks, then an authenticated Claim adapter that returns only the exact persisted permit.
+8. **User-controlled Sepolia Signer.** Add wallet binding, pending-nonce checks, per-wallet serialization, independent durable signing journal, and conservative `UNKNOWN` handling.
+9. **Separate Broadcaster and chain lifecycle adapter.** Submit only exact signed bytes, reconcile ambiguous submission outcomes by transaction hash, and invoke the existing verified settlement primitive only after the required evidence is established.
 
-Each stage should be a small, independently reviewed change. Do not implement a real Signer before the RFC, lifecycle, and permit verification contract are accepted.
+Each stage should be a small, independently reviewed change. Do not implement a real Signer before the RFC, lifecycle, permit verification, and remaining reconciliation gates are accepted.
 
 ## 16. Open decisions before implementation
 
@@ -616,11 +622,11 @@ Each stage should be a small, independently reviewed change. Do not implement a 
 - Define and test the exact IPC protocol and OS peer-credential checks for supported platforms.
 - Define permit key generation, OS secret-store adapters, rotation, and recovery behavior.
 - Define JCS/Ed25519 test vectors and strict parser behavior.
-- Gateway-side atomic wallet/nonce occupancy is implemented in PR #104: a partial unique index protects every non-released `(chain_id, sender, nonce)` claim, with atomic Claim/expiry/revocation transitions. Still define and implement reconciliation for externally consumed or replaced nonces, including verified chain-state evidence.
-- Implement reservation settlement from verified receipts, including reverted transactions and reorg handling; retain reservations for unresolved `UNKNOWN` outcomes.
-- Implement policy-change invalidation for outstanding unclaimed authorizations; Claim-time policy version/hash comparison is implemented, but policy updates and invalidation are not.
+- Gateway-side atomic wallet/nonce occupancy is implemented in PR #104: a partial unique index protects every non-released `(chain_id, sender, nonce)` claim, with atomic Claim/expiry/revocation transitions. Reconciliation for externally consumed or replaced nonces remains unimplemented and must use verified chain-state evidence.
+- Atomic settlement from verified Sepolia receipts, reverted-transaction gas accounting, immutable settlement evidence, durable finality incidents, and owner-operated chain-pause reconciliation are implemented in PRs #114 and #115. The current reconciliation digest does not include nonce-occupancy or reservation rows; define and implement the additional integrity checks required before enabling a Signer/Broadcaster lifecycle.
+- Implement policy-change invalidation for outstanding unclaimed authorizations; Claim-time policy version/hash comparison is implemented, but policy update endpoints and invalidation are not.
 - Define and verify permit audience binding to the authenticated Signer identity.
 - Implement platform-specific IPC authentication (Unix peer credentials and Windows named-pipe security) before exposing Claim to a Signer.
 - Add an authenticated Claim adapter that returns the exact persisted signed permit after the storage transaction commits.
 
-These are implementation gates, not permission to make silent assumptions. The RFC remains **Proposed** until reviewed and accepted.
+These are implementation gates, not permission to make silent assumptions. The RFC remains **Proposed** until reviewed and accepted. The existing Sepolia finality reconciliation endpoint must not be described as solving the broader Signer/Broadcaster `UNKNOWN`, competing-nonce, or wallet-recovery problem.
