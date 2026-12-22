@@ -62,6 +62,11 @@ class EVMFinalityWatcher:
         A failed observation is advanced only after its incident evidence commits.
         Unexpected failures leave the cursor unchanged so the batch is retried.
         """
+        minimum_lease = self._verifier.overall_timeout_seconds + 5
+        if lease_seconds < minimum_lease:
+            raise ValueError(
+                "lease_seconds must exceed the verifier's complete per-settlement timeout budget."
+            )
         claim = self._store.claim_evm_finality_watch(
             worker_id, lease_seconds=lease_seconds, now=now
         )
@@ -94,6 +99,15 @@ class EVMFinalityWatcher:
                     now=now,
                 )
                 incident_ids.append(str(result["incident_id"]))
+                if not self._store.advance_evm_finality_watch(
+                    worker_id,
+                    fencing_token,
+                    last_rowid=None,
+                    scan_complete=False,
+                    lease_seconds=lease_seconds,
+                    now=now,
+                ):
+                    raise RuntimeError("EVM finality watcher lease was lost during a batch.")
                 continue
             try:
                 self._verifier.verify_persisted_settlement(
@@ -133,6 +147,16 @@ class EVMFinalityWatcher:
                     now=now,
                 )
                 incident_ids.append(str(result["incident_id"]))
+
+            if not self._store.advance_evm_finality_watch(
+                worker_id,
+                fencing_token,
+                last_rowid=None,
+                scan_complete=False,
+                lease_seconds=lease_seconds,
+                now=now,
+            ):
+                raise RuntimeError("EVM finality watcher lease was lost during a batch.")
 
         last_rowid = int(rows[-1]["settlement_rowid"]) if rows else None
         scan_complete = len(rows) < self._batch_size
