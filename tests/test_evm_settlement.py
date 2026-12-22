@@ -35,21 +35,22 @@ MAX_GAS_COST = MAX_FEE * GAS_LIMIT
 
 
 class FakeProvider:
-    def __init__(self, provider_id, transaction, receipt, *, timestamp=None, mismatch_block=False):
+    def __init__(self, provider_id, transaction, receipt, *, timestamp=None, mismatch_block=False, checkpoint_hash=CHECKPOINT_HASH):
         self.identity = ProviderIdentity(provider_id)
         self.transaction = transaction
         self.receipt = receipt
         self.timestamp = int(datetime.now(timezone.utc).timestamp()) - 5 if timestamp is None else timestamp
         self.mismatch_block = mismatch_block
+        self.checkpoint_hash = checkpoint_hash
 
     def get_chain_id(self, timeout=None):
         return 11155111
 
     def get_finalized_block(self, timeout=None):
-        return RPCBlock(100, CHECKPOINT_HASH, self.timestamp)
+        return RPCBlock(100, self.checkpoint_hash, self.timestamp)
 
     def get_block(self, number, timeout=None):
-        block_hash = CHECKPOINT_HASH if number == 100 else INCLUSION_HASH
+        block_hash = self.checkpoint_hash if number == 100 else INCLUSION_HASH
         if self.mismatch_block and number == self.receipt.block_number:
             block_hash = CHECKPOINT_HASH
         return RPCBlock(number, block_hash, self.timestamp)
@@ -109,7 +110,7 @@ def submit_and_claim(store, policy_id, *, nonce=7, key="settlement", now=None):
 
 
 def make_verifier(*, status=1, gas_used=21_000, gas_price=1_000_000_000,
-                  mismatch_block=False):
+                  mismatch_block=False, checkpoint_hash=CHECKPOINT_HASH):
     timestamp = int(datetime.now(timezone.utc).timestamp()) - 60
     transaction = RPCTransaction(
         transaction_hash=TX_HASH,
@@ -136,11 +137,11 @@ def make_verifier(*, status=1, gas_used=21_000, gas_price=1_000_000_000,
     )
     primary = FakeProvider(
         "primary", transaction, receipt, timestamp=timestamp,
-        mismatch_block=mismatch_block,
+        mismatch_block=mismatch_block, checkpoint_hash=checkpoint_hash,
     )
     secondary = FakeProvider(
         "secondary", transaction, receipt, timestamp=timestamp,
-        mismatch_block=mismatch_block,
+        mismatch_block=mismatch_block, checkpoint_hash=checkpoint_hash,
     )
     verifier = ChainStateVerifier(
         primary, secondary, VerifierConfig(max_provider_lag_blocks=32)
@@ -449,3 +450,30 @@ def test_finality_watcher_keeps_chain_unpaused_when_reverification_succeeds(tmp_
     finally:
         connection.close()
     assert pause_count == 0
+
+
+
+def test_finality_watcher_detects_change_to_previously_accepted_checkpoint(tmp_path):
+    store, policy_id = make_store(tmp_path / "watcher-checkpoint.db")
+    operation = submit_and_claim(store, policy_id, key="watcher-checkpoint")
+    store.settle_evm_authorization(
+        operation["operation_id"], TX_HASH, make_verifier()
+    )
+
+    changed_checkpoint_hash = "0x" + "d" * 64
+    result = EVMFinalityWatcher(
+        store, make_verifier(checkpoint_hash=changed_checkpoint_hash), batch_size=10
+    ).run_once()
+
+    assert result.checked_count == 1
+    assert len(result.incident_ids) == 1
+    connection = store._connect()
+    try:
+        incident = connection.execute(
+            "SELECT evidence_json FROM evm_chain_incidents"
+        ).fetchone()
+    finally:
+        connection.close()
+    evidence = json.loads(incident["evidence_json"])
+    observations = json.loads(evidence["provider_observations"])
+    assert {item["block_hash"] for item in observations} == {changed_checkpoint_hash}
