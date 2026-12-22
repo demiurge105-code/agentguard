@@ -813,6 +813,24 @@ def create_app(
                 status_code=503, detail="Gateway storage is temporarily unavailable."
             ) from error
 
+    @application.get("/gateway/evm/finality")
+    def get_evm_finality_control_state(
+        limit: int = 50,
+        offset: int = 0,
+        credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+    ) -> dict[str, object]:
+        """Expose bounded Sepolia incident and pause evidence to the owner."""
+        require_admin(credentials)
+        try:
+            return get_store().get_evm_finality_control_state(limit=limit, offset=offset)
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+        except sqlite3.Error as error:
+            raise HTTPException(
+                status_code=503,
+                detail="EVM finality state is temporarily unavailable.",
+            ) from error
+
     return application
 
 
