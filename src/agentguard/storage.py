@@ -2491,11 +2491,34 @@ class SQLitePolicyStore:
         connection = self._connect()
         try:
             authorization = connection.execute(
-                "SELECT * FROM evm_authorizations WHERE operation_id = ?",
+                """SELECT authorizations.*,
+                          operations.status AS operation_status,
+                          reservations.reservation_status,
+                          occupancies.status AS nonce_occupancy_status
+                FROM evm_authorizations AS authorizations
+                JOIN gateway_operations AS operations
+                  ON operations.operation_id = authorizations.operation_id
+                LEFT JOIN daily_reservations AS reservations
+                  ON reservations.policy_id = authorizations.policy_id
+                 AND reservations.request_id = 'gateway:' || authorizations.operation_id
+                LEFT JOIN evm_nonce_occupancies AS occupancies
+                  ON occupancies.operation_id = authorizations.operation_id
+                WHERE authorizations.operation_id = ?""",
                 (parsed_operation_id,),
             ).fetchone()
             if authorization is None:
                 return None
+            if (
+                authorization["claimed_at"] is None
+                or authorization["revoked_at"] is not None
+                or authorization["expired_at"] is not None
+                or authorization["operation_status"] != "APPROVED"
+                or authorization["reservation_status"] != "RESERVED"
+                or authorization["nonce_occupancy_status"] not in {
+                    "CLAIMED", "SIGNED", "BROADCAST", "UNKNOWN"
+                }
+            ):
+                raise RuntimeError("EVM authorization is not in a claimed, settleable state.")
             canonical_snapshot = authorization["canonical_json"]
             transaction = self._transaction_from_evm_authorization_snapshot(authorization)
         finally:
@@ -2624,6 +2647,12 @@ class SQLitePolicyStore:
                 )
                 if not same:
                     raise RuntimeError("Conflicting evidence exists for an already settled EVM authorization.")
+                if (
+                    row["reservation_status"] != "SETTLED"
+                    or row["nonce_occupancy_status"] != "CONSUMED"
+                    or row["operation_status"] != "APPROVED"
+                ):
+                    raise RuntimeError("Accepted settlement lifecycle state is inconsistent.")
                 connection.commit()
                 return {
                     "operation_id": parsed_operation_id,
@@ -2657,7 +2686,15 @@ class SQLitePolicyStore:
                 raise RuntimeError("EVM authorization, reservation, or nonce occupancy is not settleable.")
 
             try:
-                current_policy = self._policy(row)
+                current_policy = Policy(
+                    row["max_transaction"],
+                    row["daily_limit"],
+                    json.loads(row["allowed_recipients"]),
+                    chain_id=row["policy_chain_id"],
+                    max_gas_cost=(int(row["max_gas_cost"]) if row["max_gas_cost"] is not None else None),
+                    max_gas_limit=(int(row["max_gas_limit"]) if row["max_gas_limit"] is not None else None),
+                    max_fee_per_gas=(int(row["max_fee_per_gas"]) if row["max_fee_per_gas"] is not None else None),
+                )
             except (TypeError, ValueError, json.JSONDecodeError) as error:
                 raise RuntimeError("Current policy cannot be validated for EVM settlement.") from error
             current_fingerprint = policy_fingerprint(current_policy)
