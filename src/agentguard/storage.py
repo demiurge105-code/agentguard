@@ -1721,6 +1721,13 @@ class SQLitePolicyStore:
         ).encode("utf-8")
         return len(rows), hashlib.sha256(material).hexdigest()
 
+    @staticmethod
+    def _evm_finality_incident_watermark(connection: sqlite3.Connection) -> int:
+        row = connection.execute(
+            "SELECT COALESCE(MAX(rowid), 0) AS watermark FROM evm_chain_incidents WHERE chain_id = '11155111'"
+        ).fetchone()
+        return int(row["watermark"])
+
     def get_evm_finality_reconciliation_snapshot(
         self, limit: int = 100
     ) -> dict[str, object]:
@@ -1731,10 +1738,12 @@ class SQLitePolicyStore:
         try:
             connection.execute("BEGIN")
             settlement_count, snapshot_digest = self._evm_finality_snapshot_digest(connection)
+            incident_watermark = self._evm_finality_incident_watermark(connection)
             if settlement_count > limit:
                 return {
                     "settlement_count": settlement_count,
                     "snapshot_digest": snapshot_digest,
+                    "incident_watermark": incident_watermark,
                     "settlements": [],
                     "complete": False,
                 }
@@ -1779,6 +1788,7 @@ class SQLitePolicyStore:
             return {
                 "settlement_count": settlement_count,
                 "snapshot_digest": snapshot_digest,
+                "incident_watermark": incident_watermark,
                 "settlements": settlements,
                 "complete": True,
             }
@@ -1796,6 +1806,7 @@ class SQLitePolicyStore:
         settlement_id: str,
         expected_pause_incident_id: str,
         expected_snapshot_digest: str,
+        expected_incident_watermark: int,
         evidence: dict[str, str],
         actor_id: str = "owner-api",
         now: datetime | None = None,
@@ -1851,6 +1862,28 @@ class SQLitePolicyStore:
             _, current_digest = self._evm_finality_snapshot_digest(connection)
             if current_digest != expected_snapshot_digest:
                 raise RuntimeError("The persisted settlement snapshot changed during reconciliation.")
+            if (
+                type(expected_incident_watermark) is not int
+                or expected_incident_watermark < 0
+            ):
+                raise ValueError("expected_incident_watermark must be a non-negative integer.")
+            new_incidents = connection.execute(
+                """SELECT incident_type, evidence_json FROM evm_chain_incidents
+                WHERE chain_id = '11155111' AND rowid > ?""",
+                (expected_incident_watermark,),
+            ).fetchall()
+            for new_incident in new_incidents:
+                try:
+                    new_evidence = json.loads(new_incident["evidence_json"])
+                except (TypeError, ValueError):
+                    raise RuntimeError("A new malformed incident prevents reconciliation.")
+                if (
+                    new_incident["incident_type"] != "MANUAL_RECONCILIATION_SETTLEMENT_VERIFIED"
+                    or new_evidence.get("reconciliation_id") != reconciliation_id
+                    or new_evidence.get("pause_incident_id") != expected_pause_incident_id
+                    or new_evidence.get("snapshot_digest") != expected_snapshot_digest
+                ):
+                    raise RuntimeError("A new chain incident occurred during reconciliation.")
             settlement = connection.execute(
                 """SELECT operation_id FROM evm_settlements
                 WHERE settlement_id = ? AND chain_id = '11155111'""",
@@ -1896,6 +1929,7 @@ class SQLitePolicyStore:
         *,
         expected_pause_incident_id: str,
         expected_snapshot_digest: str,
+        expected_incident_watermark: int,
         reconciliation_id: str,
         verified_settlement_count: int,
         actor_id: str,
@@ -1951,6 +1985,25 @@ class SQLitePolicyStore:
                 or current_digest != expected_snapshot_digest
             ):
                 raise RuntimeError("The persisted settlement snapshot changed during reconciliation.")
+            if type(expected_incident_watermark) is not int or expected_incident_watermark < 0:
+                raise ValueError("expected_incident_watermark must be a non-negative integer.")
+            new_incidents = connection.execute(
+                """SELECT incident_type, evidence_json FROM evm_chain_incidents
+                WHERE chain_id = '11155111' AND rowid > ?""",
+                (expected_incident_watermark,),
+            ).fetchall()
+            for new_incident in new_incidents:
+                try:
+                    new_evidence = json.loads(new_incident["evidence_json"])
+                except (TypeError, ValueError):
+                    raise RuntimeError("A new malformed incident prevents reconciliation.")
+                if (
+                    new_incident["incident_type"] != "MANUAL_RECONCILIATION_SETTLEMENT_VERIFIED"
+                    or new_evidence.get("reconciliation_id") != reconciliation_id
+                    or new_evidence.get("pause_incident_id") != expected_pause_incident_id
+                    or new_evidence.get("snapshot_digest") != expected_snapshot_digest
+                ):
+                    raise RuntimeError("A new chain incident occurred during reconciliation.")
             settlement_ids = {
                 row["settlement_id"]
                 for row in connection.execute(
