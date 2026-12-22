@@ -677,6 +677,8 @@ def test_durable_finality_watcher_does_not_advance_cursor_after_unexpected_failu
     store.settle_evm_authorization(operation["operation_id"], TX_HASH, make_verifier())
 
     class BrokenVerifier:
+        overall_timeout_seconds = 10.0
+
         def verify_persisted_settlement(self, *args):
             raise RuntimeError("unexpected verifier failure")
 
