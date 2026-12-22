@@ -284,7 +284,7 @@ def initialise_evm_reorg_schema(connection: sqlite3.Connection) -> None:
                     resolution_id TEXT NOT NULL CHECK (length(resolution_id) > 0),
                     sender TEXT NOT NULL,
                     entry_kind TEXT NOT NULL CHECK (
-                        entry_kind IN ('SETTLEMENT_REVERSAL', 'REINCLUSION_DEBIT', 'EXTERNAL_NONCE_DEBIT')
+                        entry_kind IN ('SETTLEMENT_REVERSAL', 'REINCLUSION_DEBIT')
                     ),
                     direction TEXT NOT NULL CHECK (direction IN ('DEBIT', 'CREDIT')),
                     amount_wei TEXT NOT NULL CHECK (
@@ -312,14 +312,14 @@ def initialise_evm_reorg_schema(connection: sqlite3.Connection) -> None:
                         length(evidence_digest) = 64
                         AND evidence_digest NOT GLOB '*[^0-9a-f]*'
                     ),
-                    reverses_entry_id TEXT UNIQUE,
+                    reverses_revision_id TEXT UNIQUE,
                     idempotency_key TEXT NOT NULL UNIQUE CHECK (length(idempotency_key) > 0),
                     created_at TEXT NOT NULL,
                     FOREIGN KEY (policy_id) REFERENCES policies(policy_id),
                     FOREIGN KEY (settlement_id, revision_id)
                         REFERENCES evm_settlement_revisions(settlement_id, revision_id),
                     FOREIGN KEY (incident_id) REFERENCES evm_chain_incidents(incident_id),
-                    FOREIGN KEY (reverses_entry_id) REFERENCES evm_accounting_entries(entry_id),
+                    FOREIGN KEY (settlement_id, reverses_revision_id)\n                        REFERENCES evm_settlement_revisions(settlement_id, revision_id),
                     CHECK (
                         (entry_kind = 'SETTLEMENT_REVERSAL' AND direction = 'CREDIT'
                          AND reverses_entry_id IS NOT NULL)
@@ -334,16 +334,24 @@ def initialise_evm_reorg_schema(connection: sqlite3.Connection) -> None:
                 BEFORE INSERT ON evm_accounting_entries
                 WHEN NEW.entry_kind = 'SETTLEMENT_REVERSAL'
                   AND NOT EXISTS (
-                    SELECT 1 FROM evm_accounting_entries AS debit
-                    WHERE debit.entry_id = NEW.reverses_entry_id
-                      AND debit.direction = 'DEBIT'
-                      AND debit.settlement_id = NEW.settlement_id
-                      AND debit.policy_id = NEW.policy_id
-                      AND debit.amount_wei = NEW.amount_wei
-                      AND debit.budget_utc_day = NEW.budget_utc_day
+                    SELECT 1
+                    FROM evm_settlement_revisions AS previous
+                    JOIN evm_settlement_revisions AS current
+                      ON current.revision_id = NEW.revision_id
+                    WHERE previous.revision_id = NEW.reverses_revision_id
+                      AND previous.settlement_id = NEW.settlement_id
+                      AND current.settlement_id = NEW.settlement_id
+                      AND previous.revision_number = current.revision_number - 1
+                      AND previous.actual_debit_wei = NEW.amount_wei
+                      AND previous.inclusion_utc_day = NEW.budget_utc_day
+                      AND previous.tx_hash = NEW.tx_hash
+                      AND previous.receipt_block_number = NEW.block_number
+                      AND previous.receipt_block_hash = NEW.block_hash
+                      AND current.resolution_id = NEW.resolution_id
+                      AND current.incident_id = NEW.incident_id
                   )
                 BEGIN
-                    SELECT RAISE(ABORT, 'Settlement reversal must exactly reference an unreversed debit');
+                    SELECT RAISE(ABORT, 'Settlement reversal must exactly reference the preceding canonical revision');
                 END"""
             )
             connection.execute(
@@ -357,16 +365,14 @@ def initialise_evm_reorg_schema(connection: sqlite3.Connection) -> None:
                       AND resolution_type = 'SAME_TX_REINCLUDED'
                       AND resolution_id = NEW.resolution_id
                       AND incident_id = NEW.incident_id
+                      AND actual_debit_wei = NEW.amount_wei
+                      AND inclusion_utc_day = NEW.budget_utc_day
+                      AND tx_hash = NEW.tx_hash
+                      AND receipt_block_number = NEW.block_number
+                      AND receipt_block_hash = NEW.block_hash
                   )
                 BEGIN
-                    SELECT RAISE(ABORT, 'Re-inclusion debit must reference its accepted re-inclusion revision');
-                END"""
-            )
-            connection.execute(
-                """CREATE TRIGGER trg_evm_accounting_entries_no_update
-                BEFORE UPDATE ON evm_accounting_entries
-                BEGIN
-                    SELECT RAISE(ABORT, 'EVM accounting entries are append-only');
+                    SELECT RAISE(ABORT, 'Re-inclusion debit must exactly match its accepted evidence revision');
                 END"""
             )
             connection.execute(
@@ -421,7 +427,7 @@ def initialise_evm_reorg_schema(connection: sqlite3.Connection) -> None:
             "evm_accounting_entries": {
                 "entry_id", "policy_id", "settlement_id", "revision_id", "incident_id",
                 "entry_kind", "direction", "amount_wei", "budget_utc_day",
-                "evidence_digest", "reverses_entry_id", "idempotency_key",
+                "evidence_digest", "reverses_revision_id", "idempotency_key",
             },
         }
         for table, expected_columns in required.items():
