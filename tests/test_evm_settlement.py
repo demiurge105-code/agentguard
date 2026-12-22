@@ -703,3 +703,38 @@ def test_durable_finality_watcher_does_not_advance_cursor_after_unexpected_failu
     assert recovered is not None
     assert recovered.checked_count == 1
     assert recovered.has_more is True
+
+
+def test_finality_watch_and_reconciliation_do_not_skip_missing_authorization_rows(tmp_path):
+    store, policy_id = make_store(tmp_path / "missing-authorization.db")
+    operation = submit_and_claim(store, policy_id, key="missing-authorization")
+    store.settle_evm_authorization(operation["operation_id"], TX_HASH, make_verifier())
+
+    connection = store._connect()
+    try:
+        connection.execute("PRAGMA foreign_keys = OFF")
+        connection.execute(
+            "DELETE FROM evm_authorizations WHERE operation_id = ?",
+            (operation["operation_id"],),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    snapshot = store.get_evm_finality_reconciliation_snapshot()
+    assert snapshot["settlement_count"] == 1
+    assert snapshot["complete"] is True
+    assert snapshot["settlements"][0]["snapshot_error"] == "invalid_persisted_authorization"
+    assert snapshot["settlements"][0]["transaction"] is None
+
+    watched = EVMFinalityWatcher(
+        store, make_verifier(), batch_size=10
+    ).run_once()
+    assert watched.checked_count == 1
+    assert len(watched.incident_ids) == 1
+    state = store.get_evm_finality_control_state()
+    assert state["active_pause"] is not None
+    assert any(
+        incident["incident_type"] == "PERSISTED_EVIDENCE_INVALID"
+        for incident in state["incidents"]
+    )
