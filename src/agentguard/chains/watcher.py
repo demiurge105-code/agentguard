@@ -11,6 +11,9 @@ from agentguard.storage import SQLitePolicyStore
 
 
 class _SettlementVerifier(Protocol):
+    @property
+    def overall_timeout_seconds(self) -> float: ...
+
     def verify_persisted_settlement(
         self,
         tx_hash: str,
