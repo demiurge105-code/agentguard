@@ -637,3 +637,69 @@ def test_owner_api_can_resume_only_after_full_dual_provider_reconciliation(tmp_p
     assert resumed.json()["status"] == "RESUMED"
     assert resumed.json()["verified_settlement_count"] == 1
     assert store.get_evm_finality_control_state()["active_pause"] is None
+
+
+def test_durable_finality_watcher_persists_cursor_and_fences_concurrent_workers(tmp_path):
+    store, policy_id = make_store(tmp_path / "durable-watcher.db")
+    operation = submit_and_claim(store, policy_id, key="durable-watcher")
+    store.settle_evm_authorization(operation["operation_id"], TX_HASH, make_verifier())
+    watcher = EVMFinalityWatcher(store, make_verifier(), batch_size=1)
+    base = datetime.now(timezone.utc)
+
+    first = watcher.run_durable_once("watcher-a", lease_seconds=60, now=base)
+    blocked = watcher.run_durable_once(
+        "watcher-b", lease_seconds=60, now=base + timedelta(seconds=1)
+    )
+    resumed = watcher.run_durable_once(
+        "watcher-b", lease_seconds=60, now=base + timedelta(seconds=61)
+    )
+
+    assert first is not None and first.checked_count == 1
+    assert first.has_more is True
+    assert blocked is None
+    assert resumed is not None and resumed.checked_count == 0
+    assert resumed.has_more is False
+    connection = store._connect()
+    try:
+        state = connection.execute(
+            "SELECT * FROM evm_finality_watch_state WHERE chain_id = '11155111'"
+        ).fetchone()
+    finally:
+        connection.close()
+    assert state["cursor_rowid"] == 0
+    assert state["scan_watermark_rowid"] is None
+    assert state["lease_owner"] is None
+
+
+def test_durable_finality_watcher_does_not_advance_cursor_after_unexpected_failure(tmp_path):
+    store, policy_id = make_store(tmp_path / "durable-watcher-failure.db")
+    operation = submit_and_claim(store, policy_id, key="durable-watcher-failure")
+    store.settle_evm_authorization(operation["operation_id"], TX_HASH, make_verifier())
+
+    class BrokenVerifier:
+        def verify_persisted_settlement(self, *args):
+            raise RuntimeError("unexpected verifier failure")
+
+    watcher = EVMFinalityWatcher(store, make_verifier(), batch_size=1)
+    watcher._verifier = BrokenVerifier()
+    base = datetime.now(timezone.utc)
+    with pytest.raises(RuntimeError, match="unexpected verifier failure"):
+        watcher.run_durable_once("watcher-crashed", lease_seconds=60, now=base)
+
+    connection = store._connect()
+    try:
+        state = connection.execute(
+            "SELECT cursor_rowid, scan_watermark_rowid FROM evm_finality_watch_state "
+            "WHERE chain_id = '11155111'"
+        ).fetchone()
+    finally:
+        connection.close()
+    assert state["cursor_rowid"] == 0
+    assert state["scan_watermark_rowid"] == 1
+
+    recovered = watcher.run_durable_once(
+        "watcher-restarted", lease_seconds=60, now=base + timedelta(seconds=61)
+    )
+    assert recovered is not None
+    assert recovered.checked_count == 1
+    assert recovered.has_more is True
