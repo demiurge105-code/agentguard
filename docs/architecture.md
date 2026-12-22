@@ -179,13 +179,19 @@ Responses include the operation ID, operation status, execution-job status, allo
 
 The route is simulation-only. The separate `agentguard-worker` process invokes the print-only executor. `SUCCEEDED` means that simulation executor returned; it is not evidence of a blockchain transaction or real-world side effect. The legacy `/check-transaction` endpoint remains a separate evaluation/reservation path.
 
-## RPC and chain-state verification
+## EVM RPC evidence and settlement
 
-The future Ethereum Sepolia RPC verification boundary is specified in [docs/rpc-chain-state-verification.md](rpc-chain-state-verification.md). This is a design specification only; the current implementation does not connect to RPC providers, verify live chain state, or settle on-chain transactions.
+The read-only Sepolia JSON-RPC adapter and `ChainStateVerifier` are implemented in [agentguard.chains.rpc](../src/agentguard/chains/rpc.py). The verifier corroborates chain identity, finalized checkpoints, the complete supported Type 2 transaction, receipt, and canonical inclusion block across two configured providers. Provider agreement is corroboration, not cryptographic proof or Ethereum consensus.
+
+`SQLitePolicyStore.settle_evm_authorization(operation_id, tx_hash, verifier)` is an internal storage primitive; no public HTTP settlement endpoint is exposed. It reconstructs the transaction from the persisted authorization snapshot, performs RPC reads without holding a SQLite write lock, then re-reads the snapshot and validates policy, claim, reservation, nonce occupancy, and chain-pause state under `BEGIN IMMEDIATE`.
+
+On accepted finality it inserts append-only `evm_settlements` evidence, changes the original maximum-debit reservation to `SETTLED` without rewriting its amount or reservation day, changes nonce occupancy to `CONSUMED`, and appends the audit event in the same transaction. Actual fee is calculated with Python integers as `gas_used * effective_gas_price`; a reverted transaction records zero transferred value but still accounts for gas. Actual spend is attributed to the canonical inclusion UTC day. EVM settled holds are replaced by actual debit in EVM budget aggregation; generic Decimal reservation semantics remain unchanged.
+
+Canonical block disagreement creates append-only incident evidence and durably pauses Sepolia. New EVM authorizations and claims fail closed while paused. There is no automatic unpause, settlement reversal, reorg watcher, or operator reconciliation API; those control-plane responsibilities are tracked separately in Issue #111. Transient RPC errors and all unresolved evidence failures retain the full reservation and nonce occupancy.
 
 ## Security scope and limitations
 
-AgentGuard is not a wallet security system. It does not hold keys, sign transactions, submit transactions, or stop malicious code from bypassing the gateway or API. Agent tokens authenticate access to the policy-evaluation endpoint and in-process gateway; they are not proof of wallet ownership. The legacy /check-transaction endpoint remains separate from the gateway execution endpoint. Reservations are not reconciled with actual blockchain settlement. Do not use this system as the sole control protecting real funds.
+AgentGuard is not a wallet security system. It does not hold keys, sign transactions, or broadcast transactions, and it cannot stop malicious code from bypassing the gateway or API. Agent tokens authenticate access to the policy-evaluation endpoint and in-process gateway; they are not proof of wallet ownership. The generic Worker / ActionIntent simulation lifecycle remains separate from EVM authorization and settlement. The EVM settlement primitive is not exposed through a public endpoint and must not be treated as a production custody or wallet security control. Do not use this system as the sole control protecting real funds.
 
 ## Technology
 

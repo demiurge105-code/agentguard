@@ -12,6 +12,11 @@ from pathlib import Path
 
 from agentguard.chains import normalize_recipient
 from agentguard.chains.transactions import EVMTransaction
+from agentguard.chains.rpc import (
+    ChainStateVerifier,
+    RPCErrorCode,
+    RPCProviderError,
+)
 from agentguard.authorization import EVMAuthorizationBinding
 from agentguard.policy import (
     EXACT_ARITHMETIC_PRECISION,
@@ -1842,6 +1847,12 @@ class SQLitePolicyStore:
             if row is None:
                 connection.commit()
                 return None
+            if connection.execute(
+                "SELECT 1 FROM evm_chain_pauses WHERE chain_id = ?",
+                (row["chain_id"],),
+            ).fetchone() is not None:
+                connection.commit()
+                return {"operation_id": parsed_operation_id, "status": "CHAIN_PAUSED"}
 
             self._assert_evm_nonce_occupancy_consistent(
                 connection, parsed_operation_id
@@ -2323,6 +2334,485 @@ class SQLitePolicyStore:
             connection.close()
 
 
+
+    @staticmethod
+    def _transaction_from_evm_authorization_snapshot(
+        authorization: sqlite3.Row,
+    ) -> EVMTransaction:
+        """Rebuild the only transaction eligible for settlement from persisted bytes."""
+        try:
+            raw = authorization["canonical_json"]
+            if not isinstance(raw, str):
+                raise ValueError("canonical snapshot must be text")
+            canonical = json.loads(raw)
+            if (
+                not isinstance(canonical, dict)
+                or set(canonical) != {
+                    "decision", "operation_id", "policy_id", "transaction",
+                    "tx_digest", "version",
+                }
+                or canonical["version"] != 1
+                or canonical["operation_id"] != authorization["operation_id"]
+                or canonical["policy_id"] != authorization["policy_id"]
+                or type(canonical["version"]) is not int
+                or not isinstance(canonical["decision"], dict)
+                or set(canonical["decision"]) != {"allowed", "reason_code", "reason"}
+                or canonical["decision"].get("allowed") is not True
+                or canonical["decision"].get("reason_code") != "allowed"
+                or not isinstance(canonical["decision"].get("reason"), str)
+                or not isinstance(canonical["transaction"], dict)
+            ):
+                raise ValueError("canonical authorization envelope is invalid")
+            if json.dumps(
+                canonical, ensure_ascii=True, separators=(",", ":"), sort_keys=True
+            ) != raw:
+                raise ValueError("canonical authorization JSON is not canonical")
+            snapshot = canonical["transaction"]
+            if set(snapshot) != {
+                "access_list", "chain_id", "data", "from_address", "gas_limit",
+                "max_fee_per_gas", "max_priority_fee_per_gas", "nonce", "to", "value",
+            } or snapshot["access_list"] != []:
+                raise ValueError("canonical transaction shape is unsupported")
+            transaction = EVMTransaction(
+                from_address=snapshot["from_address"],
+                to=snapshot["to"],
+                nonce=snapshot["nonce"],
+                max_priority_fee_per_gas=snapshot["max_priority_fee_per_gas"],
+                max_fee_per_gas=snapshot["max_fee_per_gas"],
+                gas_limit=snapshot["gas_limit"],
+                value=snapshot["value"],
+                chain_id=snapshot["chain_id"],
+                data=snapshot["data"],
+                access_list=(),
+            )
+            if (
+                authorization["version"] != 1
+                or authorization["chain_id"] != str(transaction.chain_id)
+                or authorization["sender"] != transaction.from_address
+                or authorization["recipient"] != transaction.to
+                or authorization["tx_digest"] != transaction.tx_digest
+                or canonical["tx_digest"] != transaction.tx_digest
+                or authorization["value_wei"] != str(transaction.value)
+                or authorization["maximum_gas_cost_wei"] != str(transaction.maximum_gas_cost)
+                or authorization["maximum_debit_wei"] != str(transaction.maximum_debit)
+            ):
+                raise ValueError("authorization columns do not match canonical transaction")
+            return transaction
+        except (KeyError, TypeError, ValueError, json.JSONDecodeError) as error:
+            raise RuntimeError(
+                "Persisted EVM authorization snapshot is invalid; settlement refused."
+            ) from error
+
+    def _pause_evm_chain_for_verification_failure(
+        self,
+        operation_id: str,
+        tx_hash: str,
+        error: RPCProviderError,
+        timestamp: str,
+    ) -> None:
+        """Durably pause Sepolia on a canonical block/finality disagreement."""
+        connection = self._connect()
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            paused = connection.execute(
+                "SELECT incident_id FROM evm_chain_pauses WHERE chain_id = '11155111'"
+            ).fetchone()
+            if paused is None:
+                incident_id = str(uuid.uuid4())
+                evidence = json.dumps(
+                    {
+                        "error_code": error.code.value,
+                        "operation_id": operation_id,
+                        "provider_id": error.provider_id,
+                        "transaction_hash": tx_hash.lower(),
+                    },
+                    ensure_ascii=True,
+                    separators=(",", ":"),
+                    sort_keys=True,
+                )
+                connection.execute(
+                    """INSERT INTO evm_chain_incidents (
+                        incident_id, chain_id, settlement_id, incident_type,
+                        evidence_json, detected_at, created_at
+                    ) VALUES (?, '11155111', NULL, 'CANONICAL_BLOCK_MISMATCH', ?, ?, ?)""",
+                    (incident_id, evidence, timestamp, timestamp),
+                )
+                connection.execute(
+                    """INSERT INTO evm_chain_pauses
+                    (chain_id, incident_id, pause_reason, paused_at)
+                    VALUES ('11155111', ?, ?, ?)""",
+                    (incident_id, error.code.value, timestamp),
+                )
+                operation = connection.execute(
+                    "SELECT status FROM gateway_operations WHERE operation_id = ?",
+                    (operation_id,),
+                ).fetchone()
+                if operation is not None:
+                    self._insert_gateway_event(
+                        connection, operation_id, operation["status"], operation["status"],
+                        "EVM_CHAIN_PAUSED", "system", "evm-settlement-verifier",
+                        "Sepolia settlement paused after a canonical block disagreement.",
+                        timestamp,
+                    )
+            connection.commit()
+        except Exception:
+            if connection.in_transaction:
+                connection.rollback()
+            raise
+        finally:
+            connection.close()
+
+    def settle_evm_authorization(
+        self,
+        operation_id: str,
+        tx_hash: str,
+        verifier: ChainStateVerifier,
+        now: datetime | None = None,
+    ) -> dict[str, object] | None:
+        """Atomically replace one claimed EVM max-debit hold with finalized actual spend.
+
+        Network reads happen outside the SQLite write transaction. The immutable
+        authorization snapshot is loaded before verification and compared again
+        under BEGIN IMMEDIATE before any local state transition.
+        """
+        if not isinstance(operation_id, str):
+            raise ValueError("operation_id must be a UUID string.")
+        try:
+            parsed_operation_id = str(uuid.UUID(operation_id))
+        except (ValueError, TypeError, AttributeError) as error:
+            raise ValueError("operation_id must be a valid UUID.") from error
+        if operation_id != parsed_operation_id:
+            raise ValueError("operation_id must use canonical lowercase UUID format.")
+        if not isinstance(verifier, ChainStateVerifier):
+            raise ValueError("verifier must be a configured ChainStateVerifier.")
+        if now is not None and (
+            not isinstance(now, datetime) or now.tzinfo is None or now.utcoffset() is None
+        ):
+            raise ValueError("now must be a timezone-aware datetime.")
+
+        # Snapshot read only; never hold a SQLite write lock during RPC calls.
+        connection = self._connect()
+        try:
+            authorization = connection.execute(
+                """SELECT authorizations.*,
+                          operations.status AS operation_status,
+                          reservations.reservation_status,
+                          occupancies.status AS nonce_occupancy_status,
+                          settlements.settlement_id AS existing_settlement_id
+                FROM evm_authorizations AS authorizations
+                JOIN gateway_operations AS operations
+                  ON operations.operation_id = authorizations.operation_id
+                LEFT JOIN daily_reservations AS reservations
+                  ON reservations.policy_id = authorizations.policy_id
+                 AND reservations.request_id = 'gateway:' || authorizations.operation_id
+                LEFT JOIN evm_nonce_occupancies AS occupancies
+                  ON occupancies.operation_id = authorizations.operation_id
+                LEFT JOIN evm_settlements AS settlements
+                  ON settlements.operation_id = authorizations.operation_id
+                WHERE authorizations.operation_id = ?""",
+                (parsed_operation_id,),
+            ).fetchone()
+            if authorization is None:
+                return None
+            already_settled = authorization["existing_settlement_id"] is not None
+            expected_reservation_state = "SETTLED" if already_settled else "RESERVED"
+            expected_occupancy_states = {"CONSUMED"} if already_settled else {
+                "CLAIMED", "SIGNED", "BROADCAST", "UNKNOWN"
+            }
+            if (
+                authorization["claimed_at"] is None
+                or authorization["revoked_at"] is not None
+                or authorization["expired_at"] is not None
+                or authorization["operation_status"] != "APPROVED"
+                or authorization["reservation_status"] != expected_reservation_state
+                or authorization["nonce_occupancy_status"] not in expected_occupancy_states
+            ):
+                raise RuntimeError("EVM authorization is not in a claimed, settleable state.")
+            canonical_snapshot = authorization["canonical_json"]
+            transaction = self._transaction_from_evm_authorization_snapshot(authorization)
+        finally:
+            connection.close()
+
+        try:
+            evidence = verifier.verify_settlement_evidence(tx_hash, transaction)
+        except RPCProviderError as error:
+            if error.code is RPCErrorCode.BLOCK_HASH_MISMATCH:
+                timestamp = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat()
+                self._pause_evm_chain_for_verification_failure(
+                    parsed_operation_id, tx_hash, error, timestamp
+                )
+            raise
+
+        receipt = evidence.receipt
+        gas_used = receipt.gas_used
+        effective_gas_price = receipt.effective_gas_price
+        if gas_used <= 0 or gas_used > transaction.gas_limit:
+            raise ValueError("Verified gas_used is outside the authorized gas limit.")
+        if effective_gas_price > transaction.max_fee_per_gas:
+            raise ValueError("Verified effective gas price exceeds the authorized fee cap.")
+        actual_fee_wei = gas_used * effective_gas_price
+        if actual_fee_wei > transaction.maximum_gas_cost:
+            raise ValueError("Verified gas fee exceeds the authorized maximum gas cost.")
+        # A reverted EVM transaction transfers no value, but still pays gas.
+        actual_value_wei = transaction.value if receipt.status == 1 else 0
+        actual_debit_wei = actual_value_wei + actual_fee_wei
+        if actual_debit_wei > transaction.maximum_debit:
+            raise ValueError("Verified actual debit exceeds the reserved maximum debit.")
+
+        accepted_at = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat()
+        evidence_json = json.dumps(
+            {
+                "chain_id": evidence.chain_state.chain_id,
+                "checkpoint_hash": evidence.chain_state.checkpoint_hash,
+                "checkpoint_number": evidence.chain_state.checkpoint_number,
+                "finalized_heights": list(evidence.chain_state.finalized_heights),
+                "inclusion_block": {
+                    "hash": evidence.inclusion_block.block_hash,
+                    "number": evidence.inclusion_block.number,
+                    "timestamp": evidence.inclusion_block.timestamp,
+                },
+                "provider_ids": list(evidence.chain_state.provider_ids),
+                "receipt": {
+                    "block_hash": receipt.block_hash,
+                    "block_number": receipt.block_number,
+                    "effective_gas_price": effective_gas_price,
+                    "gas_used": gas_used,
+                    "status": receipt.status,
+                    "transaction_hash": receipt.transaction_hash,
+                },
+                "transaction": {
+                    "access_list": [],
+                    "chain_id": transaction.chain_id,
+                    "data": transaction.data,
+                    "from_address": transaction.from_address,
+                    "gas_limit": transaction.gas_limit,
+                    "max_fee_per_gas": transaction.max_fee_per_gas,
+                    "max_priority_fee_per_gas": transaction.max_priority_fee_per_gas,
+                    "nonce": transaction.nonce,
+                    "to": transaction.to,
+                    "value": transaction.value,
+                },
+                "verifier_version": evidence.chain_state.verifier_version,
+            },
+            ensure_ascii=True,
+            separators=(",", ":"),
+            sort_keys=True,
+        )
+
+        connection = self._connect()
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                """SELECT authorizations.*, operations.status AS operation_status,
+                          reservations.utc_day AS reservation_utc_day,
+                          reservations.amount AS reservation_amount,
+                          reservations.recipient AS reservation_recipient,
+                          reservations.reservation_status,
+                          occupancies.chain_id AS occupancy_chain_id,
+                          occupancies.sender AS occupancy_sender,
+                          occupancies.nonce AS occupancy_nonce,
+                          occupancies.status AS nonce_occupancy_status,
+                          policies.max_transaction, policies.daily_limit,
+                          policies.allowed_recipients, policies.chain_id AS policy_chain_id,
+                          policies.max_gas_cost, policies.max_gas_limit,
+                          policies.max_fee_per_gas,
+                          policies.policy_version AS current_policy_version,
+                          policies.policy_hash AS current_policy_hash
+                FROM evm_authorizations AS authorizations
+                JOIN gateway_operations AS operations
+                  ON operations.operation_id = authorizations.operation_id
+                JOIN policies ON policies.policy_id = authorizations.policy_id
+                LEFT JOIN daily_reservations AS reservations
+                  ON reservations.policy_id = authorizations.policy_id
+                 AND reservations.request_id = 'gateway:' || authorizations.operation_id
+                LEFT JOIN evm_nonce_occupancies AS occupancies
+                  ON occupancies.operation_id = authorizations.operation_id
+                WHERE authorizations.operation_id = ?""",
+                (parsed_operation_id,),
+            ).fetchone()
+            if row is None:
+                connection.commit()
+                return None
+            if row["canonical_json"] != canonical_snapshot:
+                raise RuntimeError("EVM authorization snapshot changed during evidence verification.")
+
+            existing = connection.execute(
+                "SELECT * FROM evm_settlements WHERE operation_id = ?",
+                (parsed_operation_id,),
+            ).fetchone()
+            if existing is not None:
+                same = (
+                    existing["tx_hash"] == evidence.transaction.transaction_hash
+                    and existing["tx_digest"] == transaction.tx_digest
+                    and existing["receipt_block_number"] == str(receipt.block_number)
+                    and existing["receipt_block_hash"] == receipt.block_hash
+                    and existing["receipt_status"] == receipt.status
+                    and existing["gas_used"] == str(gas_used)
+                    and existing["effective_gas_price_wei"] == str(effective_gas_price)
+                    and existing["inclusion_utc_day"] == evidence.inclusion_utc_day
+                    and existing["value_wei"] == str(actual_value_wei)
+                    and existing["gas_fee_wei"] == str(actual_fee_wei)
+                    and existing["actual_debit_wei"] == str(actual_debit_wei)
+                )
+                if not same:
+                    raise RuntimeError("Conflicting evidence exists for an already settled EVM authorization.")
+                if (
+                    row["reservation_status"] != "SETTLED"
+                    or row["nonce_occupancy_status"] != "CONSUMED"
+                    or row["operation_status"] != "APPROVED"
+                ):
+                    raise RuntimeError("Accepted settlement lifecycle state is inconsistent.")
+                connection.commit()
+                return {
+                    "operation_id": parsed_operation_id,
+                    "settlement_id": existing["settlement_id"],
+                    "tx_hash": existing["tx_hash"],
+                    "actual_debit_wei": existing["actual_debit_wei"],
+                    "already_settled": True,
+                }
+
+            if connection.execute(
+                "SELECT 1 FROM evm_chain_pauses WHERE chain_id = '11155111'"
+            ).fetchone() is not None:
+                raise RuntimeError("Sepolia settlement is paused; manual reconciliation is required.")
+
+            self._assert_evm_nonce_occupancy_consistent(connection, parsed_operation_id)
+            if (
+                row["claimed_at"] is None
+                or row["revoked_at"] is not None
+                or row["expired_at"] is not None
+                or row["operation_status"] != "APPROVED"
+                or row["reservation_status"] != "RESERVED"
+                or row["reservation_amount"] != str(transaction.maximum_debit)
+                or row["reservation_recipient"] != transaction.to
+                or row["nonce_occupancy_status"] not in {
+                    "CLAIMED", "SIGNED", "BROADCAST", "UNKNOWN"
+                }
+                or row["occupancy_chain_id"] != str(transaction.chain_id)
+                or row["occupancy_sender"] != transaction.from_address
+                or row["occupancy_nonce"] != str(transaction.nonce)
+            ):
+                raise RuntimeError("EVM authorization, reservation, or nonce occupancy is not settleable.")
+
+            try:
+                current_policy = Policy(
+                    row["max_transaction"],
+                    row["daily_limit"],
+                    json.loads(row["allowed_recipients"]),
+                    chain_id=row["policy_chain_id"],
+                    max_gas_cost=(int(row["max_gas_cost"]) if row["max_gas_cost"] is not None else None),
+                    max_gas_limit=(int(row["max_gas_limit"]) if row["max_gas_limit"] is not None else None),
+                    max_fee_per_gas=(int(row["max_fee_per_gas"]) if row["max_fee_per_gas"] is not None else None),
+                )
+            except (TypeError, ValueError, json.JSONDecodeError) as error:
+                raise RuntimeError("Current policy cannot be validated for EVM settlement.") from error
+            current_fingerprint = policy_fingerprint(current_policy)
+            if (
+                current_policy.chain_id != transaction.chain_ref
+                or row["policy_version"] != row["current_policy_version"]
+                or not isinstance(row["policy_hash"], str)
+                or not isinstance(row["current_policy_hash"], str)
+                or not hmac.compare_digest(row["policy_hash"], row["current_policy_hash"])
+                or not hmac.compare_digest(row["current_policy_hash"], current_fingerprint)
+            ):
+                raise RuntimeError("EVM policy changed after authorization; settlement refused.")
+
+            if (
+                row["chain_id"] != str(transaction.chain_id)
+                or row["sender"] != transaction.from_address
+                or row["recipient"] != transaction.to
+                or row["tx_digest"] != transaction.tx_digest
+                or row["value_wei"] != str(transaction.value)
+                or row["maximum_gas_cost_wei"] != str(transaction.maximum_gas_cost)
+                or row["maximum_debit_wei"] != str(transaction.maximum_debit)
+                or evidence.transaction.transaction_hash != receipt.transaction_hash
+                or evidence.transaction.sender != transaction.from_address
+                or evidence.transaction.recipient != transaction.to
+                or evidence.transaction.nonce != transaction.nonce
+                or evidence.transaction.value != transaction.value
+                or evidence.transaction.transaction_type != 2
+                or evidence.transaction.gas_limit != transaction.gas_limit
+                or evidence.transaction.max_fee_per_gas != transaction.max_fee_per_gas
+                or evidence.transaction.max_priority_fee_per_gas != transaction.max_priority_fee_per_gas
+                or evidence.transaction.data != "0x"
+                or evidence.transaction.access_list != ()
+                or evidence.chain_state.chain_id != 11155111
+                or receipt.block_number != evidence.inclusion_block.number
+                or receipt.block_hash != evidence.inclusion_block.block_hash
+                or receipt.block_number > evidence.chain_state.checkpoint_number
+            ):
+                raise RuntimeError("Verified settlement evidence does not match the persisted EVM authorization.")
+
+            settlement_id = str(uuid.uuid4())
+            connection.execute(
+                """INSERT INTO evm_settlements (
+                    settlement_id, operation_id, chain_id, sender, nonce, tx_hash,
+                    tx_digest, reservation_utc_day, inclusion_utc_day,
+                    maximum_debit_wei, value_wei, gas_fee_wei, actual_debit_wei,
+                    receipt_status, gas_used, effective_gas_price_wei,
+                    receipt_block_number, receipt_block_hash,
+                    accepted_checkpoint_number, accepted_checkpoint_hash,
+                    primary_provider_id, secondary_provider_id, verifier_version,
+                    spec_version, evidence_json, accepted_at, created_at
+                ) VALUES (?, ?, '11155111', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)""",
+                (
+                    settlement_id, parsed_operation_id, transaction.from_address,
+                    str(transaction.nonce), evidence.transaction.transaction_hash,
+                    transaction.tx_digest, row["reservation_utc_day"],
+                    evidence.inclusion_utc_day, str(transaction.maximum_debit),
+                    str(actual_value_wei), str(actual_fee_wei), str(actual_debit_wei),
+                    receipt.status, str(gas_used), str(effective_gas_price),
+                    str(receipt.block_number), receipt.block_hash,
+                    str(evidence.chain_state.checkpoint_number),
+                    evidence.chain_state.checkpoint_hash,
+                    evidence.chain_state.provider_ids[0],
+                    evidence.chain_state.provider_ids[1],
+                    evidence.chain_state.verifier_version, evidence_json,
+                    accepted_at, accepted_at,
+                ),
+            )
+            reservation_update = connection.execute(
+                """UPDATE daily_reservations SET reservation_status = 'SETTLED'
+                WHERE policy_id = ? AND request_id = ? AND reservation_status = 'RESERVED'""",
+                (row["policy_id"], f"gateway:{parsed_operation_id}"),
+            )
+            if reservation_update.rowcount != 1:
+                raise RuntimeError("EVM maximum-debit reservation changed during settlement.")
+            nonce_update = connection.execute(
+                """UPDATE evm_nonce_occupancies SET status = 'CONSUMED', updated_at = ?
+                WHERE operation_id = ? AND status IN ('CLAIMED', 'SIGNED', 'BROADCAST', 'UNKNOWN')""",
+                (accepted_at, parsed_operation_id),
+            )
+            if nonce_update.rowcount != 1:
+                raise RuntimeError("EVM nonce occupancy changed during settlement.")
+            operation_update = connection.execute(
+                """UPDATE gateway_operations SET updated_at = ?
+                WHERE operation_id = ? AND status = 'APPROVED'""",
+                (accepted_at, parsed_operation_id),
+            )
+            if operation_update.rowcount != 1:
+                raise RuntimeError("EVM operation changed during settlement.")
+            self._insert_gateway_event(
+                connection, parsed_operation_id, "APPROVED", "APPROVED",
+                "EVM_SETTLEMENT_ACCEPTED", "system", "evm-settlement-verifier",
+                f"Accepted finalized Sepolia settlement {settlement_id}.",
+                accepted_at,
+            )
+            connection.commit()
+            return {
+                "operation_id": parsed_operation_id,
+                "settlement_id": settlement_id,
+                "tx_hash": evidence.transaction.transaction_hash,
+                "actual_debit_wei": str(actual_debit_wei),
+                "already_settled": False,
+            }
+        except Exception:
+            if connection.in_transaction:
+                connection.rollback()
+            raise
+        finally:
+            connection.close()
+
     def begin_evm_gateway_operation(
         self,
         policy_id: str,
@@ -2464,67 +2954,109 @@ class SQLitePolicyStore:
                     "EVM policy is missing required gas caps; create a new policy with all three gas limits."
                 )
 
-            usage = connection.execute(
-                """SELECT reservations.amount, reservations.request_id
-                FROM daily_reservations AS reservations
-                WHERE reservations.policy_id = ?
-                  AND reservations.allowed = 1
-                  AND (
-                    reservations.reservation_status = 'RESERVED'
-                    OR (
-                        reservations.reservation_status = 'SETTLED'
-                        AND reservations.utc_day = ?
-                    )
-                  )""",
-                (parsed_policy_id, utc_day),
-            ).fetchall()
-            daily_reserved = Decimal("0")
-            with localcontext() as context:
-                context.prec = EXACT_ARITHMETIC_PRECISION
-                for reservation in usage:
-                    request_id = reservation["request_id"]
-                    if not request_id.startswith("gateway:"):
-                        raise ValueError(
-                            "Legacy non-EVM reservations exist for this EVM policy and UTC day; refusing ambiguous wei accounting."
-                        )
-                    prior_operation = connection.execute(
-                        """SELECT operations.canonical_intent,
-                                  authorizations.operation_id AS authorization_id
-                        FROM gateway_operations AS operations
-                        LEFT JOIN evm_authorizations AS authorizations
-                          ON authorizations.operation_id = operations.operation_id
-                        WHERE operations.operation_id = ?""",
-                        (request_id[len("gateway:"):],),
-                    ).fetchone()
-                    if prior_operation is None or prior_operation["authorization_id"] is None:
-                        raise ValueError("EVM daily reservation is missing its authorization binding.")
-                    try:
-                        prior_intent = json.loads(prior_operation["canonical_intent"])
-                    except (TypeError, json.JSONDecodeError) as error:
-                        raise ValueError("EVM daily reservation has an invalid canonical intent.") from error
-                    if not isinstance(prior_intent, dict) or "evm_transaction" not in prior_intent:
-                        raise ValueError(
-                            "Legacy non-EVM reservations exist for this EVM policy and UTC day; refusing ambiguous wei accounting."
-                        )
-                    daily_reserved += Decimal(reservation["amount"])
-
-            self._assert_wallet_nonce_occupancies_consistent(
-                connection, transaction.chain_id, transaction.from_address
-            )
-            nonce_occupancy = connection.execute(
-                """SELECT operation_id FROM evm_nonce_occupancies
-                WHERE chain_id = ? AND sender = ? AND nonce = ?
-                  AND status <> 'RELEASED' LIMIT 1""",
-                (str(transaction.chain_id), transaction.from_address, str(transaction.nonce)),
-            ).fetchone()
-            if nonce_occupancy is not None:
+            chain_paused = connection.execute(
+                "SELECT 1 FROM evm_chain_pauses WHERE chain_id = ?",
+                (str(transaction.chain_id),),
+            ).fetchone() is not None
+            if chain_paused:
                 decision = Decision(
                     False,
-                    DecisionReason.NONCE_ALREADY_RESERVED,
-                    "The EVM nonce is already reserved by another unresolved authorization.",
+                    DecisionReason.CHAIN_PAUSED,
+                    "EVM chain settlement is paused pending manual reconciliation.",
                 )
             else:
-                decision = check_evm_transaction(transaction, policy, daily_reserved)
+                usage = connection.execute(
+                    """SELECT reservations.amount, reservations.request_id,
+                              reservations.reservation_status
+                    FROM daily_reservations AS reservations
+                    WHERE reservations.policy_id = ?
+                      AND reservations.allowed = 1
+                      AND (
+                        reservations.reservation_status = 'RESERVED'
+                        OR (
+                            reservations.reservation_status = 'SETTLED'
+                            AND reservations.utc_day = ?
+                        )
+                      )""",
+                    (parsed_policy_id, utc_day),
+                ).fetchall()
+                daily_reserved = Decimal("0")
+                with localcontext() as context:
+                    context.prec = EXACT_ARITHMETIC_PRECISION
+                    for reservation in usage:
+                        request_id = reservation["request_id"]
+                        if not request_id.startswith("gateway:"):
+                            raise ValueError(
+                                "Legacy non-EVM reservations exist for this EVM policy and UTC day; refusing ambiguous wei accounting."
+                            )
+                        operation_id = request_id[len("gateway:"):]
+                        prior_operation = connection.execute(
+                            """SELECT operations.canonical_intent,
+                                      authorizations.operation_id AS authorization_id
+                            FROM gateway_operations AS operations
+                            LEFT JOIN evm_authorizations AS authorizations
+                              ON authorizations.operation_id = operations.operation_id
+                            WHERE operations.operation_id = ?""",
+                            (operation_id,),
+                        ).fetchone()
+                        if prior_operation is None or prior_operation["authorization_id"] is None:
+                            raise ValueError("EVM daily reservation is missing its authorization binding.")
+                        try:
+                            prior_intent = json.loads(prior_operation["canonical_intent"])
+                        except (TypeError, json.JSONDecodeError) as error:
+                            raise ValueError("EVM daily reservation has an invalid canonical intent.") from error
+                        if not isinstance(prior_intent, dict) or "evm_transaction" not in prior_intent:
+                            raise ValueError(
+                                "Legacy non-EVM reservations exist for this EVM policy and UTC day; refusing ambiguous wei accounting."
+                            )
+                        settlement = connection.execute(
+                            "SELECT actual_debit_wei FROM evm_settlements WHERE operation_id = ?",
+                            (operation_id,),
+                        ).fetchone()
+                        if settlement is not None:
+                            if reservation["reservation_status"] != "SETTLED":
+                                raise RuntimeError(
+                                    "Accepted EVM settlement has a non-settled maximum reservation."
+                                )
+                            # The maximum hold has been replaced by the actual debit below.
+                            continue
+                        # Preserve pre-settlement EVM rows conservatively: without
+                        # immutable settlement evidence, a SETTLED row still counts
+                        # its original amount on its reservation day.
+                        daily_reserved += Decimal(reservation["amount"])
+
+                settled_usage = connection.execute(
+                    """SELECT settlements.actual_debit_wei
+                    FROM evm_settlements AS settlements
+                    JOIN evm_authorizations AS authorizations
+                      ON authorizations.operation_id = settlements.operation_id
+                    WHERE authorizations.policy_id = ?
+                      AND settlements.inclusion_utc_day = ?""",
+                    (parsed_policy_id, utc_day),
+                ).fetchall()
+                with localcontext() as context:
+                    context.prec = EXACT_ARITHMETIC_PRECISION
+                    for settled in settled_usage:
+                        daily_reserved += Decimal(settled["actual_debit_wei"])
+
+                self._assert_wallet_nonce_occupancies_consistent(
+                    connection, transaction.chain_id, transaction.from_address
+                )
+                nonce_occupancy = connection.execute(
+                    """SELECT operation_id FROM evm_nonce_occupancies
+                    WHERE chain_id = ? AND sender = ? AND nonce = ?
+                      AND status <> 'RELEASED' LIMIT 1""",
+                    (str(transaction.chain_id), transaction.from_address, str(transaction.nonce)),
+                ).fetchone()
+                if nonce_occupancy is not None:
+                    decision = Decision(
+                        False,
+                        DecisionReason.NONCE_ALREADY_RESERVED,
+                        "The EVM nonce is already reserved by another unresolved authorization.",
+                    )
+                else:
+                    decision = check_evm_transaction(transaction, policy, daily_reserved)
+
             operation_id = str(uuid.uuid4())
             reservation_id = f"gateway:{operation_id}"
             status_value = "APPROVED" if decision.allowed else "DENIED"
