@@ -1679,7 +1679,12 @@ class SQLitePolicyStore:
             for row in rows:
                 if row["settlement_chain_id"] != "11155111":
                     raise RuntimeError("Stored EVM settlement has an unsupported chain.")
-                transaction = self._transaction_from_evm_authorization_snapshot(row)
+                snapshot_error = None
+                try:
+                    transaction = self._transaction_from_evm_authorization_snapshot(row)
+                except RuntimeError:
+                    transaction = None
+                    snapshot_error = "invalid_persisted_authorization"
                 results.append({
                     "settlement_id": row["settlement_id"],
                     "operation_id": row["operation_id"],
@@ -1690,6 +1695,7 @@ class SQLitePolicyStore:
                     "accepted_checkpoint_number": int(row["accepted_checkpoint_number"]),
                     "accepted_checkpoint_hash": row["accepted_checkpoint_hash"],
                     "transaction": transaction,
+                    "snapshot_error": snapshot_error,
                 })
             return results
         finally:
@@ -1731,7 +1737,8 @@ class SQLitePolicyStore:
         incident_material = json.dumps(
             [settlement_id, incident_type, evidence.get("error_code", ""),
              evidence.get("observed_checkpoint_hash", ""),
-             evidence.get("observed_inclusion_hash", "")],
+             evidence.get("observed_inclusion_hash", ""),
+             evidence.get("provider_observations", "")],
             ensure_ascii=True, separators=(",", ":"),
         )
         incident_id = str(uuid.uuid5(uuid.NAMESPACE_URL, "agentguard:sepolia:" + incident_material))
