@@ -8,7 +8,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 
 
 _COMPONENT = "evm_reorg_reconciliation"
@@ -57,6 +57,16 @@ def _validate_legacy_settlements(connection: sqlite3.Connection) -> None:
                 )
         if row["chain_id"] != "11155111" or row["receipt_status"] not in (0, 1):
             raise RuntimeError("Invalid legacy EVM settlement metadata; refusing reorg schema migration.")
+        if not isinstance(row["sender"], str) or not re.fullmatch(r"0x[0-9a-f]{40}", row["sender"]):
+            raise RuntimeError("Invalid legacy EVM settlement sender; refusing reorg schema migration.")
+        for field in ("reservation_utc_day", "inclusion_utc_day"):
+            try:
+                if date.fromisoformat(row[field]).isoformat() != row[field]:
+                    raise ValueError
+            except (TypeError, ValueError):
+                raise RuntimeError(
+                    f"Invalid legacy EVM settlement field {field}; refusing reorg schema migration."
+                )
         if not all(
             isinstance(row[field], str) and row[field]
             for field in (
@@ -125,7 +135,10 @@ def initialise_evm_reorg_schema(connection: sqlite3.Connection) -> None:
                     revision_number INTEGER NOT NULL CHECK (revision_number >= 0),
                     previous_revision_id TEXT,
                     chain_id TEXT NOT NULL CHECK (chain_id = '11155111'),
-                    sender TEXT NOT NULL,
+                    sender TEXT NOT NULL CHECK (
+                        length(sender) = 42 AND substr(sender, 1, 2) = '0x'
+                        AND substr(sender, 3) NOT GLOB '*[^0-9a-f]*'
+                    ),
                     nonce TEXT NOT NULL CHECK (
                         nonce <> '' AND nonce NOT GLOB '*[^0-9]*'
                         AND (nonce = '0' OR substr(nonce, 1, 1) <> '0')
@@ -140,8 +153,14 @@ def initialise_evm_reorg_schema(connection: sqlite3.Connection) -> None:
                         length(tx_digest) = 66 AND substr(tx_digest, 1, 2) = '0x'
                         AND substr(tx_digest, 3) NOT GLOB '*[^0-9a-f]*'
                     ),
-                    reservation_utc_day TEXT NOT NULL,
-                    inclusion_utc_day TEXT NOT NULL,
+                    reservation_utc_day TEXT NOT NULL CHECK (
+                        length(reservation_utc_day) = 10
+                        AND reservation_utc_day GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
+                    ),
+                    inclusion_utc_day TEXT NOT NULL CHECK (
+                        length(inclusion_utc_day) = 10
+                        AND inclusion_utc_day GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
+                    ),
                     maximum_debit_wei TEXT NOT NULL CHECK (
                         maximum_debit_wei <> '' AND maximum_debit_wei NOT GLOB '*[^0-9]*'
                         AND (maximum_debit_wei = '0' OR substr(maximum_debit_wei, 1, 1) <> '0')
@@ -282,7 +301,10 @@ def initialise_evm_reorg_schema(connection: sqlite3.Connection) -> None:
                     revision_id TEXT NOT NULL,
                     incident_id TEXT NOT NULL,
                     resolution_id TEXT NOT NULL CHECK (length(resolution_id) > 0),
-                    sender TEXT NOT NULL,
+                    sender TEXT NOT NULL CHECK (
+                        length(sender) = 42 AND substr(sender, 1, 2) = '0x'
+                        AND substr(sender, 3) NOT GLOB '*[^0-9a-f]*'
+                    ),
                     entry_kind TEXT NOT NULL CHECK (
                         entry_kind IN ('SETTLEMENT_REVERSAL', 'REINCLUSION_DEBIT')
                     ),
@@ -293,7 +315,10 @@ def initialise_evm_reorg_schema(connection: sqlite3.Connection) -> None:
                         AND length(amount_wei) <= 78
                         AND (length(amount_wei) < 78 OR amount_wei <= '115792089237316195423570985008687907853269984665640564039457584007913129639935')
                     ),
-                    budget_utc_day TEXT NOT NULL,
+                    budget_utc_day TEXT NOT NULL CHECK (
+                        length(budget_utc_day) = 10
+                        AND budget_utc_day GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
+                    ),
                     tx_hash TEXT NOT NULL CHECK (
                         length(tx_hash) = 66 AND substr(tx_hash, 1, 2) = '0x'
                         AND substr(tx_hash, 3) NOT GLOB '*[^0-9a-f]*'
@@ -421,14 +446,21 @@ def initialise_evm_reorg_schema(connection: sqlite3.Connection) -> None:
         required = {
             "evm_settlement_revisions": {
                 "revision_id", "settlement_id", "revision_number", "previous_revision_id",
-                "tx_hash", "tx_digest", "actual_debit_wei", "receipt_block_hash",
-                "accepted_checkpoint_hash", "resolution_type", "incident_id",
-                "resolution_id", "idempotency_key",
+                "chain_id", "sender", "nonce", "tx_hash", "tx_digest",
+                "reservation_utc_day", "inclusion_utc_day", "maximum_debit_wei",
+                "value_wei", "gas_fee_wei", "actual_debit_wei", "receipt_status",
+                "gas_used", "effective_gas_price_wei", "receipt_block_number",
+                "receipt_block_hash", "accepted_checkpoint_number",
+                "accepted_checkpoint_hash", "primary_provider_id",
+                "secondary_provider_id", "verifier_version", "spec_version",
+                "evidence_json", "resolution_type", "incident_id", "resolution_id",
+                "operator_principal", "accepted_at", "created_at", "idempotency_key",
             },
             "evm_accounting_entries": {
                 "entry_id", "policy_id", "settlement_id", "revision_id", "incident_id",
-                "entry_kind", "direction", "amount_wei", "budget_utc_day",
-                "evidence_digest", "reverses_revision_id", "idempotency_key",
+                "resolution_id", "sender", "entry_kind", "direction", "amount_wei",
+                "budget_utc_day", "tx_hash", "block_number", "block_hash",
+                "evidence_digest", "reverses_revision_id", "idempotency_key", "created_at",
             },
         }
         for table, expected_columns in required.items():
@@ -437,6 +469,32 @@ def initialise_evm_reorg_schema(connection: sqlite3.Connection) -> None:
             }
             if not expected_columns.issubset(actual_columns):
                 raise RuntimeError(f"EVM reorg schema table {table} is incomplete; refusing startup.")
+
+        required_triggers = {
+            "trg_evm_settlement_revisions_sequence",
+            "trg_evm_settlement_revisions_no_update",
+            "trg_evm_settlement_revisions_no_delete",
+            "trg_evm_accounting_entries_reversal",
+            "trg_evm_accounting_entries_revision_kind",
+            "trg_evm_accounting_entries_no_update",
+            "trg_evm_accounting_entries_no_delete",
+        }
+        actual_triggers = {
+            row["name"] for row in connection.execute(
+                """SELECT name FROM sqlite_master
+                WHERE type = 'trigger' AND name IN (
+                    'trg_evm_settlement_revisions_sequence',
+                    'trg_evm_settlement_revisions_no_update',
+                    'trg_evm_settlement_revisions_no_delete',
+                    'trg_evm_accounting_entries_reversal',
+                    'trg_evm_accounting_entries_revision_kind',
+                    'trg_evm_accounting_entries_no_update',
+                    'trg_evm_accounting_entries_no_delete'
+                )"""
+            ).fetchall()
+        }
+        if not required_triggers.issubset(actual_triggers):
+            raise RuntimeError("EVM reorg schema triggers are incomplete; refusing startup.")
 
         connection.execute("RELEASE SAVEPOINT evm_reorg_schema_v1")
     except Exception:
