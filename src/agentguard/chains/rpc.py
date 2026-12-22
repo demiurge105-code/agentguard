@@ -575,7 +575,14 @@ class ChainStateVerifier:
             or block.block_hash != chain_state.checkpoint_hash
             for block in prior_blocks
         ):
-            raise RPCProviderError(RPCErrorCode.BLOCK_HASH_MISMATCH, "verifier")
+            raise RPCProviderError(
+                RPCErrorCode.BLOCK_HASH_MISMATCH,
+                "verifier",
+                observations=tuple(
+                    (provider.identity.provider_id, block.number, block.block_hash)
+                    for provider, block in zip(self._providers, prior_blocks)
+                ),
+            )
 
         transactions = tuple(
             p.get_transaction(tx_hash, self._timeout(deadline))
@@ -598,7 +605,14 @@ class ChainStateVerifier:
             for p in self._providers
         )
         if any(block.number != first.block_number or block.block_hash != first.block_hash for block in included_blocks):
-            raise RPCProviderError(RPCErrorCode.BLOCK_HASH_MISMATCH, "verifier")
+            raise RPCProviderError(
+                RPCErrorCode.BLOCK_HASH_MISMATCH,
+                "verifier",
+                observations=tuple(
+                    (provider.identity.provider_id, block.number, block.block_hash)
+                    for provider, block in zip(self._providers, included_blocks)
+                ),
+            )
         if first.transaction_type != 2 or any(
             value is None for value in (
                 first.gas_limit, first.max_fee_per_gas,
