@@ -897,6 +897,127 @@ def test_reconciliation_snapshot_refuses_more_than_supported_linked_rows(tmp_pat
         store.get_evm_finality_reconciliation_snapshot()
 
 
+
+def test_reconciliation_check_rejects_linked_state_change_after_snapshot(tmp_path):
+    store, policy_id = make_store(tmp_path / "snapshot-change-before-check.db")
+    operation = submit_and_claim(store, policy_id, key="snapshot-change-before-check")
+    store.settle_evm_authorization(operation["operation_id"], TX_HASH, make_verifier())
+    settlement_id, pause_incident_id = _pause_settled_operation_for_reconciliation(
+        store, operation
+    )
+    snapshot = store.get_evm_finality_reconciliation_snapshot()
+
+    connection = store._connect()
+    try:
+        connection.execute(
+            """UPDATE evm_nonce_occupancies SET updated_at = '2099-01-01T00:00:00+00:00'
+            WHERE operation_id = ?""",
+            (operation["operation_id"],),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    with pytest.raises(RuntimeError, match="snapshot changed"):
+        store.record_evm_finality_reconciliation_check(
+            reconciliation_id=uuid.uuid4().hex,
+            settlement_id=settlement_id,
+            expected_pause_incident_id=pause_incident_id,
+            expected_snapshot_digest=snapshot["snapshot_digest"],
+            expected_incident_watermark=snapshot["incident_watermark"],
+            evidence={"transaction_hash": TX_HASH},
+        )
+    assert store.get_evm_finality_control_state()["active_pause"] is not None
+
+
+def test_reconciliation_completion_rejects_linked_state_change_after_check(tmp_path):
+    store, policy_id = make_store(tmp_path / "snapshot-change-before-complete.db")
+    operation = submit_and_claim(store, policy_id, key="snapshot-change-before-complete")
+    store.settle_evm_authorization(operation["operation_id"], TX_HASH, make_verifier())
+    settlement_id, pause_incident_id = _pause_settled_operation_for_reconciliation(
+        store, operation
+    )
+    snapshot = store.get_evm_finality_reconciliation_snapshot()
+    reconciliation_id = uuid.uuid4().hex
+    store.record_evm_finality_reconciliation_check(
+        reconciliation_id=reconciliation_id,
+        settlement_id=settlement_id,
+        expected_pause_incident_id=pause_incident_id,
+        expected_snapshot_digest=snapshot["snapshot_digest"],
+        expected_incident_watermark=snapshot["incident_watermark"],
+        evidence={"transaction_hash": TX_HASH},
+    )
+
+    connection = store._connect()
+    try:
+        connection.execute(
+            """UPDATE daily_reservations SET reason = 'changed after check'
+            WHERE policy_id = ? AND request_id = ?""",
+            (policy_id, f"gateway:{operation['operation_id']}"),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    with pytest.raises(RuntimeError, match="snapshot changed"):
+        store.complete_evm_finality_reconciliation(
+            expected_pause_incident_id=pause_incident_id,
+            expected_snapshot_digest=snapshot["snapshot_digest"],
+            expected_incident_watermark=snapshot["incident_watermark"],
+            reconciliation_id=reconciliation_id,
+            verified_settlement_count=1,
+            actor_id="owner-api",
+            reason="The linked ledger changed after the operator check.",
+        )
+    assert store.get_evm_finality_control_state()["active_pause"] is not None
+
+
+def test_schema_v1_upgrade_backfills_missing_runtime_settlement_baseline(tmp_path):
+    db_path = tmp_path / "schema-v1-missing-baseline.db"
+    store, policy_id = make_store(db_path)
+    operation = submit_and_claim(store, policy_id, key="schema-v1-missing-baseline")
+    store.settle_evm_authorization(operation["operation_id"], TX_HASH, make_verifier())
+
+    connection = store._connect()
+    try:
+        settlement_id = connection.execute(
+            "SELECT settlement_id FROM evm_settlements WHERE operation_id = ?",
+            (operation["operation_id"],),
+        ).fetchone()["settlement_id"]
+        connection.execute(
+            "DROP TRIGGER trg_evm_settlement_revisions_no_delete"
+        )
+        connection.execute(
+            "DELETE FROM evm_settlement_revisions WHERE settlement_id = ?",
+            (settlement_id,),
+        )
+        connection.execute(
+            """UPDATE evm_settlement_schema_versions SET version = 1
+            WHERE component = 'evm_reorg_reconciliation'"""
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    reopened = SQLitePolicyStore(db_path)
+    connection = reopened._connect()
+    try:
+        version = connection.execute(
+            """SELECT version FROM evm_settlement_schema_versions
+            WHERE component = 'evm_reorg_reconciliation'"""
+        ).fetchone()["version"]
+        baseline_count = connection.execute(
+            """SELECT COUNT(*) FROM evm_settlement_revisions
+            WHERE settlement_id = ? AND revision_number = 0""",
+            (settlement_id,),
+        ).fetchone()[0]
+    finally:
+        connection.close()
+
+    assert version == 2
+    assert baseline_count == 1
+
+
 def test_finality_watch_and_reconciliation_do_not_skip_missing_authorization_rows(tmp_path):
     store, policy_id = make_store(tmp_path / "missing-authorization.db")
     operation = submit_and_claim(store, policy_id, key="missing-authorization")
