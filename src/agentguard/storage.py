@@ -2070,6 +2070,16 @@ class SQLitePolicyStore:
                 or type(authorized_nonce) is not int
                 or str(authorized_nonce) != settlement["nonce"]
                 or authorization["tx_digest"] != settlement["tx_digest"]
+                or authorization["maximum_debit_wei"] != settlement["maximum_debit_wei"]
+                or authorization["value_wei"] != settlement["value_wei"]
+                or authorization["claimed_at"] is None
+                or authorization["claim_id"] is None
+                or authorization["claimed_by"] is None
+                or authorization["revoked_at"] is not None
+                or authorization["expired_at"] is not None
+                or operation["allowed"] != 1
+                or operation["status"] != "APPROVED"
+                or policy["chain_id"] != "eip155:11155111"
                 or occupancy["chain_id"] != settlement["chain_id"]
                 or occupancy["sender"] != settlement["sender"]
                 or occupancy["nonce"] != settlement["nonce"]
@@ -2078,6 +2088,8 @@ class SQLitePolicyStore:
                 or policy_fingerprint(SQLitePolicyStore._policy(policy)) != policy["policy_hash"]
                 or reservation["utc_day"] != settlement["reservation_utc_day"]
                 or reservation["amount"] != settlement["maximum_debit_wei"]
+                or reservation["recipient"] != authorization["recipient"]
+                or reservation["allowed"] != 1
                 or reservation["reservation_status"] != "SETTLED"
                 or occupancy["status"] != "CONSUMED"
             ):
