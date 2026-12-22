@@ -49,6 +49,30 @@ unique idempotency keys, revision/settlement relationships, exact reversal
 references, and UPDATE/DELETE rejection. Revision 0 is a baseline of the
 immutable original settlement, not an accounting correction entry.
 
+## Complete finality reconciliation snapshot
+
+The current operator reconciliation snapshot is bound to the complete linked
+Sepolia persistence state, not only the settlement and authorization rows. Its
+canonical SHA-256 material includes each settlement, authorization, gateway
+operation, policy row, budget reservation, nonce occupancy, all settlement
+revisions, all accounting entries, the active pause, and the incident records
+through the snapshot's initial incident watermark.
+
+The snapshot requires exactly one linked authorization, operation, policy,
+reservation, and nonce occupancy for each accepted settlement, and at least
+one immutable settlement revision (revision 0). It checks the linked chain,
+sender, nonce, transaction digest, policy version/hash, reservation amount/day
+and settled status, and consumed nonce status. Missing, ambiguous, or
+inconsistent linked records fail closed.
+
+A snapshot is bounded to 100 accepted settlements and 1,000 linked rows.
+Exceeding the linked-row bound refuses reconciliation rather than accepting a
+partial digest. The initial incident watermark is retained throughout a
+reconciliation session. New incidents after that watermark are accepted only
+when they are successful settlement checks belonging to that exact session;
+all other new incidents invalidate the attempt. This permits multiple
+settlement checks without weakening detection of concurrent incidents.
+
 ## Explicitly not implemented
 
 This migration only installs schema and backfills revision 0. It does not:
