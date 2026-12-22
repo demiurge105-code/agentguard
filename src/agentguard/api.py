@@ -7,6 +7,7 @@ import json
 import os
 import secrets
 import sqlite3
+import uuid
 from decimal import Decimal
 from pathlib import Path
 
@@ -18,6 +19,13 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from agentguard.chains import normalize_chain_id, normalize_recipient
 from agentguard.chains.transactions import EVMTransaction, MIN_INTRINSIC_GAS, UINT256_MAX
+from agentguard.chains.rpc import (
+    ChainStateVerifier,
+    JSONRPCConfig,
+    JSONRPCProvider,
+    RPCProviderError,
+    VerifierConfig,
+)
 from agentguard.checkpoints import (
     CheckpointError,
     CheckpointIntegrityError,
@@ -308,6 +316,20 @@ class GatewayReconciliationInput(BaseModel):
         return value.strip()
 
 
+class EVMFinalityReconciliationInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    incident_id: str = Field(min_length=1, max_length=64)
+    reason: str = Field(min_length=1, max_length=500)
+
+    @field_validator("incident_id", "reason")
+    @classmethod
+    def validate_non_empty_values(cls, value: str) -> str:
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError("Values must not be empty or whitespace.")
+        return value.strip()
+
+
 class EVMAuthorizationRevocationInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -355,11 +377,80 @@ def _token_hash(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
+def _optional_positive_int_env(name: str, default: int, minimum: int, maximum: int) -> int:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    try:
+        value = int(raw)
+    except (TypeError, ValueError) as error:
+        raise ValueError(f"{name} must be an integer in the supported range.") from error
+    if not minimum <= value <= maximum:
+        raise ValueError(f"{name} must be an integer in the supported range.")
+    return value
+
+
+def _optional_positive_float_env(
+    name: str, default: float, minimum: float, maximum: float
+) -> float:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    try:
+        value = float(raw)
+    except (TypeError, ValueError) as error:
+        raise ValueError(f"{name} must be numeric in the supported range.") from error
+    if not minimum <= value <= maximum:
+        raise ValueError(f"{name} must be numeric in the supported range.")
+    return value
+
+
+def _build_evm_finality_verifier_from_env() -> ChainStateVerifier | None:
+    primary_url = os.getenv("AGENTGUARD_SEPOLIA_RPC_PRIMARY_URL")
+    secondary_url = os.getenv("AGENTGUARD_SEPOLIA_RPC_SECONDARY_URL")
+    if not primary_url and not secondary_url:
+        return None
+    if not primary_url or not secondary_url:
+        raise ValueError("Both Sepolia RPC provider URLs must be configured together.")
+    request_timeout = _optional_positive_float_env(
+        "AGENTGUARD_SEPOLIA_RPC_REQUEST_TIMEOUT_SECONDS", 5.0, 0.1, 30.0
+    )
+    retries = _optional_positive_int_env(
+        "AGENTGUARD_SEPOLIA_RPC_RETRIES", 1, 0, 1
+    )
+    max_lag = _optional_positive_int_env(
+        "AGENTGUARD_SEPOLIA_RPC_MAX_PROVIDER_LAG_BLOCKS", 2, 0, 10000
+    )
+    max_age = _optional_positive_int_env(
+        "AGENTGUARD_SEPOLIA_RPC_MAX_FINALIZED_AGE_SECONDS", 1800, 1, 86400
+    )
+    overall_timeout = _optional_positive_float_env(
+        "AGENTGUARD_SEPOLIA_RPC_OVERALL_TIMEOUT_SECONDS", 10.0, 0.1, 60.0
+    )
+    provider_a = JSONRPCProvider(JSONRPCConfig(
+        "primary", primary_url, request_timeout, retries
+    ))
+    provider_b = JSONRPCProvider(JSONRPCConfig(
+        "secondary", secondary_url, request_timeout, retries
+    ))
+    return ChainStateVerifier(
+        provider_a,
+        provider_b,
+        VerifierConfig(max_lag, max_age, overall_timeout),
+    )
+
+
 def create_app(
     store: SQLitePolicyStore | None = None,
     admin_token: str | None = None,
+    evm_finality_verifier: ChainStateVerifier | None = None,
 ) -> FastAPI:
     policy_store = store
+    finality_verifier = (
+        evm_finality_verifier
+        if evm_finality_verifier is not None
+        else _build_evm_finality_verifier_from_env()
+    )
 
     def get_store() -> SQLitePolicyStore:
         nonlocal policy_store
@@ -830,6 +921,209 @@ def create_app(
                 status_code=503,
                 detail="EVM finality state is temporarily unavailable.",
             ) from error
+
+    @application.post("/gateway/evm/finality/reconcile")
+    def reconcile_evm_finality(
+        data: EVMFinalityReconciliationInput,
+        credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+    ) -> dict[str, object]:
+        """Explicitly reverify every accepted Sepolia settlement before owner resume."""
+        require_admin(credentials)
+        if finality_verifier is None:
+            raise HTTPException(
+                status_code=503,
+                detail="Dual-provider Sepolia verification is not configured.",
+            )
+        store_instance = get_store()
+        try:
+            control_state = store_instance.get_evm_finality_control_state(limit=1, offset=0)
+            active_pause = control_state["active_pause"]
+            if active_pause is None:
+                raise HTTPException(status_code=409, detail="Sepolia is not paused.")
+            if active_pause["incident_id"] != data.incident_id:
+                raise HTTPException(
+                    status_code=409,
+                    detail="The supplied incident is not the active Sepolia pause.",
+                )
+            snapshot = store_instance.get_evm_finality_reconciliation_snapshot(limit=100)
+        except HTTPException:
+            raise
+        except (ValueError, RuntimeError) as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+        except sqlite3.Error as error:
+            raise HTTPException(
+                status_code=503, detail="EVM finality state is temporarily unavailable."
+            ) from error
+
+        if not snapshot["complete"]:
+            raise HTTPException(
+                status_code=409,
+                detail="Reconciliation is bounded to 100 accepted settlements; the chain remains paused.",
+            )
+        settlement_count = int(snapshot["settlement_count"])
+        if settlement_count * finality_verifier.overall_timeout_seconds > 60:
+            raise HTTPException(
+                status_code=409,
+                detail="The complete recheck exceeds the 60-second request budget; the chain remains paused.",
+            )
+
+        reconciliation_id = uuid.uuid4().hex
+        for settlement in snapshot["settlements"]:
+            settlement_id = str(settlement["settlement_id"])
+            if settlement["snapshot_error"] is not None or settlement["transaction"] is None:
+                failure_type = "PERSISTED_EVIDENCE_INVALID"
+                error_code = "PERSISTED_EVIDENCE_INVALID"
+                observations = "[]"
+                try:
+                    store_instance.record_evm_finality_incident(
+                        settlement_id,
+                        failure_type,
+                        {
+                            "error_code": error_code,
+                            "settlement_id": settlement_id,
+                            "transaction_hash": str(settlement["tx_hash"]),
+                            "accepted_checkpoint_number": str(settlement["accepted_checkpoint_number"]),
+                            "accepted_checkpoint_hash": str(settlement["accepted_checkpoint_hash"]),
+                            "provider_observations": observations,
+                            "observed_at": datetime.now(timezone.utc).isoformat(),
+                        },
+                    )
+                except (ValueError, sqlite3.Error) as error:
+                    raise HTTPException(
+                        status_code=503, detail="Failed to persist reconciliation failure evidence."
+                    ) from error
+                raise HTTPException(
+                    status_code=409,
+                    detail="Persisted authorization evidence is invalid; Sepolia remains paused.",
+                )
+
+            try:
+                verified = finality_verifier.verify_persisted_settlement(
+                    str(settlement["tx_hash"]),
+                    settlement["transaction"],
+                    int(settlement["accepted_checkpoint_number"]),
+                    str(settlement["accepted_checkpoint_hash"]),
+                    int(settlement["receipt_block_number"]),
+                    str(settlement["receipt_block_hash"]),
+                )
+            except RPCProviderError as error:
+                provider_observations = json.dumps(
+                    [
+                        {
+                            "provider_id": provider_id,
+                            "block_number": block_number,
+                            "block_hash": block_hash,
+                        }
+                        for provider_id, block_number, block_hash in error.observations
+                    ],
+                    ensure_ascii=True,
+                    separators=(",", ":"),
+                    sort_keys=True,
+                )
+                try:
+                    store_instance.record_evm_finality_incident(
+                        settlement_id,
+                        "FINALITY_RECHECK_FAILED",
+                        {
+                            "error_code": error.code.value,
+                            "provider_id": error.provider_id,
+                            "settlement_id": settlement_id,
+                            "transaction_hash": str(settlement["tx_hash"]),
+                            "accepted_checkpoint_number": str(settlement["accepted_checkpoint_number"]),
+                            "accepted_checkpoint_hash": str(settlement["accepted_checkpoint_hash"]),
+                            "provider_observations": provider_observations,
+                            "observed_at": datetime.now(timezone.utc).isoformat(),
+                        },
+                    )
+                except (ValueError, sqlite3.Error) as persist_error:
+                    raise HTTPException(
+                        status_code=503, detail="Failed to persist reconciliation failure evidence."
+                    ) from persist_error
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Settlement re-verification failed ({error.code.value}); Sepolia remains paused.",
+                ) from error
+            except ValueError as error:
+                try:
+                    store_instance.record_evm_finality_incident(
+                        settlement_id,
+                        "PERSISTED_EVIDENCE_INVALID",
+                        {
+                            "error_code": "PERSISTED_EVIDENCE_INVALID",
+                            "settlement_id": settlement_id,
+                            "transaction_hash": str(settlement["tx_hash"]),
+                            "accepted_checkpoint_number": str(settlement["accepted_checkpoint_number"]),
+                            "accepted_checkpoint_hash": str(settlement["accepted_checkpoint_hash"]),
+                            "provider_observations": "[]",
+                            "observed_at": datetime.now(timezone.utc).isoformat(),
+                        },
+                    )
+                except (ValueError, sqlite3.Error) as persist_error:
+                    raise HTTPException(
+                        status_code=503, detail="Failed to persist invalid-evidence incident."
+                    ) from persist_error
+                raise HTTPException(
+                    status_code=409,
+                    detail="Persisted settlement evidence failed validation; Sepolia remains paused.",
+                ) from error
+            except Exception as error:
+                raise HTTPException(
+                    status_code=503,
+                    detail="Finality verification is unavailable; Sepolia remains paused.",
+                ) from error
+
+            evidence = {
+                "transaction_hash": str(settlement["tx_hash"]),
+                "verified_checkpoint_number": str(verified.chain_state.checkpoint_number),
+                "verified_checkpoint_hash": verified.chain_state.checkpoint_hash,
+                "provider_ids": json.dumps(verified.chain_state.provider_ids, separators=(",", ":")),
+                "finalized_heights": json.dumps(verified.chain_state.finalized_heights, separators=(",", ":")),
+                "verified_inclusion_number": str(verified.inclusion_block.number),
+                "verified_inclusion_hash": verified.inclusion_block.block_hash,
+                "observed_at": verified.chain_state.observed_at.astimezone(timezone.utc).isoformat(),
+            }
+            try:
+                store_instance.record_evm_finality_reconciliation_check(
+                    reconciliation_id=reconciliation_id,
+                    settlement_id=settlement_id,
+                    expected_pause_incident_id=data.incident_id,
+                    expected_snapshot_digest=str(snapshot["snapshot_digest"]),
+                    evidence=evidence,
+                )
+            except (ValueError, RuntimeError) as error:
+                raise HTTPException(status_code=409, detail=str(error)) from error
+            except sqlite3.Error as error:
+                raise HTTPException(
+                    status_code=503,
+                    detail="Failed to persist successful reconciliation evidence.",
+                ) from error
+
+        try:
+            result = store_instance.complete_evm_finality_reconciliation(
+                expected_pause_incident_id=data.incident_id,
+                expected_snapshot_digest=str(snapshot["snapshot_digest"]),
+                reconciliation_id=reconciliation_id,
+                verified_settlement_count=settlement_count,
+                actor_id="owner-api",
+                reason=data.reason,
+            )
+        except (ValueError, RuntimeError) as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+        except sqlite3.Error as error:
+            raise HTTPException(
+                status_code=503,
+                detail="The reconciliation record could not be committed; Sepolia remains paused.",
+            ) from error
+        return {
+            "status": "RESUMED",
+            "active_pause": None,
+            "resolution_id": result["resolution_id"],
+            "reconciliation_id": reconciliation_id,
+            "verified_settlement_count": result["verified_settlement_count"],
+            "actor_id": result["actor_id"],
+            "resolved_at": result["resolved_at"],
+            "note": "Every accepted settlement was rechecked against both configured providers. This is corroboration, not cryptographic consensus proof.",
+        }
 
     return application
 
