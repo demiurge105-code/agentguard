@@ -68,6 +68,24 @@ class EVMFinalityWatcher:
         checked = 0
         timestamp = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat()
         for row in rows:
+            if row["snapshot_error"] is not None:
+                result = self._store.record_evm_finality_incident(
+                    row["settlement_id"],
+                    "PERSISTED_EVIDENCE_INVALID",
+                    {
+                        "error_code": "PERSISTED_EVIDENCE_INVALID",
+                        "settlement_id": row["settlement_id"],
+                        "transaction_hash": row["tx_hash"],
+                        "accepted_checkpoint_number": str(row["accepted_checkpoint_number"]),
+                        "accepted_checkpoint_hash": row["accepted_checkpoint_hash"],
+                        "provider_observations": "[]",
+                        "observed_at": timestamp,
+                    },
+                    now=now,
+                )
+                incident_ids.append(str(result["incident_id"]))
+                checked += 1
+                continue
             try:
                 self._verifier.verify_persisted_settlement(
                     row["tx_hash"],
