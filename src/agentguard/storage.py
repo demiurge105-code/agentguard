@@ -2148,10 +2148,11 @@ class SQLitePolicyStore:
                 ORDER BY created_at, entry_id""",
                 (settlement["settlement_id"],),
             ).fetchall()
-            revision_ids = {row["revision_id"] for row in revisions}
+            revision_by_id = {row["revision_id"]: row for row in revisions}
             for entry in accounting_entries:
+                current_revision = revision_by_id.get(entry["revision_id"])
                 if (
-                    entry["revision_id"] not in revision_ids
+                    current_revision is None
                     or entry["incident_id"] not in incident_ids
                     or entry["policy_id"] != authorization["policy_id"]
                     or entry["sender"] != settlement["sender"]
@@ -2159,6 +2160,37 @@ class SQLitePolicyStore:
                     raise RuntimeError(
                         "EVM accounting entry is not bound to its settlement, revision, policy, and incident."
                     )
+                if entry["entry_kind"] == "REINCLUSION_DEBIT":
+                    if not (
+                        entry["direction"] == "DEBIT"
+                        and entry["reverses_revision_id"] is None
+                        and current_revision["resolution_type"] == "SAME_TX_REINCLUDED"
+                        and entry["resolution_id"] == current_revision["resolution_id"]
+                        and entry["incident_id"] == current_revision["incident_id"]
+                        and entry["amount_wei"] == current_revision["actual_debit_wei"]
+                        and entry["budget_utc_day"] == current_revision["inclusion_utc_day"]
+                        and entry["tx_hash"] == current_revision["tx_hash"]
+                        and entry["block_number"] == current_revision["receipt_block_number"]
+                        and entry["block_hash"] == current_revision["receipt_block_hash"]
+                    ):
+                        raise RuntimeError("EVM re-inclusion accounting entry does not match its evidence revision.")
+                elif entry["entry_kind"] == "SETTLEMENT_REVERSAL":
+                    previous_revision = revision_by_id.get(entry["reverses_revision_id"])
+                    if not (
+                        entry["direction"] == "CREDIT"
+                        and previous_revision is not None
+                        and previous_revision["revision_number"] == current_revision["revision_number"] - 1
+                        and entry["resolution_id"] == current_revision["resolution_id"]
+                        and entry["incident_id"] == current_revision["incident_id"]
+                        and entry["amount_wei"] == previous_revision["actual_debit_wei"]
+                        and entry["budget_utc_day"] == previous_revision["inclusion_utc_day"]
+                        and entry["tx_hash"] == previous_revision["tx_hash"]
+                        and entry["block_number"] == previous_revision["receipt_block_number"]
+                        and entry["block_hash"] == previous_revision["receipt_block_hash"]
+                    ):
+                        raise RuntimeError("EVM settlement reversal does not match its preceding evidence revision.")
+                else:
+                    raise RuntimeError("Unsupported EVM accounting entry kind in reconciliation snapshot.")
 
             linked_row_count += (
                 len(authorization_rows) + len(operation_rows) + len(policy_rows)
