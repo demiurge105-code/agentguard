@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import re
 import sqlite3
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -944,6 +945,26 @@ class SQLitePolicyStore:
                 )"""
             )
             connection.execute(
+                """CREATE TABLE IF NOT EXISTS evm_finality_watch_state (
+                    chain_id TEXT PRIMARY KEY CHECK (chain_id = '11155111'),
+                    cursor_rowid INTEGER NOT NULL DEFAULT 0 CHECK (cursor_rowid >= 0),
+                    scan_watermark_rowid INTEGER CHECK (
+                        scan_watermark_rowid IS NULL OR scan_watermark_rowid >= cursor_rowid
+                    ),
+                    lease_owner TEXT,
+                    lease_expires_at TEXT,
+                    fencing_token INTEGER NOT NULL DEFAULT 0 CHECK (fencing_token >= 0),
+                    CHECK (
+                        (lease_owner IS NULL AND lease_expires_at IS NULL)
+                        OR (lease_owner IS NOT NULL AND lease_expires_at IS NOT NULL)
+                    )
+                )"""
+            )
+            connection.execute(
+                """INSERT OR IGNORE INTO evm_finality_watch_state (chain_id)
+                VALUES ('11155111')"""
+            )
+            connection.execute(
                 """CREATE INDEX IF NOT EXISTS idx_evm_settlements_inclusion_day
                 ON evm_settlements(chain_id, inclusion_utc_day)"""
             )
@@ -997,6 +1018,10 @@ class SQLitePolicyStore:
                 },
                 "evm_chain_pauses": {
                     "chain_id", "incident_id", "pause_reason", "paused_at",
+                },
+                "evm_finality_watch_state": {
+                    "chain_id", "cursor_rowid", "scan_watermark_rowid",
+                    "lease_owner", "lease_expires_at", "fencing_token",
                 },
             }
             for table, expected_columns in required.items():
@@ -1647,6 +1672,756 @@ class SQLitePolicyStore:
             if connection.in_transaction:
                 connection.rollback()
             raise
+        finally:
+            connection.close()
+
+    def get_evm_settlements_for_watch(
+        self,
+        limit: int = 100,
+        offset: int = 0,
+        *,
+        after_rowid: int | None = None,
+        through_rowid: int | None = None,
+    ) -> list[dict[str, object]]:
+        """Return a bounded batch, optionally within a stable append-only rowid window."""
+        if type(limit) is not int or not 1 <= limit <= 1000:
+            raise ValueError("limit must be an integer between 1 and 1000.")
+        if type(offset) is not int or offset < 0 or offset > 10_000_000:
+            raise ValueError("offset must be a non-negative bounded integer.")
+        if (after_rowid is None) != (through_rowid is None):
+            raise ValueError("after_rowid and through_rowid must be provided together.")
+        if after_rowid is not None and (
+            type(after_rowid) is not int or type(through_rowid) is not int
+            or after_rowid < 0 or through_rowid < after_rowid
+        ):
+            raise ValueError("watch rowid window is invalid.")
+        connection = self._connect()
+        try:
+            if after_rowid is None:
+                rows = connection.execute(
+                    """SELECT settlements.rowid AS settlement_rowid, settlements.operation_id AS settlement_operation_id, authorizations.*,
+                              settlements.settlement_id,
+                              settlements.chain_id AS settlement_chain_id,
+                              settlements.tx_hash,
+                              settlements.receipt_block_number,
+                              settlements.receipt_block_hash,
+                              settlements.accepted_checkpoint_number,
+                              settlements.accepted_checkpoint_hash,
+                              settlements.evidence_json
+                    FROM evm_settlements AS settlements
+                    LEFT JOIN evm_authorizations AS authorizations
+                      ON authorizations.operation_id = settlements.operation_id
+                    ORDER BY settlements.rowid
+                    LIMIT ? OFFSET ?""",
+                    (limit, offset),
+                ).fetchall()
+            else:
+                rows = connection.execute(
+                    """SELECT settlements.rowid AS settlement_rowid, settlements.operation_id AS settlement_operation_id, authorizations.*,
+                              settlements.settlement_id,
+                              settlements.chain_id AS settlement_chain_id,
+                              settlements.tx_hash,
+                              settlements.receipt_block_number,
+                              settlements.receipt_block_hash,
+                              settlements.accepted_checkpoint_number,
+                              settlements.accepted_checkpoint_hash,
+                              settlements.evidence_json
+                    FROM evm_settlements AS settlements
+                    LEFT JOIN evm_authorizations AS authorizations
+                      ON authorizations.operation_id = settlements.operation_id
+                    WHERE settlements.rowid > ? AND settlements.rowid <= ?
+                    ORDER BY settlements.rowid
+                    LIMIT ?""",
+                    (after_rowid, through_rowid, limit),
+                ).fetchall()
+            results: list[dict[str, object]] = []
+            for row in rows:
+                if row["settlement_chain_id"] != "11155111":
+                    raise RuntimeError("Stored EVM settlement has an unsupported chain.")
+                snapshot_error = None
+                try:
+                    transaction = self._transaction_from_evm_authorization_snapshot(row)
+                except RuntimeError:
+                    transaction = None
+                    snapshot_error = "invalid_persisted_authorization"
+                results.append({
+                    "settlement_rowid": int(row["settlement_rowid"]),
+                    "settlement_id": row["settlement_id"],
+                    "operation_id": row["settlement_operation_id"],
+                    "chain_id": int(row["settlement_chain_id"]),
+                    "tx_hash": row["tx_hash"],
+                    "receipt_block_number": int(row["receipt_block_number"]),
+                    "receipt_block_hash": row["receipt_block_hash"],
+                    "accepted_checkpoint_number": int(row["accepted_checkpoint_number"]),
+                    "accepted_checkpoint_hash": row["accepted_checkpoint_hash"],
+                    "transaction": transaction,
+                    "snapshot_error": snapshot_error,
+                })
+            return results
+        finally:
+            connection.close()
+
+    def claim_evm_finality_watch(
+        self,
+        worker_id: str,
+        *,
+        lease_seconds: int = 300,
+        now: datetime | None = None,
+    ) -> dict[str, object] | None:
+        """Claim or resume one durable append-only settlement scan."""
+        if not isinstance(worker_id, str) or not worker_id or worker_id.strip() != worker_id or len(worker_id) > 100:
+            raise ValueError("worker_id must contain 1-100 non-whitespace characters.")
+        if type(lease_seconds) is not int or not 10 <= lease_seconds <= 900:
+            raise ValueError("lease_seconds must be between 10 and 900.")
+        if now is not None and (
+            not isinstance(now, datetime) or now.tzinfo is None or now.utcoffset() is None
+        ):
+            raise ValueError("now must be a timezone-aware datetime.")
+        timestamp = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        expires_at = (timestamp + timedelta(seconds=lease_seconds)).isoformat()
+        connection = self._connect()
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            state = connection.execute(
+                "SELECT * FROM evm_finality_watch_state WHERE chain_id = '11155111'"
+            ).fetchone()
+            if state is None:
+                raise RuntimeError("EVM finality watcher state is missing.")
+            current_expiry = (
+                datetime.fromisoformat(state["lease_expires_at"])
+                if state["lease_expires_at"] is not None else None
+            )
+            if (
+                state["lease_owner"] is not None
+                and state["lease_owner"] != worker_id
+                and current_expiry is not None
+                and current_expiry > timestamp
+            ):
+                connection.rollback()
+                return None
+            # Every successful claim gets a fresh fence, including a second
+            # process accidentally configured with the same worker_id.
+            fencing_token = int(state["fencing_token"]) + 1
+            watermark = state["scan_watermark_rowid"]
+            cursor = int(state["cursor_rowid"])
+            if watermark is None:
+                row = connection.execute(
+                    "SELECT COALESCE(MAX(rowid), 0) AS watermark FROM evm_settlements WHERE chain_id = '11155111'"
+                ).fetchone()
+                watermark = int(row["watermark"])
+                cursor = 0
+            connection.execute(
+                """UPDATE evm_finality_watch_state
+                SET cursor_rowid = ?, scan_watermark_rowid = ?,
+                    lease_owner = ?, lease_expires_at = ?, fencing_token = ?
+                WHERE chain_id = '11155111'""",
+                (cursor, watermark, worker_id, expires_at, fencing_token),
+            )
+            connection.commit()
+            return {
+                "worker_id": worker_id,
+                "fencing_token": fencing_token,
+                "cursor_rowid": cursor,
+                "scan_watermark_rowid": int(watermark),
+                "lease_expires_at": expires_at,
+            }
+        except Exception:
+            if connection.in_transaction:
+                connection.rollback()
+            raise
+        finally:
+            connection.close()
+
+    def advance_evm_finality_watch(
+        self,
+        worker_id: str,
+        fencing_token: int,
+        *,
+        last_rowid: int | None,
+        scan_complete: bool,
+        lease_seconds: int = 300,
+        now: datetime | None = None,
+    ) -> bool:
+        """Persist progress only for the current, unexpired watcher lease."""
+        if not isinstance(worker_id, str) or not worker_id or type(fencing_token) is not int or fencing_token < 1:
+            raise ValueError("watcher lease identity is invalid.")
+        if type(scan_complete) is not bool:
+            raise ValueError("scan_complete must be a boolean.")
+        if last_rowid is not None and (type(last_rowid) is not int or last_rowid < 1):
+            raise ValueError("last_rowid must be a positive integer or None.")
+        if type(lease_seconds) is not int or not 10 <= lease_seconds <= 900:
+            raise ValueError("lease_seconds must be between 10 and 900.")
+        if now is not None and (
+            not isinstance(now, datetime) or now.tzinfo is None or now.utcoffset() is None
+        ):
+            raise ValueError("now must be a timezone-aware datetime.")
+        timestamp = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        connection = self._connect()
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            state = connection.execute(
+                "SELECT * FROM evm_finality_watch_state WHERE chain_id = '11155111'"
+            ).fetchone()
+            if (
+                state is None
+                or state["lease_owner"] != worker_id
+                or int(state["fencing_token"]) != fencing_token
+                or state["lease_expires_at"] is None
+                or datetime.fromisoformat(state["lease_expires_at"]) <= timestamp
+            ):
+                connection.rollback()
+                return False
+            cursor = int(state["cursor_rowid"])
+            watermark = int(state["scan_watermark_rowid"])
+            if last_rowid is not None:
+                exists = connection.execute(
+                    """SELECT 1 FROM evm_settlements
+                    WHERE rowid = ? AND rowid > ? AND rowid <= ? AND chain_id = '11155111'""",
+                    (last_rowid, cursor, watermark),
+                ).fetchone()
+                if exists is None:
+                    raise RuntimeError("Watcher progress does not reference a settlement in the active scan.")
+                cursor = last_rowid
+            if scan_complete:
+                connection.execute(
+                    """UPDATE evm_finality_watch_state
+                    SET cursor_rowid = 0, scan_watermark_rowid = NULL,
+                        lease_owner = NULL, lease_expires_at = NULL
+                    WHERE chain_id = '11155111' AND lease_owner = ? AND fencing_token = ?""",
+                    (worker_id, fencing_token),
+                )
+            else:
+                connection.execute(
+                    """UPDATE evm_finality_watch_state
+                    SET cursor_rowid = ?, lease_expires_at = ?
+                    WHERE chain_id = '11155111' AND lease_owner = ? AND fencing_token = ?""",
+                    (
+                        cursor,
+                        (timestamp + timedelta(seconds=lease_seconds)).isoformat(),
+                        worker_id,
+                        fencing_token,
+                    ),
+                )
+            connection.commit()
+            return True
+        except Exception:
+            if connection.in_transaction:
+                connection.rollback()
+            raise
+        finally:
+            connection.close()
+
+    @staticmethod
+    def _evm_finality_snapshot_digest(connection: sqlite3.Connection) -> tuple[int, str]:
+        """Hash the immutable settlement evidence and authorization snapshots."""
+        rows = connection.execute(
+            """SELECT settlements.*, authorizations.canonical_json AS authorization_canonical_json
+            FROM evm_settlements AS settlements
+            LEFT JOIN evm_authorizations AS authorizations
+              ON authorizations.operation_id = settlements.operation_id
+            WHERE settlements.chain_id = '11155111'
+            ORDER BY settlements.rowid"""
+        ).fetchall()
+        material = json.dumps(
+            [dict(row) for row in rows],
+            ensure_ascii=True,
+            separators=(",", ":"),
+            sort_keys=True,
+        ).encode("utf-8")
+        return len(rows), hashlib.sha256(material).hexdigest()
+
+    @staticmethod
+    def _evm_finality_incident_watermark(connection: sqlite3.Connection) -> int:
+        row = connection.execute(
+            "SELECT COALESCE(MAX(rowid), 0) AS watermark FROM evm_chain_incidents WHERE chain_id = '11155111'"
+        ).fetchone()
+        return int(row["watermark"])
+
+    def get_evm_finality_reconciliation_snapshot(
+        self, limit: int = 100
+    ) -> dict[str, object]:
+        """Read a consistent, bounded snapshot for an explicit operator reconciliation."""
+        if type(limit) is not int or not 1 <= limit <= 100:
+            raise ValueError("limit must be an integer between 1 and 100.")
+        connection = self._connect()
+        try:
+            connection.execute("BEGIN")
+            settlement_count, snapshot_digest = self._evm_finality_snapshot_digest(connection)
+            incident_watermark = self._evm_finality_incident_watermark(connection)
+            if settlement_count > limit:
+                return {
+                    "settlement_count": settlement_count,
+                    "snapshot_digest": snapshot_digest,
+                    "incident_watermark": incident_watermark,
+                    "settlements": [],
+                    "complete": False,
+                }
+            rows = connection.execute(
+                """SELECT authorizations.*,
+                          settlements.settlement_id,
+                          settlements.chain_id AS settlement_chain_id,
+                          settlements.tx_hash,
+                          settlements.receipt_block_number,
+                          settlements.receipt_block_hash,
+                          settlements.accepted_checkpoint_number,
+                          settlements.accepted_checkpoint_hash,
+                          settlements.evidence_json
+                FROM evm_settlements AS settlements
+                LEFT JOIN evm_authorizations AS authorizations
+                  ON authorizations.operation_id = settlements.operation_id
+                WHERE settlements.chain_id = '11155111'
+                ORDER BY settlements.rowid"""
+            ).fetchall()
+            settlements: list[dict[str, object]] = []
+            for row in rows:
+                try:
+                    transaction = self._transaction_from_evm_authorization_snapshot(row)
+                    snapshot_error = None
+                except RuntimeError:
+                    transaction = None
+                    snapshot_error = "invalid_persisted_authorization"
+                settlements.append({
+                    "settlement_id": row["settlement_id"],
+                    "operation_id": row["operation_id"],
+                    "chain_id": int(row["settlement_chain_id"]),
+                    "tx_hash": row["tx_hash"],
+                    "receipt_block_number": int(row["receipt_block_number"]),
+                    "receipt_block_hash": row["receipt_block_hash"],
+                    "accepted_checkpoint_number": int(row["accepted_checkpoint_number"]),
+                    "accepted_checkpoint_hash": row["accepted_checkpoint_hash"],
+                    "transaction": transaction,
+                    "snapshot_error": snapshot_error,
+                })
+            if len(settlements) != settlement_count:
+                raise RuntimeError("Settlement and authorization snapshot is inconsistent.")
+            return {
+                "settlement_count": settlement_count,
+                "snapshot_digest": snapshot_digest,
+                "incident_watermark": incident_watermark,
+                "settlements": settlements,
+                "complete": True,
+            }
+        except Exception:
+            if connection.in_transaction:
+                connection.rollback()
+            raise
+        finally:
+            connection.close()
+
+    def record_evm_finality_reconciliation_check(
+        self,
+        *,
+        reconciliation_id: str,
+        settlement_id: str,
+        expected_pause_incident_id: str,
+        expected_snapshot_digest: str,
+        expected_incident_watermark: int,
+        evidence: dict[str, str],
+        actor_id: str = "owner-api",
+        now: datetime | None = None,
+    ) -> dict[str, object]:
+        """Append one successful dual-provider recheck, bound to the active pause and snapshot."""
+        for name, value in (
+            ("reconciliation_id", reconciliation_id),
+            ("settlement_id", settlement_id),
+            ("expected_pause_incident_id", expected_pause_incident_id),
+        ):
+            if not isinstance(value, str) or not value:
+                raise ValueError(f"{name} must be a non-empty string.")
+        if not re.fullmatch(r"[0-9a-f]{64}", expected_snapshot_digest):
+            raise ValueError("expected_snapshot_digest must be a lowercase SHA-256 digest.")
+        if actor_id != "owner-api":
+            raise ValueError("actor_id must be the authenticated owner principal.")
+        if not isinstance(evidence, dict) or not all(
+            isinstance(key, str) and isinstance(value, str)
+            for key, value in evidence.items()
+        ):
+            raise ValueError("reconciliation evidence must be a string-to-string mapping.")
+        if len(evidence) > 10 or any(
+            len(key) > 64 or len(value) > 512 for key, value in evidence.items()
+        ):
+            raise ValueError("reconciliation evidence exceeds its bounded schema.")
+        if now is not None and (
+            not isinstance(now, datetime) or now.tzinfo is None or now.utcoffset() is None
+        ):
+            raise ValueError("now must be a timezone-aware datetime.")
+        timestamp = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat()
+        incident_id = str(uuid.uuid5(
+            uuid.NAMESPACE_URL,
+            f"agentguard:manual-finality:{reconciliation_id}:{settlement_id}",
+        ))
+        stored_evidence = {
+            **evidence,
+            "actor_id": actor_id,
+            "pause_incident_id": expected_pause_incident_id,
+            "reconciliation_id": reconciliation_id,
+            "snapshot_digest": expected_snapshot_digest,
+        }
+        evidence_json = json.dumps(
+            stored_evidence, ensure_ascii=True, separators=(",", ":"), sort_keys=True
+        )
+        connection = self._connect()
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            pause = connection.execute(
+                "SELECT incident_id FROM evm_chain_pauses WHERE chain_id = '11155111'"
+            ).fetchone()
+            if pause is None or pause["incident_id"] != expected_pause_incident_id:
+                raise RuntimeError("The active Sepolia pause changed during reconciliation.")
+            _, current_digest = self._evm_finality_snapshot_digest(connection)
+            if current_digest != expected_snapshot_digest:
+                raise RuntimeError("The persisted settlement snapshot changed during reconciliation.")
+            if (
+                type(expected_incident_watermark) is not int
+                or expected_incident_watermark < 0
+            ):
+                raise ValueError("expected_incident_watermark must be a non-negative integer.")
+            new_incidents = connection.execute(
+                """SELECT incident_type, evidence_json FROM evm_chain_incidents
+                WHERE chain_id = '11155111' AND rowid > ?""",
+                (expected_incident_watermark,),
+            ).fetchall()
+            for new_incident in new_incidents:
+                try:
+                    new_evidence = json.loads(new_incident["evidence_json"])
+                except (TypeError, ValueError):
+                    raise RuntimeError("A new malformed incident prevents reconciliation.")
+                if (
+                    new_incident["incident_type"] != "MANUAL_RECONCILIATION_SETTLEMENT_VERIFIED"
+                    or new_evidence.get("reconciliation_id") != reconciliation_id
+                    or new_evidence.get("pause_incident_id") != expected_pause_incident_id
+                    or new_evidence.get("snapshot_digest") != expected_snapshot_digest
+                ):
+                    raise RuntimeError("A new chain incident occurred during reconciliation.")
+            settlement = connection.execute(
+                """SELECT operation_id FROM evm_settlements
+                WHERE settlement_id = ? AND chain_id = '11155111'""",
+                (settlement_id,),
+            ).fetchone()
+            if settlement is None:
+                raise ValueError("Accepted EVM settlement was not found.")
+            inserted = connection.execute(
+                """INSERT OR IGNORE INTO evm_chain_incidents (
+                    incident_id, chain_id, settlement_id, incident_type,
+                    evidence_json, detected_at, created_at
+                ) VALUES (?, '11155111', ?, 'MANUAL_RECONCILIATION_SETTLEMENT_VERIFIED', ?, ?, ?)""",
+                (incident_id, settlement_id, evidence_json, timestamp, timestamp),
+            ).rowcount == 1
+            if inserted:
+                operation = connection.execute(
+                    "SELECT status FROM gateway_operations WHERE operation_id = ?",
+                    (settlement["operation_id"],),
+                ).fetchone()
+                if operation is not None:
+                    self._insert_gateway_event(
+                        connection,
+                        settlement["operation_id"],
+                        operation["status"],
+                        operation["status"],
+                        "EVM_FINALITY_MANUAL_RECHECK_PASSED",
+                        "owner",
+                        actor_id,
+                        "Owner completed a dual-provider finality recheck.",
+                        timestamp,
+                    )
+            connection.commit()
+            return {"incident_id": incident_id, "created": inserted}
+        except Exception:
+            if connection.in_transaction:
+                connection.rollback()
+            raise
+        finally:
+            connection.close()
+
+    def complete_evm_finality_reconciliation(
+        self,
+        *,
+        expected_pause_incident_id: str,
+        expected_snapshot_digest: str,
+        expected_incident_watermark: int,
+        reconciliation_id: str,
+        verified_settlement_count: int,
+        actor_id: str,
+        reason: str,
+        now: datetime | None = None,
+    ) -> dict[str, object]:
+        """Append the operator resolution and remove the pause in one atomic transaction."""
+        if not isinstance(expected_pause_incident_id, str) or not expected_pause_incident_id:
+            raise ValueError("expected_pause_incident_id must be non-empty.")
+        if not isinstance(expected_snapshot_digest, str) or not re.fullmatch(
+            r"[0-9a-f]{64}", expected_snapshot_digest
+        ):
+            raise ValueError("expected_snapshot_digest must be a lowercase SHA-256 digest.")
+        if not isinstance(reconciliation_id, str) or not re.fullmatch(
+            r"[0-9a-f]{32}", reconciliation_id
+        ):
+            raise ValueError("reconciliation_id must be a 32-character lowercase hex value.")
+        if type(verified_settlement_count) is not int or not 0 <= verified_settlement_count <= 100:
+            raise ValueError("verified_settlement_count must be between 0 and 100.")
+        if actor_id != "owner-api":
+            raise ValueError("actor_id must be the authenticated owner principal.")
+        if not isinstance(reason, str) or not reason.strip() or len(reason.strip()) > 500:
+            raise ValueError("reason must contain 1-500 non-whitespace characters.")
+        if now is not None and (
+            not isinstance(now, datetime) or now.tzinfo is None or now.utcoffset() is None
+        ):
+            raise ValueError("now must be a timezone-aware datetime.")
+        timestamp = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat()
+        resolution_id = str(uuid.uuid4())
+        evidence = {
+            "actor_id": actor_id,
+            "reconciliation_id": reconciliation_id,
+            "reason": reason.strip(),
+            "previous_pause_incident_id": expected_pause_incident_id,
+            "verified_settlement_count": str(verified_settlement_count),
+            "snapshot_digest": expected_snapshot_digest,
+            "resolved_at": timestamp,
+        }
+        evidence_json = json.dumps(
+            evidence, ensure_ascii=True, separators=(",", ":"), sort_keys=True
+        )
+        connection = self._connect()
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            pause = connection.execute(
+                "SELECT incident_id FROM evm_chain_pauses WHERE chain_id = '11155111'"
+            ).fetchone()
+            if pause is None or pause["incident_id"] != expected_pause_incident_id:
+                raise RuntimeError("The active Sepolia pause changed; reconciliation was not applied.")
+            settlement_count, current_digest = self._evm_finality_snapshot_digest(connection)
+            if (
+                settlement_count != verified_settlement_count
+                or current_digest != expected_snapshot_digest
+            ):
+                raise RuntimeError("The persisted settlement snapshot changed during reconciliation.")
+            if type(expected_incident_watermark) is not int or expected_incident_watermark < 0:
+                raise ValueError("expected_incident_watermark must be a non-negative integer.")
+            new_incidents = connection.execute(
+                """SELECT incident_type, evidence_json FROM evm_chain_incidents
+                WHERE chain_id = '11155111' AND rowid > ?""",
+                (expected_incident_watermark,),
+            ).fetchall()
+            for new_incident in new_incidents:
+                try:
+                    new_evidence = json.loads(new_incident["evidence_json"])
+                except (TypeError, ValueError):
+                    raise RuntimeError("A new malformed incident prevents reconciliation.")
+                if (
+                    new_incident["incident_type"] != "MANUAL_RECONCILIATION_SETTLEMENT_VERIFIED"
+                    or new_evidence.get("reconciliation_id") != reconciliation_id
+                    or new_evidence.get("pause_incident_id") != expected_pause_incident_id
+                    or new_evidence.get("snapshot_digest") != expected_snapshot_digest
+                ):
+                    raise RuntimeError("A new chain incident occurred during reconciliation.")
+            settlement_ids = {
+                row["settlement_id"]
+                for row in connection.execute(
+                    "SELECT settlement_id FROM evm_settlements WHERE chain_id = '11155111'"
+                ).fetchall()
+            }
+            verified_ids: set[str] = set()
+            check_rows = connection.execute(
+                """SELECT settlement_id, evidence_json FROM evm_chain_incidents
+                WHERE chain_id = '11155111'
+                  AND incident_type = 'MANUAL_RECONCILIATION_SETTLEMENT_VERIFIED'"""
+            ).fetchall()
+            for check_row in check_rows:
+                try:
+                    check_evidence = json.loads(check_row["evidence_json"])
+                except (TypeError, ValueError):
+                    continue
+                if (
+                    check_evidence.get("reconciliation_id") == reconciliation_id
+                    and check_evidence.get("pause_incident_id") == expected_pause_incident_id
+                    and check_evidence.get("snapshot_digest") == expected_snapshot_digest
+                ):
+                    verified_ids.add(check_row["settlement_id"])
+            if verified_ids != settlement_ids:
+                raise RuntimeError("Every accepted settlement must have a successful recheck in this reconciliation.")
+            connection.execute(
+                """INSERT INTO evm_chain_incidents (
+                    incident_id, chain_id, settlement_id, incident_type,
+                    evidence_json, detected_at, created_at
+                ) VALUES (?, '11155111', NULL, 'MANUAL_RECONCILIATION_RESOLVED', ?, ?, ?)""",
+                (resolution_id, evidence_json, timestamp, timestamp),
+            )
+            deleted = connection.execute(
+                """DELETE FROM evm_chain_pauses
+                WHERE chain_id = '11155111' AND incident_id = ?""",
+                (expected_pause_incident_id,),
+            ).rowcount
+            if deleted != 1:
+                raise RuntimeError("The active Sepolia pause changed during reconciliation.")
+            connection.commit()
+            return {
+                "resolution_id": resolution_id,
+                "resumed": True,
+                "verified_settlement_count": settlement_count,
+                "snapshot_digest": current_digest,
+                "actor_id": actor_id,
+                "resolved_at": timestamp,
+            }
+        except Exception:
+            if connection.in_transaction:
+                connection.rollback()
+            raise
+        finally:
+            connection.close()
+
+    def record_evm_finality_incident(
+        self,
+        settlement_id: str,
+        incident_type: str,
+        evidence: dict[str, str],
+        now: datetime | None = None,
+    ) -> dict[str, object]:
+        """Append an idempotent finality incident and pause Sepolia atomically."""
+        allowed_types = {
+            "ACCEPTED_CHECKPOINT_CHANGED",
+            "SETTLEMENT_INCLUSION_CHANGED",
+            "FINALITY_RECHECK_FAILED",
+            "PERSISTED_EVIDENCE_INVALID",
+        }
+        if not isinstance(settlement_id, str) or not settlement_id:
+            raise ValueError("settlement_id must be a non-empty string.")
+        if incident_type not in allowed_types:
+            raise ValueError("Unsupported EVM finality incident type.")
+        if not isinstance(evidence, dict) or not all(
+            isinstance(key, str) and isinstance(value, str)
+            for key, value in evidence.items()
+        ):
+            raise ValueError("incident evidence must be a string-to-string mapping.")
+        if len(evidence) > 12 or any(len(key) > 64 or len(value) > 512 for key, value in evidence.items()):
+            raise ValueError("incident evidence exceeds its bounded schema.")
+        if now is not None and (
+            not isinstance(now, datetime) or now.tzinfo is None or now.utcoffset() is None
+        ):
+            raise ValueError("now must be a timezone-aware datetime.")
+        timestamp = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat()
+        canonical_evidence = json.dumps(
+            evidence, ensure_ascii=True, separators=(",", ":"), sort_keys=True
+        )
+        incident_material = json.dumps(
+            [settlement_id, incident_type, evidence.get("error_code", ""),
+             evidence.get("observed_checkpoint_hash", ""),
+             evidence.get("observed_inclusion_hash", ""),
+             evidence.get("provider_observations", "")],
+            ensure_ascii=True, separators=(",", ":"),
+        )
+        incident_id = str(uuid.uuid5(uuid.NAMESPACE_URL, "agentguard:sepolia:" + incident_material))
+        connection = self._connect()
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            settlement = connection.execute(
+                """SELECT operation_id FROM evm_settlements
+                WHERE settlement_id = ? AND chain_id = '11155111'""",
+                (settlement_id,),
+            ).fetchone()
+            if settlement is None:
+                raise ValueError("Accepted EVM settlement was not found.")
+            inserted = connection.execute(
+                """INSERT OR IGNORE INTO evm_chain_incidents (
+                    incident_id, chain_id, settlement_id, incident_type,
+                    evidence_json, detected_at, created_at
+                ) VALUES (?, '11155111', ?, ?, ?, ?, ?)""",
+                (incident_id, settlement_id, incident_type,
+                 canonical_evidence, timestamp, timestamp),
+            ).rowcount == 1
+            pause = connection.execute(
+                "SELECT incident_id FROM evm_chain_pauses WHERE chain_id = '11155111'"
+            ).fetchone()
+            if pause is None:
+                connection.execute(
+                    """INSERT INTO evm_chain_pauses
+                    (chain_id, incident_id, pause_reason, paused_at)
+                    VALUES ('11155111', ?, ?, ?)""",
+                    (incident_id, incident_type, timestamp),
+                )
+            if inserted:
+                operation_id = settlement["operation_id"]
+                operation = connection.execute(
+                    "SELECT status FROM gateway_operations WHERE operation_id = ?",
+                    (operation_id,),
+                ).fetchone()
+                if operation is not None:
+                    self._insert_gateway_event(
+                        connection, operation_id, operation["status"], operation["status"],
+                        "EVM_FINALITY_INCIDENT", "system", "evm-finality-watcher",
+                        f"Sepolia finality incident {incident_id} recorded; chain remains paused.",
+                        timestamp,
+                    )
+            connection.commit()
+            return {
+                "incident_id": incident_id,
+                "created": inserted,
+                "paused": True,
+                "active_pause_incident_id": incident_id if pause is None else pause["incident_id"],
+            }
+        except Exception:
+            if connection.in_transaction:
+                connection.rollback()
+            raise
+        finally:
+            connection.close()
+
+    def get_evm_finality_control_state(
+        self, limit: int = 50, offset: int = 0
+    ) -> dict[str, object]:
+        """Return bounded, read-only Sepolia pause and incident state."""
+        if type(limit) is not int or not 1 <= limit <= 100:
+            raise ValueError("limit must be an integer between 1 and 100.")
+        if type(offset) is not int or offset < 0 or offset > 1_000_000:
+            raise ValueError("offset must be a non-negative bounded integer.")
+        connection = self._connect()
+        try:
+            pause_row = connection.execute(
+                """SELECT chain_id, incident_id, pause_reason, paused_at
+                FROM evm_chain_pauses WHERE chain_id = '11155111'"""
+            ).fetchone()
+            total_incidents = connection.execute(
+                "SELECT COUNT(*) AS count FROM evm_chain_incidents WHERE chain_id = '11155111'"
+            ).fetchone()["count"]
+            total_settlements = connection.execute(
+                "SELECT COUNT(*) AS count FROM evm_settlements WHERE chain_id = '11155111'"
+            ).fetchone()["count"]
+            rows = connection.execute(
+                """SELECT incident_id, chain_id, settlement_id, incident_type,
+                          evidence_json, detected_at, created_at
+                FROM evm_chain_incidents
+                WHERE chain_id = '11155111'
+                ORDER BY created_at DESC, incident_id DESC
+                LIMIT ? OFFSET ?""",
+                (limit, offset),
+            ).fetchall()
+            incidents: list[dict[str, object]] = []
+            for row in rows:
+                try:
+                    evidence = json.loads(row["evidence_json"])
+                    if not isinstance(evidence, dict):
+                        raise ValueError("evidence must be an object")
+                    evidence_error = None
+                except (TypeError, ValueError):
+                    evidence = None
+                    evidence_error = "invalid_persisted_incident_evidence"
+                incidents.append({
+                    "incident_id": row["incident_id"],
+                    "chain_id": row["chain_id"],
+                    "settlement_id": row["settlement_id"],
+                    "incident_type": row["incident_type"],
+                    "evidence": evidence,
+                    "evidence_error": evidence_error,
+                    "detected_at": row["detected_at"],
+                    "created_at": row["created_at"],
+                })
+            return {
+                "active_pause": None if pause_row is None else dict(pause_row),
+                "incident_count": int(total_incidents),
+                "settlement_count": int(total_settlements),
+                "incidents": incidents,
+                "limit": limit,
+                "offset": offset,
+                "has_more": offset + len(rows) < total_incidents,
+            }
         finally:
             connection.close()
 

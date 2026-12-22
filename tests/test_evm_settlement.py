@@ -1,10 +1,12 @@
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
+import json
 import sqlite3
 import uuid
 from datetime import datetime, timedelta, timezone
 
 import pytest
+from fastapi.testclient import TestClient
 
 from agentguard.chains.rpc import (
     ChainStateVerifier,
@@ -19,6 +21,8 @@ from agentguard.chains.rpc import (
 from agentguard.chains.transactions import EVMTransaction
 from agentguard.policy import Policy
 from agentguard.storage import SQLitePolicyStore
+from agentguard.chains.watcher import EVMFinalityWatcher
+from agentguard.api import create_app
 
 
 SENDER = "0x" + "11" * 20
@@ -33,21 +37,22 @@ MAX_GAS_COST = MAX_FEE * GAS_LIMIT
 
 
 class FakeProvider:
-    def __init__(self, provider_id, transaction, receipt, *, timestamp=None, mismatch_block=False):
+    def __init__(self, provider_id, transaction, receipt, *, timestamp=None, mismatch_block=False, checkpoint_hash=CHECKPOINT_HASH):
         self.identity = ProviderIdentity(provider_id)
         self.transaction = transaction
         self.receipt = receipt
         self.timestamp = int(datetime.now(timezone.utc).timestamp()) - 5 if timestamp is None else timestamp
         self.mismatch_block = mismatch_block
+        self.checkpoint_hash = checkpoint_hash
 
     def get_chain_id(self, timeout=None):
         return 11155111
 
     def get_finalized_block(self, timeout=None):
-        return RPCBlock(100, CHECKPOINT_HASH, self.timestamp)
+        return RPCBlock(100, self.checkpoint_hash, self.timestamp)
 
     def get_block(self, number, timeout=None):
-        block_hash = CHECKPOINT_HASH if number == 100 else INCLUSION_HASH
+        block_hash = self.checkpoint_hash if number == 100 else INCLUSION_HASH
         if self.mismatch_block and number == self.receipt.block_number:
             block_hash = CHECKPOINT_HASH
         return RPCBlock(number, block_hash, self.timestamp)
@@ -107,7 +112,7 @@ def submit_and_claim(store, policy_id, *, nonce=7, key="settlement", now=None):
 
 
 def make_verifier(*, status=1, gas_used=21_000, gas_price=1_000_000_000,
-                  mismatch_block=False):
+                  mismatch_block=False, checkpoint_hash=CHECKPOINT_HASH):
     timestamp = int(datetime.now(timezone.utc).timestamp()) - 60
     transaction = RPCTransaction(
         transaction_hash=TX_HASH,
@@ -134,11 +139,11 @@ def make_verifier(*, status=1, gas_used=21_000, gas_price=1_000_000_000,
     )
     primary = FakeProvider(
         "primary", transaction, receipt, timestamp=timestamp,
-        mismatch_block=mismatch_block,
+        mismatch_block=mismatch_block, checkpoint_hash=checkpoint_hash,
     )
     secondary = FakeProvider(
         "secondary", transaction, receipt, timestamp=timestamp,
-        mismatch_block=mismatch_block,
+        mismatch_block=mismatch_block, checkpoint_hash=checkpoint_hash,
     )
     verifier = ChainStateVerifier(
         primary, secondary, VerifierConfig(max_provider_lag_blocks=32)
@@ -358,3 +363,382 @@ def test_canonical_block_disagreement_pauses_chain_and_blocks_new_authorizations
     )
     assert denied is not None and denied["allowed"] is False
     assert denied["reason_code"] == "chain_paused"
+
+
+
+def test_finality_watcher_detects_changed_inclusion_and_pauses_chain(tmp_path):
+    store, policy_id = make_store(tmp_path / "watcher-reorg.db")
+    operation = submit_and_claim(store, policy_id, key="watcher-reorg")
+    store.settle_evm_authorization(
+        operation["operation_id"], TX_HASH, make_verifier()
+    )
+
+    watcher = EVMFinalityWatcher(
+        store, make_verifier(mismatch_block=True), batch_size=10
+    )
+    result = watcher.run_once()
+
+    assert result.checked_count == 1
+    assert len(result.incident_ids) == 1
+    assert result.has_more is False
+    connection = store._connect()
+    try:
+        pause = connection.execute(
+            "SELECT incident_id FROM evm_chain_pauses WHERE chain_id = '11155111'"
+        ).fetchone()
+        incident = connection.execute(
+            "SELECT evidence_json FROM evm_chain_incidents"
+        ).fetchone()
+        incident_count = connection.execute(
+            "SELECT COUNT(*) FROM evm_chain_incidents"
+        ).fetchone()[0]
+    finally:
+        connection.close()
+    assert pause["incident_id"] == result.incident_ids[0]
+    assert incident_count == 1
+    evidence = json.loads(incident["evidence_json"])
+    provider_observations = json.loads(evidence["provider_observations"])
+    assert {item["provider_id"] for item in provider_observations} == {"primary", "secondary"}
+
+
+def test_finality_watcher_repeated_observation_is_idempotent(tmp_path):
+    store, policy_id = make_store(tmp_path / "watcher-idempotent.db")
+    operation = submit_and_claim(store, policy_id, key="watcher-idempotent")
+    store.settle_evm_authorization(
+        operation["operation_id"], TX_HASH, make_verifier()
+    )
+    watcher = EVMFinalityWatcher(
+        store, make_verifier(mismatch_block=True), batch_size=10
+    )
+
+    first = watcher.run_once()
+    second = watcher.run_once()
+
+    assert first.incident_ids == second.incident_ids
+    connection = store._connect()
+    try:
+        incident_count = connection.execute(
+            "SELECT COUNT(*) FROM evm_chain_incidents"
+        ).fetchone()[0]
+        event_count = connection.execute(
+            """SELECT COUNT(*) FROM gateway_operation_events
+            WHERE operation_id = ? AND event_type = 'EVM_FINALITY_INCIDENT'""",
+            (operation["operation_id"],),
+        ).fetchone()[0]
+    finally:
+        connection.close()
+    assert incident_count == 1
+    assert event_count == 1
+
+
+def test_finality_watcher_keeps_chain_unpaused_when_reverification_succeeds(tmp_path):
+    store, policy_id = make_store(tmp_path / "watcher-healthy.db")
+    operation = submit_and_claim(store, policy_id, key="watcher-healthy")
+    store.settle_evm_authorization(
+        operation["operation_id"], TX_HASH, make_verifier()
+    )
+
+    result = EVMFinalityWatcher(
+        store, make_verifier(), batch_size=10
+    ).run_once()
+
+    assert result.checked_count == 1
+    assert result.incident_ids == ()
+    connection = store._connect()
+    try:
+        pause_count = connection.execute(
+            "SELECT COUNT(*) FROM evm_chain_pauses"
+        ).fetchone()[0]
+    finally:
+        connection.close()
+    assert pause_count == 0
+
+
+
+def test_finality_watcher_detects_change_to_previously_accepted_checkpoint(tmp_path):
+    store, policy_id = make_store(tmp_path / "watcher-checkpoint.db")
+    operation = submit_and_claim(store, policy_id, key="watcher-checkpoint")
+    store.settle_evm_authorization(
+        operation["operation_id"], TX_HASH, make_verifier()
+    )
+
+    changed_checkpoint_hash = "0x" + "d" * 64
+    result = EVMFinalityWatcher(
+        store, make_verifier(checkpoint_hash=changed_checkpoint_hash), batch_size=10
+    ).run_once()
+
+    assert result.checked_count == 1
+    assert len(result.incident_ids) == 1
+    connection = store._connect()
+    try:
+        incident = connection.execute(
+            "SELECT evidence_json FROM evm_chain_incidents"
+        ).fetchone()
+    finally:
+        connection.close()
+    evidence = json.loads(incident["evidence_json"])
+    observations = json.loads(evidence["provider_observations"])
+    assert {item["block_hash"] for item in observations} == {changed_checkpoint_hash}
+
+
+def _pause_settled_operation_for_reconciliation(store, operation):
+    connection = store._connect()
+    try:
+        settlement = connection.execute(
+            "SELECT settlement_id FROM evm_settlements WHERE operation_id = ?",
+            (operation["operation_id"],),
+        ).fetchone()
+    finally:
+        connection.close()
+    assert settlement is not None
+    EVMFinalityWatcher(
+        store, make_verifier(mismatch_block=True), batch_size=10
+    ).run_once()
+    state = store.get_evm_finality_control_state(limit=10)
+    assert state["active_pause"] is not None
+    return settlement["settlement_id"], state["active_pause"]["incident_id"]
+
+
+def test_manual_finality_reconciliation_requires_each_settlement_check_and_appends_resolution(
+    tmp_path,
+):
+    store, policy_id = make_store(tmp_path / "manual-reconciliation.db")
+    operation = submit_and_claim(store, policy_id, key="manual-reconciliation")
+    store.settle_evm_authorization(operation["operation_id"], TX_HASH, make_verifier())
+    settlement_id, pause_incident_id = _pause_settled_operation_for_reconciliation(
+        store, operation
+    )
+    snapshot = store.get_evm_finality_reconciliation_snapshot()
+    assert snapshot["complete"] is True
+    assert snapshot["settlement_count"] == 1
+
+    reconciliation_id = uuid.uuid4().hex
+    with pytest.raises(RuntimeError, match="Every accepted settlement"):
+        store.complete_evm_finality_reconciliation(
+            expected_pause_incident_id=pause_incident_id,
+            expected_snapshot_digest=snapshot["snapshot_digest"],
+            expected_incident_watermark=snapshot["incident_watermark"],
+            reconciliation_id=reconciliation_id,
+            verified_settlement_count=1,
+            actor_id="owner-api",
+            reason="Operator inspected the incident and requested a recheck.",
+        )
+
+    verified = make_verifier().verify_persisted_settlement(
+        TX_HASH,
+        snapshot["settlements"][0]["transaction"],
+        snapshot["settlements"][0]["accepted_checkpoint_number"],
+        snapshot["settlements"][0]["accepted_checkpoint_hash"],
+        snapshot["settlements"][0]["receipt_block_number"],
+        snapshot["settlements"][0]["receipt_block_hash"],
+    )
+    store.record_evm_finality_reconciliation_check(
+        reconciliation_id=reconciliation_id,
+        settlement_id=settlement_id,
+        expected_pause_incident_id=pause_incident_id,
+        expected_snapshot_digest=snapshot["snapshot_digest"],
+        expected_incident_watermark=snapshot["incident_watermark"],
+        evidence={
+            "transaction_hash": TX_HASH,
+            "verified_checkpoint_number": str(verified.chain_state.checkpoint_number),
+            "verified_checkpoint_hash": verified.chain_state.checkpoint_hash,
+            "provider_ids": json.dumps(verified.chain_state.provider_ids),
+            "finalized_heights": json.dumps(verified.chain_state.finalized_heights),
+            "verified_inclusion_number": str(verified.inclusion_block.number),
+            "verified_inclusion_hash": verified.inclusion_block.block_hash,
+            "observed_at": verified.chain_state.observed_at.isoformat(),
+        },
+    )
+
+    result = store.complete_evm_finality_reconciliation(
+        expected_pause_incident_id=pause_incident_id,
+        expected_snapshot_digest=snapshot["snapshot_digest"],
+        expected_incident_watermark=snapshot["incident_watermark"],
+        reconciliation_id=reconciliation_id,
+        verified_settlement_count=1,
+        actor_id="owner-api",
+        reason="Operator inspected the incident and requested a recheck.",
+    )
+
+    assert result["resumed"] is True
+    state = store.get_evm_finality_control_state(limit=10)
+    assert state["active_pause"] is None
+    resolution = next(
+        item for item in state["incidents"]
+        if item["incident_type"] == "MANUAL_RECONCILIATION_RESOLVED"
+    )
+    assert resolution["evidence"]["actor_id"] == "owner-api"
+    assert resolution["evidence"]["reason"] == "Operator inspected the incident and requested a recheck."
+
+
+def test_new_incident_during_manual_reconciliation_prevents_resume(tmp_path):
+    store, policy_id = make_store(tmp_path / "manual-reconciliation-race.db")
+    operation = submit_and_claim(store, policy_id, key="manual-reconciliation-race")
+    store.settle_evm_authorization(operation["operation_id"], TX_HASH, make_verifier())
+    settlement_id, pause_incident_id = _pause_settled_operation_for_reconciliation(
+        store, operation
+    )
+    snapshot = store.get_evm_finality_reconciliation_snapshot()
+    reconciliation_id = uuid.uuid4().hex
+
+    store.record_evm_finality_incident(
+        settlement_id,
+        "FINALITY_RECHECK_FAILED",
+        {
+            "error_code": "RPC_TIMEOUT",
+            "settlement_id": settlement_id,
+            "transaction_hash": TX_HASH,
+            "accepted_checkpoint_number": "100",
+            "accepted_checkpoint_hash": CHECKPOINT_HASH,
+            "provider_observations": "[]",
+            "observed_at": datetime.now(timezone.utc).isoformat(),
+        },
+    )
+
+    with pytest.raises(RuntimeError, match="new chain incident"):
+        store.record_evm_finality_reconciliation_check(
+            reconciliation_id=reconciliation_id,
+            settlement_id=settlement_id,
+            expected_pause_incident_id=pause_incident_id,
+            expected_snapshot_digest=snapshot["snapshot_digest"],
+            expected_incident_watermark=snapshot["incident_watermark"],
+            evidence={"transaction_hash": TX_HASH},
+        )
+
+    assert store.get_evm_finality_control_state()["active_pause"] is not None
+
+
+def test_owner_api_can_resume_only_after_full_dual_provider_reconciliation(tmp_path):
+    store, policy_id = make_store(tmp_path / "manual-reconciliation-api.db")
+    operation = submit_and_claim(store, policy_id, key="manual-reconciliation-api")
+    store.settle_evm_authorization(operation["operation_id"], TX_HASH, make_verifier())
+    _, pause_incident_id = _pause_settled_operation_for_reconciliation(store, operation)
+    app = create_app(store, "owner-admin-token", make_verifier())
+
+    with TestClient(app) as client:
+        denied = client.post(
+            "/gateway/evm/finality/reconcile",
+            json={
+                "incident_id": pause_incident_id,
+                "reason": "Reviewed the incident and rechecked the accepted settlement.",
+            },
+        )
+        resumed = client.post(
+            "/gateway/evm/finality/reconcile",
+            json={
+                "incident_id": pause_incident_id,
+                "reason": "Reviewed the incident and rechecked the accepted settlement.",
+            },
+            headers={"Authorization": "Bearer owner-admin-token"},
+        )
+
+    assert denied.status_code == 401
+    assert resumed.status_code == 200
+    assert resumed.json()["status"] == "RESUMED"
+    assert resumed.json()["verified_settlement_count"] == 1
+    assert store.get_evm_finality_control_state()["active_pause"] is None
+
+
+def test_durable_finality_watcher_persists_cursor_and_fences_concurrent_workers(tmp_path):
+    store, policy_id = make_store(tmp_path / "durable-watcher.db")
+    operation = submit_and_claim(store, policy_id, key="durable-watcher")
+    store.settle_evm_authorization(operation["operation_id"], TX_HASH, make_verifier())
+    watcher = EVMFinalityWatcher(store, make_verifier(), batch_size=1)
+    base = datetime.now(timezone.utc)
+
+    first = watcher.run_durable_once("watcher-a", lease_seconds=60, now=base)
+    blocked = watcher.run_durable_once(
+        "watcher-b", lease_seconds=60, now=base + timedelta(seconds=1)
+    )
+    resumed = watcher.run_durable_once(
+        "watcher-b", lease_seconds=60, now=base + timedelta(seconds=61)
+    )
+
+    assert first is not None and first.checked_count == 1
+    assert first.has_more is True
+    assert blocked is None
+    assert resumed is not None and resumed.checked_count == 0
+    assert resumed.has_more is False
+    connection = store._connect()
+    try:
+        state = connection.execute(
+            "SELECT * FROM evm_finality_watch_state WHERE chain_id = '11155111'"
+        ).fetchone()
+    finally:
+        connection.close()
+    assert state["cursor_rowid"] == 0
+    assert state["scan_watermark_rowid"] is None
+    assert state["lease_owner"] is None
+
+
+def test_durable_finality_watcher_does_not_advance_cursor_after_unexpected_failure(tmp_path):
+    store, policy_id = make_store(tmp_path / "durable-watcher-failure.db")
+    operation = submit_and_claim(store, policy_id, key="durable-watcher-failure")
+    store.settle_evm_authorization(operation["operation_id"], TX_HASH, make_verifier())
+
+    class BrokenVerifier:
+        overall_timeout_seconds = 10.0
+
+        def verify_persisted_settlement(self, *args):
+            raise RuntimeError("unexpected verifier failure")
+
+    watcher = EVMFinalityWatcher(store, make_verifier(), batch_size=1)
+    watcher._verifier = BrokenVerifier()
+    base = datetime.now(timezone.utc)
+    with pytest.raises(RuntimeError, match="unexpected verifier failure"):
+        watcher.run_durable_once("watcher-crashed", lease_seconds=60, now=base)
+
+    connection = store._connect()
+    try:
+        state = connection.execute(
+            "SELECT cursor_rowid, scan_watermark_rowid FROM evm_finality_watch_state "
+            "WHERE chain_id = '11155111'"
+        ).fetchone()
+    finally:
+        connection.close()
+    assert state["cursor_rowid"] == 0
+    assert state["scan_watermark_rowid"] == 1
+
+    # A restarted process receives a healthy verifier and resumes the same batch.
+    watcher._verifier = make_verifier()
+    recovered = watcher.run_durable_once(
+        "watcher-restarted", lease_seconds=60, now=base + timedelta(seconds=61)
+    )
+    assert recovered is not None
+    assert recovered.checked_count == 1
+    assert recovered.has_more is True
+
+
+def test_finality_watch_and_reconciliation_do_not_skip_missing_authorization_rows(tmp_path):
+    store, policy_id = make_store(tmp_path / "missing-authorization.db")
+    operation = submit_and_claim(store, policy_id, key="missing-authorization")
+    store.settle_evm_authorization(operation["operation_id"], TX_HASH, make_verifier())
+
+    connection = store._connect()
+    try:
+        connection.execute("PRAGMA foreign_keys = OFF")
+        connection.execute(
+            "DELETE FROM evm_authorizations WHERE operation_id = ?",
+            (operation["operation_id"],),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    snapshot = store.get_evm_finality_reconciliation_snapshot()
+    assert snapshot["settlement_count"] == 1
+    assert snapshot["complete"] is True
+    assert snapshot["settlements"][0]["snapshot_error"] == "invalid_persisted_authorization"
+    assert snapshot["settlements"][0]["transaction"] is None
+
+    watched = EVMFinalityWatcher(
+        store, make_verifier(), batch_size=10
+    ).run_once()
+    assert watched.checked_count == 1
+    assert len(watched.incident_ids) == 1
+    state = store.get_evm_finality_control_state()
+    assert state["active_pause"] is not None
+    assert any(
+        incident["incident_type"] == "PERSISTED_EVIDENCE_INVALID"
+        for incident in state["incidents"]
+    )

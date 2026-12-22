@@ -1700,3 +1700,90 @@ async def test_evm_policy_creation_rejects_numeric_json_gas_caps(app, admin_toke
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         response = await create_policy(client, admin_token, payload)
     assert response.status_code == 422
+
+
+@pytest.mark.anyio
+async def test_evm_finality_inspection_is_owner_only_and_returns_bounded_incidents(
+    app, admin_token
+):
+    connection = app.state.store._connect()
+    try:
+        connection.execute(
+            """INSERT INTO evm_chain_incidents (
+                incident_id, chain_id, settlement_id, incident_type,
+                evidence_json, detected_at, created_at
+            ) VALUES (?, '11155111', NULL, ?, ?, ?, ?)""",
+            (
+                "inspection-incident",
+                "MANUAL_TEST_INCIDENT",
+                json.dumps({"error_code": "TEST", "provider_observations": "[]"}),
+                "2026-12-22T00:00:00+00:00",
+                "2026-12-22T00:00:00+00:00",
+            ),
+        )
+        connection.execute(
+            """INSERT INTO evm_chain_pauses (
+                chain_id, incident_id, pause_reason, paused_at
+            ) VALUES ('11155111', ?, ?, ?)""",
+            (
+                "inspection-incident",
+                "MANUAL_TEST_INCIDENT",
+                "2026-12-22T00:00:00+00:00",
+            ),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        denied = await client.get("/gateway/evm/finality")
+        allowed = await client.get(
+            "/gateway/evm/finality?limit=1&offset=0",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        invalid = await client.get(
+            "/gateway/evm/finality?limit=101",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+    assert denied.status_code == 401
+    assert allowed.status_code == 200
+    body = allowed.json()
+    assert body["active_pause"]["incident_id"] == "inspection-incident"
+    assert body["incident_count"] == 1
+    assert body["settlement_count"] == 0
+    assert body["incidents"][0]["evidence"]["error_code"] == "TEST"
+    assert invalid.status_code == 422
+
+
+@pytest.mark.anyio
+async def test_evm_finality_reconciliation_requires_owner_auth_and_dual_provider_config(
+    app, admin_token
+):
+    payload = {
+        "incident_id": "active-incident",
+        "reason": "Reviewed provider observations and accepted settlement history.",
+    }
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        denied = await client.post("/gateway/evm/finality/reconcile", json=payload)
+        unavailable = await client.post(
+            "/gateway/evm/finality/reconcile",
+            json=payload,
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+    assert denied.status_code == 401
+    assert unavailable.status_code == 503
+    assert "not configured" in unavailable.json()["detail"]
+
+
+def test_sepolia_finality_verifier_rejects_same_provider_endpoint(monkeypatch):
+    monkeypatch.setenv(
+        "AGENTGUARD_SEPOLIA_RPC_PRIMARY_URL", "https://rpc.example.test/v1/key"
+    )
+    monkeypatch.setenv(
+        "AGENTGUARD_SEPOLIA_RPC_SECONDARY_URL", "https://rpc.example.test/v1/key"
+    )
+
+    with pytest.raises(ValueError, match="distinct endpoint URLs"):
+        api_module._build_evm_finality_verifier_from_env()

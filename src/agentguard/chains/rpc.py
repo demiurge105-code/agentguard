@@ -50,10 +50,12 @@ class RPCProviderError(RuntimeError):
         provider_id: str,
         *,
         retryable: bool = False,
+        observations: tuple[tuple[str, int | None, str | None], ...] = (),
     ) -> None:
         self.code = code
         self.provider_id = provider_id
         self.retryable = retryable
+        self.observations = observations
         super().__init__(f"{code.value} from provider {provider_id}")
 
 
@@ -502,6 +504,13 @@ class ChainStateVerifier:
         self._providers = (provider_a, provider_b)
         self._config = config
 
+    @property
+    def overall_timeout_seconds(self) -> float:
+        """Conservative budget for one persisted-settlement recheck."""
+        # verify_persisted_settlement performs settlement evidence verification
+        # and a second independent accepted-checkpoint verification.
+        return 2.0 * float(self._config.overall_timeout_seconds)
+
     def _timeout(self, deadline: float) -> float:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -526,7 +535,14 @@ class ChainStateVerifier:
         if any(block.number != checkpoint for block in blocks):
             raise RPCProviderError(RPCErrorCode.INVALID_RPC_RESPONSE, "verifier")
         if blocks[0].block_hash != blocks[1].block_hash:
-            raise RPCProviderError(RPCErrorCode.BLOCK_HASH_MISMATCH, "verifier")
+            raise RPCProviderError(
+                RPCErrorCode.BLOCK_HASH_MISMATCH,
+                "verifier",
+                observations=tuple(
+                    (provider.identity.provider_id, block.number, block.block_hash)
+                    for provider, block in zip(self._providers, blocks)
+                ),
+            )
         return VerifiedChainState(
             SEPOLIA_CHAIN_ID, checkpoint, blocks[0].block_hash,
             (self._providers[0].identity.provider_id, self._providers[1].identity.provider_id),
@@ -566,7 +582,14 @@ class ChainStateVerifier:
             or block.block_hash != chain_state.checkpoint_hash
             for block in prior_blocks
         ):
-            raise RPCProviderError(RPCErrorCode.BLOCK_HASH_MISMATCH, "verifier")
+            raise RPCProviderError(
+                RPCErrorCode.BLOCK_HASH_MISMATCH,
+                "verifier",
+                observations=tuple(
+                    (provider.identity.provider_id, block.number, block.block_hash)
+                    for provider, block in zip(self._providers, prior_blocks)
+                ),
+            )
 
         transactions = tuple(
             p.get_transaction(tx_hash, self._timeout(deadline))
@@ -589,7 +612,14 @@ class ChainStateVerifier:
             for p in self._providers
         )
         if any(block.number != first.block_number or block.block_hash != first.block_hash for block in included_blocks):
-            raise RPCProviderError(RPCErrorCode.BLOCK_HASH_MISMATCH, "verifier")
+            raise RPCProviderError(
+                RPCErrorCode.BLOCK_HASH_MISMATCH,
+                "verifier",
+                observations=tuple(
+                    (provider.identity.provider_id, block.number, block.block_hash)
+                    for provider, block in zip(self._providers, included_blocks)
+                ),
+            )
         if first.transaction_type != 2 or any(
             value is None for value in (
                 first.gas_limit, first.max_fee_per_gas,
@@ -699,13 +729,78 @@ class ChainStateVerifier:
             or blocks[0].number != receipt.block_number
             or blocks[0].block_hash != receipt.block_hash
         ):
-            raise RPCProviderError(RPCErrorCode.BLOCK_HASH_MISMATCH, "verifier")
+            raise RPCProviderError(
+                RPCErrorCode.BLOCK_HASH_MISMATCH,
+                "verifier",
+                observations=tuple(
+                    (provider.identity.provider_id, block.number, block.block_hash)
+                    for provider, block in zip(self._providers, blocks)
+                ),
+            )
         try:
             return VerifiedSettlementEvidence(
                 chain_state, transaction, receipt, blocks[0]
             )
         except ValueError:
             raise RPCProviderError(RPCErrorCode.INVALID_RPC_RESPONSE, "verifier") from None
+
+    def verify_persisted_settlement(
+        self,
+        tx_hash: str,
+        authorized_transaction: EVMTransaction,
+        accepted_checkpoint_number: int,
+        accepted_checkpoint_hash: str,
+        accepted_inclusion_number: int,
+        accepted_inclusion_hash: str,
+    ) -> VerifiedSettlementEvidence:
+        """Re-check both the accepted checkpoint and the settlement's inclusion."""
+        if type(accepted_checkpoint_number) is not int or accepted_checkpoint_number < 0:
+            raise ValueError("accepted_checkpoint_number must be a non-negative integer.")
+        if type(accepted_inclusion_number) is not int or accepted_inclusion_number < 0:
+            raise ValueError("accepted_inclusion_number must be a non-negative integer.")
+        accepted_checkpoint_hash = _hash(accepted_checkpoint_hash, "accepted_checkpoint_hash")
+        accepted_inclusion_hash = _hash(accepted_inclusion_hash, "accepted_inclusion_hash")
+        if accepted_inclusion_number > accepted_checkpoint_number:
+            raise ValueError("accepted inclusion cannot be above its accepted checkpoint.")
+
+        evidence = self.verify_settlement_evidence(tx_hash, authorized_transaction)
+        if (
+            evidence.inclusion_block.number != accepted_inclusion_number
+            or evidence.inclusion_block.block_hash != accepted_inclusion_hash
+        ):
+            raise RPCProviderError(
+                RPCErrorCode.BLOCK_HASH_MISMATCH,
+                "verifier",
+                observations=tuple(
+                    (provider.identity.provider_id,
+                     evidence.inclusion_block.number,
+                     evidence.inclusion_block.block_hash)
+                    for provider in self._providers
+                ),
+            )
+
+        deadline = time.monotonic() + self._config.overall_timeout_seconds
+        current_state = self._verify_chain_state(deadline)
+        if current_state.checkpoint_number < accepted_checkpoint_number:
+            raise RPCProviderError(RPCErrorCode.BLOCK_HASH_MISMATCH, "verifier")
+        accepted_blocks = tuple(
+            provider.get_block(accepted_checkpoint_number, self._timeout(deadline))
+            for provider in self._providers
+        )
+        if any(
+            block.number != accepted_checkpoint_number
+            or block.block_hash != accepted_checkpoint_hash
+            for block in accepted_blocks
+        ):
+            raise RPCProviderError(
+                RPCErrorCode.BLOCK_HASH_MISMATCH,
+                "verifier",
+                observations=tuple(
+                    (provider.identity.provider_id, block.number, block.block_hash)
+                    for provider, block in zip(self._providers, accepted_blocks)
+                ),
+            )
+        return evidence
 
     def verify_receipt(self, tx_hash: str, chain_state: VerifiedChainState) -> RPCReceipt:
         tx_hash = _hash(tx_hash, "transaction_hash")
