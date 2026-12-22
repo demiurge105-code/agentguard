@@ -50,10 +50,12 @@ class RPCProviderError(RuntimeError):
         provider_id: str,
         *,
         retryable: bool = False,
+        observations: tuple[tuple[str, int | None, str | None], ...] = (),
     ) -> None:
         self.code = code
         self.provider_id = provider_id
         self.retryable = retryable
+        self.observations = observations
         super().__init__(f"{code.value} from provider {provider_id}")
 
 
@@ -731,7 +733,16 @@ class ChainStateVerifier:
             evidence.inclusion_block.number != accepted_inclusion_number
             or evidence.inclusion_block.block_hash != accepted_inclusion_hash
         ):
-            raise RPCProviderError(RPCErrorCode.BLOCK_HASH_MISMATCH, "verifier")
+            raise RPCProviderError(
+                RPCErrorCode.BLOCK_HASH_MISMATCH,
+                "verifier",
+                observations=tuple(
+                    (provider.identity.provider_id,
+                     evidence.inclusion_block.number,
+                     evidence.inclusion_block.block_hash)
+                    for provider in self._providers
+                ),
+            )
 
         deadline = time.monotonic() + self._config.overall_timeout_seconds
         current_state = self._verify_chain_state(deadline)
@@ -746,7 +757,14 @@ class ChainStateVerifier:
             or block.block_hash != accepted_checkpoint_hash
             for block in accepted_blocks
         ):
-            raise RPCProviderError(RPCErrorCode.BLOCK_HASH_MISMATCH, "verifier")
+            raise RPCProviderError(
+                RPCErrorCode.BLOCK_HASH_MISMATCH,
+                "verifier",
+                observations=tuple(
+                    (provider.identity.provider_id, block.number, block.block_hash)
+                    for provider, block in zip(self._providers, accepted_blocks)
+                ),
+            )
         return evidence
 
     def verify_receipt(self, tx_hash: str, chain_state: VerifiedChainState) -> RPCReceipt:
