@@ -254,6 +254,38 @@ def test_revision_sequence_and_accounting_idempotency_are_enforced(tmp_path):
         connection.close()
 
 
+def test_revision_foreign_key_rejects_orphan_settlement(tmp_path):
+    path = tmp_path / "reorg-orphan-reference.db"
+    _seed_v1_settlement_database(path)
+    SQLitePolicyStore(path)
+
+    connection = sqlite3.connect(path)
+    try:
+        connection.row_factory = sqlite3.Row
+        original = connection.execute(
+            "SELECT * FROM evm_settlement_revisions WHERE settlement_id = ?",
+            (SETTLEMENT_ID,),
+        ).fetchone()
+        values = dict(original)
+        values.update(
+            {
+                "revision_id": "orphan-revision",
+                "settlement_id": "missing-settlement",
+                "idempotency_key": "orphan-revision",
+            }
+        )
+        connection.execute("PRAGMA foreign_keys = ON")
+        columns = list(values)
+        with pytest.raises(sqlite3.IntegrityError, match="FOREIGN KEY"):
+            connection.execute(
+                f"INSERT INTO evm_settlement_revisions ({', '.join(columns)}) "
+                f"VALUES ({', '.join('?' for _ in columns)})",
+                [values[column] for column in columns],
+            )
+    finally:
+        connection.close()
+
+
 def test_malformed_legacy_evidence_rolls_back_reorg_schema_migration(tmp_path):
     path = tmp_path / "reorg-migration-rollback.db"
     _seed_v1_settlement_database(path, evidence_json="not-json")
