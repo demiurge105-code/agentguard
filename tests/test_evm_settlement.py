@@ -820,6 +820,30 @@ def test_reconciliation_snapshot_digest_binds_linked_mutable_records(
     assert after["snapshot_digest"] != before["snapshot_digest"]
 
 
+
+def test_reconciliation_snapshot_digest_binds_active_pause_identity(tmp_path):
+    store, policy_id, operation = _create_settled_snapshot_fixture(
+        tmp_path, "digest-active-pause"
+    )
+    _, pause_incident_id = _pause_settled_operation_for_reconciliation(store, operation)
+    before = store.get_evm_finality_reconciliation_snapshot()
+
+    connection = store._connect()
+    try:
+        connection.execute(
+            """UPDATE evm_chain_pauses SET pause_reason = 'changed'
+            WHERE chain_id = '11155111' AND incident_id = ?""",
+            (pause_incident_id,),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    after = store.get_evm_finality_reconciliation_snapshot()
+    assert after["snapshot_digest"] != before["snapshot_digest"]
+
+
+
 def test_reconciliation_snapshot_digest_binds_revisions_and_accounting_entries(tmp_path):
     store, policy_id, operation = _create_settled_snapshot_fixture(
         tmp_path, "digest-revisions-accounting"
