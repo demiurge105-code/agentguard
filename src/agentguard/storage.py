@@ -1896,6 +1896,7 @@ class SQLitePolicyStore:
         *,
         expected_pause_incident_id: str,
         expected_snapshot_digest: str,
+        reconciliation_id: str,
         verified_settlement_count: int,
         actor_id: str,
         reason: str,
@@ -1908,6 +1909,10 @@ class SQLitePolicyStore:
             r"[0-9a-f]{64}", expected_snapshot_digest
         ):
             raise ValueError("expected_snapshot_digest must be a lowercase SHA-256 digest.")
+        if not isinstance(reconciliation_id, str) or not re.fullmatch(
+            r"[0-9a-f]{32}", reconciliation_id
+        ):
+            raise ValueError("reconciliation_id must be a 32-character lowercase hex value.")
         if type(verified_settlement_count) is not int or not 0 <= verified_settlement_count <= 100:
             raise ValueError("verified_settlement_count must be between 0 and 100.")
         if actor_id != "owner-api":
@@ -1922,6 +1927,7 @@ class SQLitePolicyStore:
         resolution_id = str(uuid.uuid4())
         evidence = {
             "actor_id": actor_id,
+            "reconciliation_id": reconciliation_id,
             "reason": reason.strip(),
             "previous_pause_incident_id": expected_pause_incident_id,
             "verified_settlement_count": str(verified_settlement_count),
@@ -1945,6 +1951,31 @@ class SQLitePolicyStore:
                 or current_digest != expected_snapshot_digest
             ):
                 raise RuntimeError("The persisted settlement snapshot changed during reconciliation.")
+            settlement_ids = {
+                row["settlement_id"]
+                for row in connection.execute(
+                    "SELECT settlement_id FROM evm_settlements WHERE chain_id = '11155111'"
+                ).fetchall()
+            }
+            verified_ids: set[str] = set()
+            check_rows = connection.execute(
+                """SELECT settlement_id, evidence_json FROM evm_chain_incidents
+                WHERE chain_id = '11155111'
+                  AND incident_type = 'MANUAL_RECONCILIATION_SETTLEMENT_VERIFIED'"""
+            ).fetchall()
+            for check_row in check_rows:
+                try:
+                    check_evidence = json.loads(check_row["evidence_json"])
+                except (TypeError, ValueError):
+                    continue
+                if (
+                    check_evidence.get("reconciliation_id") == reconciliation_id
+                    and check_evidence.get("pause_incident_id") == expected_pause_incident_id
+                    and check_evidence.get("snapshot_digest") == expected_snapshot_digest
+                ):
+                    verified_ids.add(check_row["settlement_id"])
+            if verified_ids != settlement_ids:
+                raise RuntimeError("Every accepted settlement must have a successful recheck in this reconciliation.")
             connection.execute(
                 """INSERT INTO evm_chain_incidents (
                     incident_id, chain_id, settlement_id, incident_type,
