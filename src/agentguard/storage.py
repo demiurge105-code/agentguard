@@ -2126,7 +2126,15 @@ class SQLitePolicyStore:
                 "evidence_json", "accepted_at", "created_at",
             )
             if (
-                baseline["resolution_type"] != "INITIAL_SETTLEMENT"
+                baseline["revision_id"] != f"rev0:{settlement['settlement_id']}"
+                or baseline["previous_revision_id"] is not None
+                or baseline["resolution_type"] != "INITIAL_SETTLEMENT"
+                or baseline["incident_id"] is not None
+                or baseline["resolution_id"] is not None
+                or baseline["operator_principal"] is not None
+                or baseline["idempotency_key"] != (
+                    f"settlement:{settlement['settlement_id']}:revision:0"
+                )
                 or any(baseline[field] != settlement[field] for field in baseline_fields)
             ):
                 raise RuntimeError(
