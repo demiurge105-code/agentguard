@@ -319,7 +319,8 @@ def initialise_evm_reorg_schema(connection: sqlite3.Connection) -> None:
                     FOREIGN KEY (settlement_id, revision_id)
                         REFERENCES evm_settlement_revisions(settlement_id, revision_id),
                     FOREIGN KEY (incident_id) REFERENCES evm_chain_incidents(incident_id),
-                    FOREIGN KEY (settlement_id, reverses_revision_id)\n                        REFERENCES evm_settlement_revisions(settlement_id, revision_id),
+                    FOREIGN KEY (settlement_id, reverses_revision_id)
+                        REFERENCES evm_settlement_revisions(settlement_id, revision_id),
                     CHECK (
                         (entry_kind = 'SETTLEMENT_REVERSAL' AND direction = 'CREDIT'
                          AND reverses_revision_id IS NOT NULL)
