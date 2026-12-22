@@ -50,6 +50,109 @@ class EVMFinalityWatcher:
         self._verifier: _SettlementVerifier = verifier
         self._batch_size = batch_size
 
+    def run_durable_once(
+        self,
+        worker_id: str,
+        *,
+        lease_seconds: int = 300,
+        now: datetime | None = None,
+    ) -> WatcherRun | None:
+        """Process one batch using a persistent cursor and fenced SQLite lease.
+
+        A failed observation is advanced only after its incident evidence commits.
+        Unexpected failures leave the cursor unchanged so the batch is retried.
+        """
+        claim = self._store.claim_evm_finality_watch(
+            worker_id, lease_seconds=lease_seconds, now=now
+        )
+        if claim is None:
+            return None
+        cursor = int(claim["cursor_rowid"])
+        watermark = int(claim["scan_watermark_rowid"])
+        fencing_token = int(claim["fencing_token"])
+        rows = self._store.get_evm_settlements_for_watch(
+            self._batch_size,
+            after_rowid=cursor,
+            through_rowid=watermark,
+        )
+        incident_ids: list[str] = []
+        timestamp = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat()
+        for row in rows:
+            if row["snapshot_error"] is not None:
+                result = self._store.record_evm_finality_incident(
+                    row["settlement_id"],
+                    "PERSISTED_EVIDENCE_INVALID",
+                    {
+                        "error_code": "PERSISTED_EVIDENCE_INVALID",
+                        "settlement_id": row["settlement_id"],
+                        "transaction_hash": row["tx_hash"],
+                        "accepted_checkpoint_number": str(row["accepted_checkpoint_number"]),
+                        "accepted_checkpoint_hash": row["accepted_checkpoint_hash"],
+                        "provider_observations": "[]",
+                        "observed_at": timestamp,
+                    },
+                    now=now,
+                )
+                incident_ids.append(str(result["incident_id"]))
+                continue
+            try:
+                self._verifier.verify_persisted_settlement(
+                    row["tx_hash"],
+                    row["transaction"],
+                    row["accepted_checkpoint_number"],
+                    row["accepted_checkpoint_hash"],
+                    row["receipt_block_number"],
+                    row["receipt_block_hash"],
+                )
+            except RPCProviderError as error:
+                result = self._store.record_evm_finality_incident(
+                    row["settlement_id"],
+                    "FINALITY_RECHECK_FAILED",
+                    {
+                        "error_code": error.code.value,
+                        "provider_id": error.provider_id,
+                        "settlement_id": row["settlement_id"],
+                        "transaction_hash": row["tx_hash"],
+                        "accepted_checkpoint_number": str(row["accepted_checkpoint_number"]),
+                        "accepted_checkpoint_hash": row["accepted_checkpoint_hash"],
+                        "provider_observations": json.dumps(
+                            [
+                                {
+                                    "provider_id": provider_id,
+                                    "block_number": block_number,
+                                    "block_hash": block_hash,
+                                }
+                                for provider_id, block_number, block_hash in error.observations
+                            ],
+                            ensure_ascii=True,
+                            separators=(",", ":"),
+                            sort_keys=True,
+                        ),
+                        "observed_at": timestamp,
+                    },
+                    now=now,
+                )
+                incident_ids.append(str(result["incident_id"]))
+
+        last_rowid = int(rows[-1]["settlement_rowid"]) if rows else None
+        scan_complete = len(rows) < self._batch_size
+        advanced = self._store.advance_evm_finality_watch(
+            worker_id,
+            fencing_token,
+            last_rowid=last_rowid,
+            scan_complete=scan_complete,
+            lease_seconds=lease_seconds,
+            now=now,
+        )
+        if not advanced:
+            raise RuntimeError("EVM finality watcher lease was lost before cursor advancement.")
+        return WatcherRun(
+            checked_count=len(rows),
+            incident_ids=tuple(incident_ids),
+            next_offset=0 if scan_complete else last_rowid or cursor,
+            has_more=not scan_complete,
+        )
+
     def run_once(
         self,
         *,
