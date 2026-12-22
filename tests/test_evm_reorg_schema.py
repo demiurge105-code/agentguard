@@ -39,7 +39,7 @@ def _seed_v1_settlement_database(path, *, evidence_json='{"source":"test"}'):
                 SETTLEMENT_ID, "operation-schema-test", "11155111",
                 "0x" + "a" * 40, "7", TX_HASH, TX_DIGEST,
                 "2026-12-21", "2026-12-21", "100", "50", "2", "52",
-                1, "21000", "1000", "100", BLOCK_HASH, "110",
+                1, "2", "1", "100", BLOCK_HASH, "110",
                 CHECKPOINT_HASH, "primary", "secondary", "verifier-v1",
                 1, evidence_json, "2026-12-21T10:00:00+00:00",
                 "2026-12-21T10:00:00+00:00",
