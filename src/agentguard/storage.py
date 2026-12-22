@@ -2226,14 +2226,16 @@ class SQLitePolicyStore:
             ).fetchone()
             if pause is None or pause["incident_id"] != expected_pause_incident_id:
                 raise RuntimeError("The active Sepolia pause changed during reconciliation.")
-            _, current_digest = self._evm_finality_snapshot_digest(connection)
-            if current_digest != expected_snapshot_digest:
-                raise RuntimeError("The persisted settlement snapshot changed during reconciliation.")
             if (
                 type(expected_incident_watermark) is not int
                 or expected_incident_watermark < 0
             ):
                 raise ValueError("expected_incident_watermark must be a non-negative integer.")
+            _, current_digest = self._evm_finality_snapshot_digest(
+                connection, expected_incident_watermark
+            )
+            if current_digest != expected_snapshot_digest:
+                raise RuntimeError("The persisted settlement snapshot changed during reconciliation.")
             new_incidents = connection.execute(
                 """SELECT incident_type, evidence_json FROM evm_chain_incidents
                 WHERE chain_id = '11155111' AND rowid > ?""",
@@ -2346,14 +2348,16 @@ class SQLitePolicyStore:
             ).fetchone()
             if pause is None or pause["incident_id"] != expected_pause_incident_id:
                 raise RuntimeError("The active Sepolia pause changed; reconciliation was not applied.")
-            settlement_count, current_digest = self._evm_finality_snapshot_digest(connection)
+            if type(expected_incident_watermark) is not int or expected_incident_watermark < 0:
+                raise ValueError("expected_incident_watermark must be a non-negative integer.")
+            settlement_count, current_digest = self._evm_finality_snapshot_digest(
+                connection, expected_incident_watermark
+            )
             if (
                 settlement_count != verified_settlement_count
                 or current_digest != expected_snapshot_digest
             ):
                 raise RuntimeError("The persisted settlement snapshot changed during reconciliation.")
-            if type(expected_incident_watermark) is not int or expected_incident_watermark < 0:
-                raise ValueError("expected_incident_watermark must be a non-negative integer.")
             new_incidents = connection.execute(
                 """SELECT incident_type, evidence_json FROM evm_chain_incidents
                 WHERE chain_id = '11155111' AND rowid > ?""",
