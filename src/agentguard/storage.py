@@ -1914,30 +1914,184 @@ class SQLitePolicyStore:
             connection.close()
 
     @staticmethod
-    def _evm_finality_snapshot_digest(connection: sqlite3.Connection) -> tuple[int, str]:
-        """Hash the immutable settlement evidence and authorization snapshots."""
-        rows = connection.execute(
-            """SELECT settlements.*, authorizations.canonical_json AS authorization_canonical_json
-            FROM evm_settlements AS settlements
-            LEFT JOIN evm_authorizations AS authorizations
-              ON authorizations.operation_id = settlements.operation_id
-            WHERE settlements.chain_id = '11155111'
-            ORDER BY settlements.rowid"""
-        ).fetchall()
-        material = json.dumps(
-            [dict(row) for row in rows],
-            ensure_ascii=True,
-            separators=(",", ":"),
-            sort_keys=True,
-        ).encode("utf-8")
-        return len(rows), hashlib.sha256(material).hexdigest()
-
-    @staticmethod
     def _evm_finality_incident_watermark(connection: sqlite3.Connection) -> int:
         row = connection.execute(
             "SELECT COALESCE(MAX(rowid), 0) AS watermark FROM evm_chain_incidents WHERE chain_id = '11155111'"
         ).fetchone()
         return int(row["watermark"])
+
+    @staticmethod
+    def _evm_finality_snapshot_digest(
+        connection: sqlite3.Connection,
+        incident_watermark: int | None = None,
+    ) -> tuple[int, str]:
+        """Hash every linked Sepolia accounting and authorization record.
+
+        The caller supplies the incident watermark captured by the initial
+        snapshot. Successful reconciliation-check incidents appended after
+        that watermark are intentionally excluded; the write path separately
+        validates every post-watermark incident against the active session.
+        """
+        if incident_watermark is None:
+            incident_watermark = SQLitePolicyStore._evm_finality_incident_watermark(
+                connection
+            )
+        if type(incident_watermark) is not int or incident_watermark < 0:
+            raise ValueError("incident_watermark must be a non-negative integer.")
+
+        settlements = connection.execute(
+            """SELECT * FROM evm_settlements
+            WHERE chain_id = '11155111'
+            ORDER BY settlement_id"""
+        ).fetchall()
+        material: dict[str, object] = {
+            "chain_id": "11155111",
+            "incident_watermark": incident_watermark,
+            "active_pause": None,
+            "incidents": [],
+            "settlements": [],
+        }
+        pause = connection.execute(
+            "SELECT * FROM evm_chain_pauses WHERE chain_id = '11155111'"
+        ).fetchall()
+        if len(pause) > 1:
+            raise RuntimeError("Sepolia has ambiguous active pause records.")
+        if pause:
+            material["active_pause"] = dict(pause[0])
+
+        incidents = connection.execute(
+            """SELECT rowid AS incident_rowid, * FROM evm_chain_incidents
+            WHERE chain_id = '11155111' AND rowid <= ?
+            ORDER BY rowid""",
+            (incident_watermark,),
+        ).fetchall()
+        material["incidents"] = [dict(row) for row in incidents]
+
+        linked_row_count = len(settlements) + len(incidents) + len(pause)
+        for settlement in settlements:
+            operation_id = settlement["operation_id"]
+            authorization_rows = connection.execute(
+                "SELECT * FROM evm_authorizations WHERE operation_id = ?",
+                (operation_id,),
+            ).fetchall()
+            operation_rows = connection.execute(
+                "SELECT * FROM gateway_operations WHERE operation_id = ?",
+                (operation_id,),
+            ).fetchall()
+            if len(authorization_rows) != 1 or len(operation_rows) != 1:
+                raise RuntimeError(
+                    "Accepted Sepolia settlement has missing or ambiguous authorization/operation records."
+                )
+            authorization = authorization_rows[0]
+            operation = operation_rows[0]
+            if authorization["policy_id"] != operation["policy_id"]:
+                raise RuntimeError("EVM authorization and operation policy identities differ.")
+
+            policy_rows = connection.execute(
+                "SELECT * FROM policies WHERE policy_id = ?",
+                (authorization["policy_id"],),
+            ).fetchall()
+            if len(policy_rows) != 1:
+                raise RuntimeError("Accepted EVM settlement has a missing or ambiguous policy.")
+            policy = policy_rows[0]
+
+            reservation_rows = connection.execute(
+                """SELECT * FROM daily_reservations
+                WHERE policy_id = ? AND request_id = ?""",
+                (authorization["policy_id"], f"gateway:{operation_id}"),
+            ).fetchall()
+            if len(reservation_rows) != 1:
+                raise RuntimeError(
+                    "Accepted EVM settlement has a missing or ambiguous budget reservation."
+                )
+            reservation = reservation_rows[0]
+
+            occupancy_rows = connection.execute(
+                "SELECT * FROM evm_nonce_occupancies WHERE operation_id = ?",
+                (operation_id,),
+            ).fetchall()
+            if len(occupancy_rows) != 1:
+                raise RuntimeError(
+                    "Accepted EVM settlement has a missing or ambiguous nonce occupancy."
+                )
+            occupancy = occupancy_rows[0]
+
+            try:
+                canonical_authorization = json.loads(authorization["canonical_json"])
+                authorized_nonce = canonical_authorization["transaction"]["nonce"]
+            except (TypeError, ValueError, KeyError) as error:
+                raise RuntimeError(
+                    "Accepted EVM settlement has malformed persisted authorization evidence."
+                ) from error
+            if (
+                authorization["chain_id"] != settlement["chain_id"]
+                or authorization["sender"] != settlement["sender"]
+                or type(authorized_nonce) is not int
+                or str(authorized_nonce) != settlement["nonce"]
+                or authorization["tx_digest"] != settlement["tx_digest"]
+                or occupancy["chain_id"] != settlement["chain_id"]
+                or occupancy["sender"] != settlement["sender"]
+                or occupancy["nonce"] != settlement["nonce"]
+                or policy["policy_version"] != authorization["policy_version"]
+                or policy["policy_hash"] != authorization["policy_hash"]
+                or reservation["utc_day"] != settlement["reservation_utc_day"]
+                or reservation["amount"] != settlement["maximum_debit_wei"]
+                or reservation["reservation_status"] != "SETTLED"
+                or occupancy["status"] != "CONSUMED"
+            ):
+                raise RuntimeError(
+                    "Linked EVM settlement, policy, reservation, or nonce occupancy is inconsistent."
+                )
+
+            revisions = connection.execute(
+                """SELECT * FROM evm_settlement_revisions
+                WHERE settlement_id = ?
+                ORDER BY revision_number, revision_id""",
+                (settlement["settlement_id"],),
+            ).fetchall()
+            if not revisions or revisions[0]["revision_number"] != 0:
+                raise RuntimeError(
+                    "Accepted EVM settlement is missing its immutable baseline revision."
+                )
+            accounting_entries = connection.execute(
+                """SELECT * FROM evm_accounting_entries
+                WHERE settlement_id = ?
+                ORDER BY created_at, entry_id""",
+                (settlement["settlement_id"],),
+            ).fetchall()
+
+            linked_row_count += (
+                len(authorization_rows) + len(operation_rows) + len(policy_rows)
+                + len(reservation_rows) + len(occupancy_rows)
+                + len(revisions) + len(accounting_entries)
+            )
+            if linked_row_count > 1000:
+                raise RuntimeError(
+                    "Sepolia reconciliation snapshot exceeds the supported 1000 linked-row bound."
+                )
+
+            material["settlements"].append({
+                "settlement": dict(settlement),
+                "authorization": dict(authorization),
+                "operation": dict(operation),
+                "policy": dict(policy),
+                "reservation": dict(reservation),
+                "nonce_occupancy": dict(occupancy),
+                "revisions": [dict(row) for row in revisions],
+                "accounting_entries": [dict(row) for row in accounting_entries],
+            })
+
+        if linked_row_count > 1000:
+            raise RuntimeError(
+                "Sepolia reconciliation snapshot exceeds the supported 1000 linked-row bound."
+            )
+        encoded = json.dumps(
+            material,
+            ensure_ascii=True,
+            separators=(",", ":"),
+            sort_keys=True,
+        ).encode("utf-8")
+        return len(settlements), hashlib.sha256(encoded).hexdigest()
 
     def get_evm_finality_reconciliation_snapshot(
         self, limit: int = 100
@@ -1948,8 +2102,10 @@ class SQLitePolicyStore:
         connection = self._connect()
         try:
             connection.execute("BEGIN")
-            settlement_count, snapshot_digest = self._evm_finality_snapshot_digest(connection)
             incident_watermark = self._evm_finality_incident_watermark(connection)
+            settlement_count, snapshot_digest = self._evm_finality_snapshot_digest(
+                connection, incident_watermark
+            )
             if settlement_count > limit:
                 return {
                     "settlement_count": settlement_count,
