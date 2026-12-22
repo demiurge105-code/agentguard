@@ -1,0 +1,438 @@
+"""Append-only SQLite schema for EVM settlement evidence revisions and corrections.
+
+This module installs persistence only. It does not execute reconciliation or
+change budget, reservation, nonce, watcher, or chain-pause behavior.
+"""
+from __future__ import annotations
+
+import json
+import re
+import sqlite3
+from datetime import datetime, timezone
+
+
+_COMPONENT = "evm_reorg_reconciliation"
+_SCHEMA_VERSION = 1
+_UINT256_MAX = "115792089237316195423570985008687907853269984665640564039457584007913129639935"
+_UINT256_FIELDS = (
+    "nonce",
+    "maximum_debit_wei",
+    "value_wei",
+    "gas_fee_wei",
+    "actual_debit_wei",
+    "gas_used",
+    "effective_gas_price_wei",
+    "receipt_block_number",
+    "accepted_checkpoint_number",
+)
+_HASH_FIELDS = (
+    "tx_hash",
+    "tx_digest",
+    "receipt_block_hash",
+    "accepted_checkpoint_hash",
+)
+
+
+def _is_uint256(value: object) -> bool:
+    if not isinstance(value, str) or not re.fullmatch(r"(?:0|[1-9][0-9]*)", value):
+        return False
+    return len(value) < len(_UINT256_MAX) or (
+        len(value) == len(_UINT256_MAX) and value <= _UINT256_MAX
+    )
+
+
+def _validate_legacy_settlements(connection: sqlite3.Connection) -> None:
+    rows = connection.execute("SELECT * FROM evm_settlements").fetchall()
+    for row in rows:
+        for field in _UINT256_FIELDS:
+            if not _is_uint256(row[field]):
+                raise RuntimeError(
+                    f"Invalid legacy EVM settlement field {field}; refusing reorg schema migration."
+                )
+        for field in _HASH_FIELDS:
+            value = row[field]
+            if not isinstance(value, str) or not re.fullmatch(r"0x[0-9a-f]{64}", value):
+                raise RuntimeError(
+                    f"Invalid legacy EVM settlement field {field}; refusing reorg schema migration."
+                )
+        if row["chain_id"] != "11155111" or row["receipt_status"] not in (0, 1):
+            raise RuntimeError("Invalid legacy EVM settlement metadata; refusing reorg schema migration.")
+        if not all(
+            isinstance(row[field], str) and row[field]
+            for field in (
+                "settlement_id",
+                "sender",
+                "reservation_utc_day",
+                "inclusion_utc_day",
+                "primary_provider_id",
+                "secondary_provider_id",
+                "verifier_version",
+                "evidence_json",
+                "accepted_at",
+                "created_at",
+            )
+        ):
+            raise RuntimeError("Incomplete legacy EVM settlement evidence; refusing reorg schema migration.")
+        try:
+            evidence = json.loads(row["evidence_json"])
+        except (TypeError, ValueError) as error:
+            raise RuntimeError(
+                "Malformed legacy EVM settlement evidence; refusing reorg schema migration."
+            ) from error
+        if not isinstance(evidence, dict):
+            raise RuntimeError(
+                "Legacy EVM settlement evidence must be a JSON object; refusing reorg schema migration."
+            )
+
+
+def initialise_evm_reorg_schema(connection: sqlite3.Connection) -> None:
+    """Install the revision/accounting schema and backfill immutable revision 0."""
+    connection.execute("SAVEPOINT evm_reorg_schema_v1")
+    try:
+        version_table = connection.execute(
+            """SELECT 1 FROM sqlite_master
+            WHERE type = 'table' AND name = 'evm_settlement_schema_versions'"""
+        ).fetchone()
+        if version_table is None:
+            raise RuntimeError("Base EVM settlement schema is missing; refusing reorg schema migration.")
+
+        version = connection.execute(
+            "SELECT version FROM evm_settlement_schema_versions WHERE component = ?",
+            (_COMPONENT,),
+        ).fetchone()
+        existing_tables = {
+            row["name"]
+            for row in connection.execute(
+                """SELECT name FROM sqlite_master
+                WHERE type = 'table'
+                  AND name IN ('evm_settlement_revisions', 'evm_accounting_entries')"""
+            ).fetchall()
+        }
+        expected_tables = {"evm_settlement_revisions", "evm_accounting_entries"}
+        if version is not None and version["version"] != _SCHEMA_VERSION:
+            raise RuntimeError("Unsupported EVM reorg schema version; refusing startup.")
+        if version is None and existing_tables:
+            raise RuntimeError(
+                "EVM reorg schema exists without version metadata; refusing startup."
+            )
+
+        if version is None:
+            _validate_legacy_settlements(connection)
+            connection.execute(
+                """CREATE TABLE evm_settlement_revisions (
+                    revision_id TEXT PRIMARY KEY,
+                    settlement_id TEXT NOT NULL,
+                    revision_number INTEGER NOT NULL CHECK (revision_number >= 0),
+                    previous_revision_id TEXT,
+                    chain_id TEXT NOT NULL CHECK (chain_id = '11155111'),
+                    sender TEXT NOT NULL,
+                    nonce TEXT NOT NULL CHECK (
+                        nonce <> '' AND nonce NOT GLOB '*[^0-9]*'
+                        AND (nonce = '0' OR substr(nonce, 1, 1) <> '0')
+                        AND length(nonce) <= 78
+                        AND (length(nonce) < 78 OR nonce <= '115792089237316195423570985008687907853269984665640564039457584007913129639935')
+                    ),
+                    tx_hash TEXT NOT NULL CHECK (
+                        length(tx_hash) = 66 AND substr(tx_hash, 1, 2) = '0x'
+                        AND substr(tx_hash, 3) NOT GLOB '*[^0-9a-f]*'
+                    ),
+                    tx_digest TEXT NOT NULL CHECK (
+                        length(tx_digest) = 66 AND substr(tx_digest, 1, 2) = '0x'
+                        AND substr(tx_digest, 3) NOT GLOB '*[^0-9a-f]*'
+                    ),
+                    reservation_utc_day TEXT NOT NULL,
+                    inclusion_utc_day TEXT NOT NULL,
+                    maximum_debit_wei TEXT NOT NULL CHECK (
+                        maximum_debit_wei <> '' AND maximum_debit_wei NOT GLOB '*[^0-9]*'
+                        AND (maximum_debit_wei = '0' OR substr(maximum_debit_wei, 1, 1) <> '0')
+                        AND length(maximum_debit_wei) <= 78
+                        AND (length(maximum_debit_wei) < 78 OR maximum_debit_wei <= '115792089237316195423570985008687907853269984665640564039457584007913129639935')
+                    ),
+                    value_wei TEXT NOT NULL CHECK (
+                        value_wei <> '' AND value_wei NOT GLOB '*[^0-9]*'
+                        AND (value_wei = '0' OR substr(value_wei, 1, 1) <> '0')
+                        AND length(value_wei) <= 78
+                        AND (length(value_wei) < 78 OR value_wei <= '115792089237316195423570985008687907853269984665640564039457584007913129639935')
+                    ),
+                    gas_fee_wei TEXT NOT NULL CHECK (
+                        gas_fee_wei <> '' AND gas_fee_wei NOT GLOB '*[^0-9]*'
+                        AND (gas_fee_wei = '0' OR substr(gas_fee_wei, 1, 1) <> '0')
+                        AND length(gas_fee_wei) <= 78
+                        AND (length(gas_fee_wei) < 78 OR gas_fee_wei <= '115792089237316195423570985008687907853269984665640564039457584007913129639935')
+                    ),
+                    actual_debit_wei TEXT NOT NULL CHECK (
+                        actual_debit_wei <> '' AND actual_debit_wei NOT GLOB '*[^0-9]*'
+                        AND (actual_debit_wei = '0' OR substr(actual_debit_wei, 1, 1) <> '0')
+                        AND length(actual_debit_wei) <= 78
+                        AND (length(actual_debit_wei) < 78 OR actual_debit_wei <= '115792089237316195423570985008687907853269984665640564039457584007913129639935')
+                    ),
+                    receipt_status INTEGER NOT NULL CHECK (receipt_status IN (0, 1)),
+                    gas_used TEXT NOT NULL CHECK (
+                        gas_used <> '' AND gas_used NOT GLOB '*[^0-9]*'
+                        AND (gas_used = '0' OR substr(gas_used, 1, 1) <> '0')
+                        AND length(gas_used) <= 78
+                        AND (length(gas_used) < 78 OR gas_used <= '115792089237316195423570985008687907853269984665640564039457584007913129639935')
+                    ),
+                    effective_gas_price_wei TEXT NOT NULL CHECK (
+                        effective_gas_price_wei <> '' AND effective_gas_price_wei NOT GLOB '*[^0-9]*'
+                        AND (effective_gas_price_wei = '0' OR substr(effective_gas_price_wei, 1, 1) <> '0')
+                        AND length(effective_gas_price_wei) <= 78
+                        AND (length(effective_gas_price_wei) < 78 OR effective_gas_price_wei <= '115792089237316195423570985008687907853269984665640564039457584007913129639935')
+                    ),
+                    receipt_block_number TEXT NOT NULL CHECK (
+                        receipt_block_number <> '' AND receipt_block_number NOT GLOB '*[^0-9]*'
+                        AND (receipt_block_number = '0' OR substr(receipt_block_number, 1, 1) <> '0')
+                        AND length(receipt_block_number) <= 78
+                        AND (length(receipt_block_number) < 78 OR receipt_block_number <= '115792089237316195423570985008687907853269984665640564039457584007913129639935')
+                    ),
+                    receipt_block_hash TEXT NOT NULL CHECK (
+                        length(receipt_block_hash) = 66 AND substr(receipt_block_hash, 1, 2) = '0x'
+                        AND substr(receipt_block_hash, 3) NOT GLOB '*[^0-9a-f]*'
+                    ),
+                    accepted_checkpoint_number TEXT NOT NULL CHECK (
+                        accepted_checkpoint_number <> '' AND accepted_checkpoint_number NOT GLOB '*[^0-9]*'
+                        AND (accepted_checkpoint_number = '0' OR substr(accepted_checkpoint_number, 1, 1) <> '0')
+                        AND length(accepted_checkpoint_number) <= 78
+                        AND (length(accepted_checkpoint_number) < 78 OR accepted_checkpoint_number <= '115792089237316195423570985008687907853269984665640564039457584007913129639935')
+                    ),
+                    accepted_checkpoint_hash TEXT NOT NULL CHECK (
+                        length(accepted_checkpoint_hash) = 66 AND substr(accepted_checkpoint_hash, 1, 2) = '0x'
+                        AND substr(accepted_checkpoint_hash, 3) NOT GLOB '*[^0-9a-f]*'
+                    ),
+                    primary_provider_id TEXT NOT NULL CHECK (length(primary_provider_id) > 0),
+                    secondary_provider_id TEXT NOT NULL CHECK (length(secondary_provider_id) > 0),
+                    verifier_version TEXT NOT NULL CHECK (length(verifier_version) > 0),
+                    spec_version INTEGER NOT NULL CHECK (spec_version >= 1),
+                    evidence_json TEXT NOT NULL CHECK (length(evidence_json) > 0),
+                    resolution_type TEXT NOT NULL CHECK (
+                        resolution_type IN ('INITIAL_SETTLEMENT', 'ORIGINAL_STILL_CANONICAL', 'SAME_TX_REINCLUDED')
+                    ),
+                    incident_id TEXT,
+                    resolution_id TEXT,
+                    operator_principal TEXT,
+                    accepted_at TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    idempotency_key TEXT NOT NULL UNIQUE CHECK (length(idempotency_key) > 0),
+                    UNIQUE (settlement_id, revision_number),
+                    UNIQUE (settlement_id, revision_id),
+                    UNIQUE (previous_revision_id),
+                    FOREIGN KEY (settlement_id) REFERENCES evm_settlements(settlement_id),
+                    FOREIGN KEY (previous_revision_id) REFERENCES evm_settlement_revisions(revision_id),
+                    FOREIGN KEY (incident_id) REFERENCES evm_chain_incidents(incident_id),
+                    CHECK (
+                        (revision_number = 0 AND previous_revision_id IS NULL
+                         AND resolution_type = 'INITIAL_SETTLEMENT'
+                         AND incident_id IS NULL AND resolution_id IS NULL)
+                        OR
+                        (revision_number > 0 AND previous_revision_id IS NOT NULL
+                         AND resolution_type IN ('ORIGINAL_STILL_CANONICAL', 'SAME_TX_REINCLUDED')
+                         AND incident_id IS NOT NULL AND resolution_id IS NOT NULL
+                         AND length(resolution_id) > 0)
+                    )
+                )"""
+            )
+            connection.execute(
+                """CREATE TRIGGER trg_evm_settlement_revisions_sequence
+                BEFORE INSERT ON evm_settlement_revisions
+                WHEN
+                    (NEW.revision_number = 0 AND EXISTS (
+                        SELECT 1 FROM evm_settlement_revisions
+                        WHERE settlement_id = NEW.settlement_id
+                    ))
+                    OR
+                    (NEW.revision_number > 0 AND NOT EXISTS (
+                        SELECT 1 FROM evm_settlement_revisions AS previous
+                        WHERE previous.revision_id = NEW.previous_revision_id
+                          AND previous.settlement_id = NEW.settlement_id
+                          AND previous.revision_number = NEW.revision_number - 1
+                          AND previous.tx_hash = NEW.tx_hash
+                          AND previous.tx_digest = NEW.tx_digest
+                          AND previous.sender = NEW.sender
+                          AND previous.nonce = NEW.nonce
+                          AND NOT EXISTS (
+                              SELECT 1 FROM evm_settlement_revisions AS newer
+                              WHERE newer.settlement_id = previous.settlement_id
+                                AND newer.revision_number > previous.revision_number
+                          )
+                    ))
+                BEGIN
+                    SELECT RAISE(ABORT, 'EVM settlement revision must extend the latest matching revision');
+                END"""
+            )
+            connection.execute(
+                """CREATE TRIGGER trg_evm_settlement_revisions_no_update
+                BEFORE UPDATE ON evm_settlement_revisions
+                BEGIN
+                    SELECT RAISE(ABORT, 'EVM settlement revisions are append-only');
+                END"""
+            )
+            connection.execute(
+                """CREATE TRIGGER trg_evm_settlement_revisions_no_delete
+                BEFORE DELETE ON evm_settlement_revisions
+                BEGIN
+                    SELECT RAISE(ABORT, 'EVM settlement revisions are append-only');
+                END"""
+            )
+
+            connection.execute(
+                """CREATE TABLE evm_accounting_entries (
+                    entry_id TEXT PRIMARY KEY,
+                    policy_id TEXT NOT NULL,
+                    settlement_id TEXT NOT NULL,
+                    revision_id TEXT NOT NULL,
+                    incident_id TEXT NOT NULL,
+                    resolution_id TEXT NOT NULL CHECK (length(resolution_id) > 0),
+                    sender TEXT NOT NULL,
+                    entry_kind TEXT NOT NULL CHECK (
+                        entry_kind IN ('SETTLEMENT_REVERSAL', 'REINCLUSION_DEBIT', 'EXTERNAL_NONCE_DEBIT')
+                    ),
+                    direction TEXT NOT NULL CHECK (direction IN ('DEBIT', 'CREDIT')),
+                    amount_wei TEXT NOT NULL CHECK (
+                        amount_wei <> '' AND amount_wei NOT GLOB '*[^0-9]*'
+                        AND (amount_wei = '0' OR substr(amount_wei, 1, 1) <> '0')
+                        AND length(amount_wei) <= 78
+                        AND (length(amount_wei) < 78 OR amount_wei <= '115792089237316195423570985008687907853269984665640564039457584007913129639935')
+                    ),
+                    budget_utc_day TEXT NOT NULL,
+                    tx_hash TEXT NOT NULL CHECK (
+                        length(tx_hash) = 66 AND substr(tx_hash, 1, 2) = '0x'
+                        AND substr(tx_hash, 3) NOT GLOB '*[^0-9a-f]*'
+                    ),
+                    block_number TEXT NOT NULL CHECK (
+                        block_number <> '' AND block_number NOT GLOB '*[^0-9]*'
+                        AND (block_number = '0' OR substr(block_number, 1, 1) <> '0')
+                        AND length(block_number) <= 78
+                        AND (length(block_number) < 78 OR block_number <= '115792089237316195423570985008687907853269984665640564039457584007913129639935')
+                    ),
+                    block_hash TEXT NOT NULL CHECK (
+                        length(block_hash) = 66 AND substr(block_hash, 1, 2) = '0x'
+                        AND substr(block_hash, 3) NOT GLOB '*[^0-9a-f]*'
+                    ),
+                    evidence_digest TEXT NOT NULL CHECK (
+                        length(evidence_digest) = 64
+                        AND evidence_digest NOT GLOB '*[^0-9a-f]*'
+                    ),
+                    reverses_entry_id TEXT UNIQUE,
+                    idempotency_key TEXT NOT NULL UNIQUE CHECK (length(idempotency_key) > 0),
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY (policy_id) REFERENCES policies(policy_id),
+                    FOREIGN KEY (settlement_id, revision_id)
+                        REFERENCES evm_settlement_revisions(settlement_id, revision_id),
+                    FOREIGN KEY (incident_id) REFERENCES evm_chain_incidents(incident_id),
+                    FOREIGN KEY (reverses_entry_id) REFERENCES evm_accounting_entries(entry_id),
+                    CHECK (
+                        (entry_kind = 'SETTLEMENT_REVERSAL' AND direction = 'CREDIT'
+                         AND reverses_entry_id IS NOT NULL)
+                        OR
+                        (entry_kind IN ('REINCLUSION_DEBIT', 'EXTERNAL_NONCE_DEBIT')
+                         AND direction = 'DEBIT' AND reverses_entry_id IS NULL)
+                    )
+                )"""
+            )
+            connection.execute(
+                """CREATE TRIGGER trg_evm_accounting_entries_reversal
+                BEFORE INSERT ON evm_accounting_entries
+                WHEN NEW.entry_kind = 'SETTLEMENT_REVERSAL'
+                  AND NOT EXISTS (
+                    SELECT 1 FROM evm_accounting_entries AS debit
+                    WHERE debit.entry_id = NEW.reverses_entry_id
+                      AND debit.direction = 'DEBIT'
+                      AND debit.settlement_id = NEW.settlement_id
+                      AND debit.policy_id = NEW.policy_id
+                      AND debit.amount_wei = NEW.amount_wei
+                      AND debit.budget_utc_day = NEW.budget_utc_day
+                  )
+                BEGIN
+                    SELECT RAISE(ABORT, 'Settlement reversal must exactly reference an unreversed debit');
+                END"""
+            )
+            connection.execute(
+                """CREATE TRIGGER trg_evm_accounting_entries_revision_kind
+                BEFORE INSERT ON evm_accounting_entries
+                WHEN NEW.entry_kind = 'REINCLUSION_DEBIT'
+                  AND NOT EXISTS (
+                    SELECT 1 FROM evm_settlement_revisions
+                    WHERE revision_id = NEW.revision_id
+                      AND settlement_id = NEW.settlement_id
+                      AND resolution_type = 'SAME_TX_REINCLUDED'
+                      AND resolution_id = NEW.resolution_id
+                      AND incident_id = NEW.incident_id
+                  )
+                BEGIN
+                    SELECT RAISE(ABORT, 'Re-inclusion debit must reference its accepted re-inclusion revision');
+                END"""
+            )
+            connection.execute(
+                """CREATE TRIGGER trg_evm_accounting_entries_no_update
+                BEFORE UPDATE ON evm_accounting_entries
+                BEGIN
+                    SELECT RAISE(ABORT, 'EVM accounting entries are append-only');
+                END"""
+            )
+            connection.execute(
+                """CREATE TRIGGER trg_evm_accounting_entries_no_delete
+                BEFORE DELETE ON evm_accounting_entries
+                BEGIN
+                    SELECT RAISE(ABORT, 'EVM accounting entries are append-only');
+                END"""
+            )
+
+            connection.execute(
+                """INSERT INTO evm_settlement_revisions (
+                    revision_id, settlement_id, revision_number, previous_revision_id,
+                    chain_id, sender, nonce, tx_hash, tx_digest,
+                    reservation_utc_day, inclusion_utc_day, maximum_debit_wei,
+                    value_wei, gas_fee_wei, actual_debit_wei, receipt_status,
+                    gas_used, effective_gas_price_wei, receipt_block_number,
+                    receipt_block_hash, accepted_checkpoint_number,
+                    accepted_checkpoint_hash, primary_provider_id,
+                    secondary_provider_id, verifier_version, spec_version,
+                    evidence_json, resolution_type, incident_id, resolution_id,
+                    operator_principal, accepted_at, created_at, idempotency_key
+                )
+                SELECT
+                    'rev0:' || settlement_id, settlement_id, 0, NULL,
+                    chain_id, sender, nonce, tx_hash, tx_digest,
+                    reservation_utc_day, inclusion_utc_day, maximum_debit_wei,
+                    value_wei, gas_fee_wei, actual_debit_wei, receipt_status,
+                    gas_used, effective_gas_price_wei, receipt_block_number,
+                    receipt_block_hash, accepted_checkpoint_number,
+                    accepted_checkpoint_hash, primary_provider_id,
+                    secondary_provider_id, verifier_version, spec_version,
+                    evidence_json, 'INITIAL_SETTLEMENT', NULL, NULL,
+                    NULL, accepted_at, created_at,
+                    'settlement:' || settlement_id || ':revision:0'
+                FROM evm_settlements"""
+            )
+
+            connection.execute(
+                """INSERT INTO evm_settlement_schema_versions
+                (component, version, installed_at) VALUES (?, ?, ?)""",
+                (_COMPONENT, _SCHEMA_VERSION, datetime.now(timezone.utc).isoformat()),
+            )
+
+        required = {
+            "evm_settlement_revisions": {
+                "revision_id", "settlement_id", "revision_number", "previous_revision_id",
+                "tx_hash", "tx_digest", "actual_debit_wei", "receipt_block_hash",
+                "accepted_checkpoint_hash", "resolution_type", "incident_id",
+                "resolution_id", "idempotency_key",
+            },
+            "evm_accounting_entries": {
+                "entry_id", "policy_id", "settlement_id", "revision_id", "incident_id",
+                "entry_kind", "direction", "amount_wei", "budget_utc_day",
+                "evidence_digest", "reverses_entry_id", "idempotency_key",
+            },
+        }
+        for table, expected_columns in required.items():
+            actual_columns = {
+                row["name"] for row in connection.execute(f"PRAGMA table_info({table})").fetchall()
+            }
+            if not expected_columns.issubset(actual_columns):
+                raise RuntimeError(f"EVM reorg schema table {table} is incomplete; refusing startup.")
+
+        connection.execute("RELEASE SAVEPOINT evm_reorg_schema_v1")
+    except Exception:
+        connection.execute("ROLLBACK TO SAVEPOINT evm_reorg_schema_v1")
+        connection.execute("RELEASE SAVEPOINT evm_reorg_schema_v1")
+        raise
