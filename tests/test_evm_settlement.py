@@ -697,6 +697,8 @@ def test_durable_finality_watcher_does_not_advance_cursor_after_unexpected_failu
     assert state["cursor_rowid"] == 0
     assert state["scan_watermark_rowid"] == 1
 
+    # A restarted process receives a healthy verifier and resumes the same batch.
+    watcher._verifier = make_verifier()
     recovered = watcher.run_durable_once(
         "watcher-restarted", lease_seconds=60, now=base + timedelta(seconds=61)
     )
