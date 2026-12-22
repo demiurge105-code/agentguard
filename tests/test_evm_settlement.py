@@ -709,6 +709,195 @@ def test_durable_finality_watcher_does_not_advance_cursor_after_unexpected_failu
     assert recovered.has_more is True
 
 
+
+def _create_settled_snapshot_fixture(tmp_path, key):
+    store, policy_id = make_store(tmp_path / f"{key}.db")
+    operation = submit_and_claim(store, policy_id, key=key)
+    store.settle_evm_authorization(operation["operation_id"], TX_HASH, make_verifier())
+    return store, policy_id, operation
+
+
+@pytest.mark.parametrize(
+    ("table", "sql", "match"),
+    [
+        (
+            "daily_reservations",
+            "DELETE FROM daily_reservations WHERE policy_id = ? AND request_id = ?",
+            "budget reservation",
+        ),
+        (
+            "evm_nonce_occupancies",
+            "DELETE FROM evm_nonce_occupancies WHERE operation_id = ?",
+            "nonce occupancy",
+        ),
+    ],
+)
+def test_reconciliation_snapshot_fails_closed_when_required_link_is_missing(
+    tmp_path, table, sql, match
+):
+    store, policy_id, operation = _create_settled_snapshot_fixture(
+        tmp_path, f"missing-{table}"
+    )
+    connection = store._connect()
+    try:
+        connection.execute("PRAGMA foreign_keys = OFF")
+        if table == "daily_reservations":
+            connection.execute(sql, (policy_id, f"gateway:{operation['operation_id']}"))
+        else:
+            connection.execute(sql, (operation["operation_id"],))
+        connection.commit()
+    finally:
+        connection.close()
+
+    with pytest.raises(RuntimeError, match=match):
+        store.get_evm_finality_reconciliation_snapshot()
+
+
+@pytest.mark.parametrize(
+    ("table", "sql", "parameters"),
+    [
+        (
+            "daily_reservations",
+            """UPDATE daily_reservations SET reason = 'changed'
+            WHERE policy_id = ? AND request_id = ?""",
+            lambda policy_id, operation: (
+                policy_id, f"gateway:{operation['operation_id']}"
+            ),
+        ),
+        (
+            "evm_nonce_occupancies",
+            """UPDATE evm_nonce_occupancies SET updated_at = '2099-01-01T00:00:00+00:00'
+            WHERE operation_id = ?""",
+            lambda policy_id, operation: (operation["operation_id"],),
+        ),
+        (
+            "policies",
+            "UPDATE policies SET max_transaction = '999' WHERE policy_id = ?",
+            lambda policy_id, operation: (policy_id,),
+        ),
+    ],
+)
+def test_reconciliation_snapshot_digest_binds_linked_mutable_records(
+    tmp_path, table, sql, parameters
+):
+    store, policy_id, operation = _create_settled_snapshot_fixture(
+        tmp_path, f"digest-{table}"
+    )
+    before = store.get_evm_finality_reconciliation_snapshot()
+    connection = store._connect()
+    try:
+        connection.execute(sql, parameters(policy_id, operation))
+        connection.commit()
+    finally:
+        connection.close()
+
+    with pytest.raises(RuntimeError) if table != "policies" else pytest.raises(AssertionError):
+        after = store.get_evm_finality_reconciliation_snapshot()
+        assert after["snapshot_digest"] == before["snapshot_digest"]
+
+
+def test_reconciliation_snapshot_digest_binds_revisions_and_accounting_entries(tmp_path):
+    store, policy_id, operation = _create_settled_snapshot_fixture(
+        tmp_path, "digest-revisions-accounting"
+    )
+    initial = store.get_evm_finality_reconciliation_snapshot()
+    connection = store._connect()
+    try:
+        incident_id = str(uuid.uuid4())
+        timestamp = datetime.now(timezone.utc).isoformat()
+        connection.execute(
+            """INSERT INTO evm_chain_incidents (
+                incident_id, chain_id, settlement_id, incident_type,
+                evidence_json, detected_at, created_at
+            ) VALUES (?, '11155111', ?, 'FINALITY_RECHECK_FAILED', '{}', ?, ?)""",
+            (incident_id, initial["settlements"][0]["settlement_id"], timestamp, timestamp),
+        )
+        revision0 = dict(connection.execute(
+            """SELECT * FROM evm_settlement_revisions
+            WHERE settlement_id = ? AND revision_number = 0""",
+            (initial["settlements"][0]["settlement_id"],),
+        ).fetchone())
+        revision1 = dict(revision0)
+        revision1.update({
+            "revision_id": "test-revision-1",
+            "revision_number": 1,
+            "previous_revision_id": revision0["revision_id"],
+            "resolution_type": "SAME_TX_REINCLUDED",
+            "incident_id": incident_id,
+            "resolution_id": "test-resolution-1",
+            "operator_principal": "owner-api",
+            "accepted_at": timestamp,
+            "created_at": timestamp,
+            "idempotency_key": "test-revision-1-idempotency",
+        })
+        columns = list(revision1)
+        connection.execute(
+            f"INSERT INTO evm_settlement_revisions ({', '.join(columns)}) "
+            f"VALUES ({', '.join('?' for _ in columns)})",
+            tuple(revision1[column] for column in columns),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    after_revision = store.get_evm_finality_reconciliation_snapshot()
+    assert after_revision["snapshot_digest"] != initial["snapshot_digest"]
+
+    connection = store._connect()
+    try:
+        connection.execute(
+            """INSERT INTO evm_accounting_entries (
+                entry_id, policy_id, settlement_id, revision_id, incident_id,
+                resolution_id, sender, entry_kind, direction, amount_wei,
+                budget_utc_day, tx_hash, block_number, block_hash,
+                evidence_digest, reverses_revision_id, idempotency_key, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'REINCLUSION_DEBIT', 'DEBIT', ?, ?, ?, ?, ?, ?, NULL, ?, ?)""",
+            (
+                str(uuid.uuid4()), policy_id, revision1["settlement_id"],
+                revision1["revision_id"], incident_id, revision1["resolution_id"],
+                revision1["sender"], revision1["actual_debit_wei"],
+                revision1["inclusion_utc_day"], revision1["tx_hash"],
+                revision1["receipt_block_number"], revision1["receipt_block_hash"],
+                "d" * 64, "test-accounting-entry-1", timestamp,
+            ),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    after_accounting = store.get_evm_finality_reconciliation_snapshot()
+    assert after_accounting["snapshot_digest"] != after_revision["snapshot_digest"]
+
+
+def test_reconciliation_snapshot_refuses_more_than_supported_linked_rows(tmp_path):
+    store, policy_id, operation = _create_settled_snapshot_fixture(
+        tmp_path, "snapshot-row-bound"
+    )
+    connection = store._connect()
+    try:
+        settlement_id = connection.execute(
+            "SELECT settlement_id FROM evm_settlements WHERE operation_id = ?",
+            (operation["operation_id"],),
+        ).fetchone()["settlement_id"]
+        timestamp = datetime.now(timezone.utc).isoformat()
+        connection.executemany(
+            """INSERT INTO evm_chain_incidents (
+                incident_id, chain_id, settlement_id, incident_type,
+                evidence_json, detected_at, created_at
+            ) VALUES (?, '11155111', ?, 'FINALITY_RECHECK_FAILED', '{}', ?, ?)""",
+            [
+                (f"snapshot-bound-{index}", settlement_id, timestamp, timestamp)
+                for index in range(1000)
+            ],
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    with pytest.raises(RuntimeError, match="1000 linked-row bound"):
+        store.get_evm_finality_reconciliation_snapshot()
+
+
 def test_finality_watch_and_reconciliation_do_not_skip_missing_authorization_rows(tmp_path):
     store, policy_id = make_store(tmp_path / "missing-authorization.db")
     operation = submit_and_claim(store, policy_id, key="missing-authorization")
@@ -725,11 +914,8 @@ def test_finality_watch_and_reconciliation_do_not_skip_missing_authorization_row
     finally:
         connection.close()
 
-    snapshot = store.get_evm_finality_reconciliation_snapshot()
-    assert snapshot["settlement_count"] == 1
-    assert snapshot["complete"] is True
-    assert snapshot["settlements"][0]["snapshot_error"] == "invalid_persisted_authorization"
-    assert snapshot["settlements"][0]["transaction"] is None
+    with pytest.raises(RuntimeError, match="missing or ambiguous authorization/operation"):
+        store.get_evm_finality_reconciliation_snapshot()
 
     watched = EVMFinalityWatcher(
         store, make_verifier(), batch_size=10
