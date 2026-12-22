@@ -50,6 +50,13 @@ def main() -> None:
             "AGENTGUARD_SEPOLIA_RPC_SECONDARY_URL must be configured."
         )
 
+    minimum_lease = verifier.overall_timeout_seconds + 5
+    if args.lease_seconds < minimum_lease:
+        parser.error(
+            "--lease-seconds must exceed the verifier timeout budget "
+            f"({minimum_lease:g} seconds for the current RPC configuration)."
+        )
+
     watcher = EVMFinalityWatcher(
         SQLitePolicyStore(args.db_path),
         verifier,
@@ -73,10 +80,9 @@ def main() -> None:
             f"incidents={len(result.incident_ids)}, "
             f"more={result.has_more}"
         )
-        if args.once or not result.has_more:
-            return_or_sleep = args.once
-            if return_or_sleep:
-                return
+        if args.once:
+            return
+        if not result.has_more:
             time.sleep(args.poll_interval)
 
 
