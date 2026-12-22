@@ -2071,7 +2071,14 @@ class SQLitePolicyStore:
                 or str(authorized_nonce) != settlement["nonce"]
                 or authorization["tx_digest"] != settlement["tx_digest"]
                 or authorization["maximum_debit_wei"] != settlement["maximum_debit_wei"]
-                or authorization["value_wei"] != settlement["value_wei"]
+                or (
+                    settlement["receipt_status"] == 1
+                    and authorization["value_wei"] != settlement["value_wei"]
+                )
+                or (
+                    settlement["receipt_status"] == 0
+                    and settlement["value_wei"] != "0"
+                )
                 or authorization["claimed_at"] is None
                 or authorization["claim_id"] is None
                 or authorization["claimed_by"] is None
