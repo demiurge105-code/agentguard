@@ -2142,10 +2142,16 @@ class SQLitePolicyStore:
                     "Sepolia reconciliation snapshot exceeds the supported 1000 linked-row bound."
                 )
 
+            operation_snapshot = dict(operation)
+            # Successful reconciliation checks append audit events and advance
+            # this chain head. Those expected audit-only fields are not part of
+            # the policy/nonce/accounting state bound by the snapshot.
+            operation_snapshot.pop("audit_event_count", None)
+            operation_snapshot.pop("audit_head_hash", None)
             material["settlements"].append({
                 "settlement": dict(settlement),
                 "authorization": dict(authorization),
-                "operation": dict(operation),
+                "operation": operation_snapshot,
                 "policy": dict(policy),
                 "reservation": dict(reservation),
                 "nonce_occupancy": dict(occupancy),
