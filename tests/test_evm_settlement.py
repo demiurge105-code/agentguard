@@ -1,0 +1,301 @@
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import sqlite3
+import uuid
+from datetime import datetime, timezone
+
+import pytest
+
+from agentguard.chains.rpc import (
+    ChainStateVerifier,
+    ProviderIdentity,
+    RPCBlock,
+    RPCReceipt,
+    RPCTransaction,
+    VerifierConfig,
+    RPCErrorCode,
+    RPCProviderError,
+)
+from agentguard.chains.transactions import EVMTransaction
+from agentguard.policy import Policy
+from agentguard.storage import SQLitePolicyStore
+
+
+SENDER = "0x" + "11" * 20
+RECIPIENT = "0x" + "22" * 20
+AGENT_TOKEN = "settlement-test-agent-token"
+TX_HASH = "0x" + "c" * 64
+CHECKPOINT_HASH = "0x" + "a" * 64
+INCLUSION_HASH = "0x" + "b" * 64
+MAX_FEE = 3_000_000_000
+GAS_LIMIT = 21_000
+MAX_GAS_COST = MAX_FEE * GAS_LIMIT
+
+
+class FakeProvider:
+    def __init__(self, provider_id, transaction, receipt, *, timestamp=None, mismatch_block=False):
+        self.identity = ProviderIdentity(provider_id)
+        self.transaction = transaction
+        self.receipt = receipt
+        self.timestamp = int(datetime.now(timezone.utc).timestamp()) - 5 if timestamp is None else timestamp
+        self.mismatch_block = mismatch_block
+
+    def get_chain_id(self, timeout=None):
+        return 11155111
+
+    def get_finalized_block(self, timeout=None):
+        return RPCBlock(100, CHECKPOINT_HASH, self.timestamp)
+
+    def get_block(self, number, timeout=None):
+        block_hash = CHECKPOINT_HASH if number == 100 else INCLUSION_HASH
+        if self.mismatch_block and number == self.receipt.block_number:
+            block_hash = CHECKPOINT_HASH
+        return RPCBlock(number, block_hash, self.timestamp)
+
+    def get_transaction(self, tx_hash, timeout=None):
+        return self.transaction
+
+    def get_transaction_receipt(self, tx_hash, timeout=None):
+        return self.receipt
+
+
+def make_transaction(**overrides):
+    values = {
+        "from_address": SENDER,
+        "to": RECIPIENT,
+        "nonce": 7,
+        "max_priority_fee_per_gas": 1_000_000_000,
+        "max_fee_per_gas": MAX_FEE,
+        "gas_limit": GAS_LIMIT,
+        "value": 123,
+    }
+    values.update(overrides)
+    return EVMTransaction(**values)
+
+
+def make_store(path, *, daily_limit="100000000000000"):
+    store = SQLitePolicyStore(path)
+    policy_id = store.create_policy(
+        Policy(
+            "1000000000000000000",
+            daily_limit,
+            [RECIPIENT],
+            chain_id="eip155:11155111",
+            max_gas_cost=MAX_GAS_COST,
+            max_gas_limit=GAS_LIMIT,
+            max_fee_per_gas=MAX_FEE,
+        ),
+        hashlib.sha256(AGENT_TOKEN.encode("utf-8")).hexdigest(),
+    )
+    return store, policy_id
+
+
+def submit_and_claim(store, policy_id, *, nonce=7, key="settlement"):
+    operation = store.begin_evm_gateway_operation(
+        policy_id,
+        make_transaction(nonce=nonce),
+        AGENT_TOKEN,
+        key,
+    )
+    assert operation is not None and operation["allowed"] is True
+    claimed = store.claim_evm_authorization(
+        operation["operation_id"], str(uuid.uuid4()), "test-signer"
+    )
+    assert claimed is not None and claimed["status"] == "CLAIMED"
+    return operation
+
+
+def make_verifier(*, status=1, gas_used=21_000, gas_price=1_000_000_000,
+                  mismatch_block=False):
+    timestamp = int(datetime.now(timezone.utc).timestamp()) - 60
+    transaction = RPCTransaction(
+        transaction_hash=TX_HASH,
+        block_number=90,
+        block_hash=INCLUSION_HASH,
+        sender=SENDER,
+        recipient=RECIPIENT,
+        nonce=7,
+        value=123,
+        transaction_type=2,
+        gas_limit=GAS_LIMIT,
+        max_fee_per_gas=MAX_FEE,
+        max_priority_fee_per_gas=1_000_000_000,
+        data="0x",
+        access_list=(),
+    )
+    receipt = RPCReceipt(
+        transaction_hash=TX_HASH,
+        block_number=90,
+        block_hash=INCLUSION_HASH,
+        status=status,
+        gas_used=gas_used,
+        effective_gas_price=gas_price,
+    )
+    primary = FakeProvider(
+        "primary", transaction, receipt, timestamp=timestamp,
+        mismatch_block=mismatch_block,
+    )
+    secondary = FakeProvider(
+        "secondary", transaction, receipt, timestamp=timestamp,
+        mismatch_block=mismatch_block,
+    )
+    return ChainStateVerifier(
+        primary, secondary, VerifierConfig(max_provider_lag_blocks=32)
+    )
+
+
+def test_settlement_replaces_maximum_hold_with_actual_spend_and_is_idempotent(tmp_path):
+    store, policy_id = make_store(tmp_path / "settlement.db")
+    operation = submit_and_claim(store, policy_id)
+    verifier = make_verifier()
+
+    first = store.settle_evm_authorization(operation["operation_id"], TX_HASH, verifier)
+    second = store.settle_evm_authorization(operation["operation_id"], TX_HASH, verifier)
+
+    assert first is not None and first["already_settled"] is False
+    assert second is not None and second["already_settled"] is True
+    assert second["settlement_id"] == first["settlement_id"]
+    assert first["actual_debit_wei"] == str(123 + 21_000 * 1_000_000_000)
+
+    connection = store._connect()
+    try:
+        reservation = connection.execute(
+            """SELECT utc_day, amount, reservation_status FROM daily_reservations
+            WHERE policy_id = ? AND request_id = ?""",
+            (policy_id, f"gateway:{operation['operation_id']}"),
+        ).fetchone()
+        occupancy = connection.execute(
+            "SELECT status FROM evm_nonce_occupancies WHERE operation_id = ?",
+            (operation["operation_id"],),
+        ).fetchone()
+        settlement = connection.execute(
+            "SELECT * FROM evm_settlements WHERE operation_id = ?",
+            (operation["operation_id"],),
+        ).fetchone()
+    finally:
+        connection.close()
+
+    assert reservation["reservation_status"] == "SETTLED"
+    assert reservation["amount"] == str(make_transaction().maximum_debit)
+    assert occupancy["status"] == "CONSUMED"
+    assert settlement["actual_debit_wei"] == first["actual_debit_wei"]
+    assert settlement["inclusion_utc_day"] == datetime.fromtimestamp(
+        int(datetime.now(timezone.utc).timestamp()) - 60, timezone.utc
+    ).date().isoformat()
+    events = store.list_gateway_operation_events(operation["operation_id"])
+    assert sum(event["event_type"] == "EVM_SETTLEMENT_ACCEPTED" for event in events) == 1
+
+
+def test_reverted_transaction_settles_fee_but_not_transfer_value(tmp_path):
+    store, policy_id = make_store(tmp_path / "reverted.db")
+    operation = submit_and_claim(store, policy_id, key="reverted")
+    result = store.settle_evm_authorization(
+        operation["operation_id"],
+        TX_HASH,
+        make_verifier(status=0, gas_used=21_000, gas_price=2_000_000_000),
+    )
+
+    assert result is not None
+    assert result["actual_debit_wei"] == str(21_000 * 2_000_000_000)
+    connection = store._connect()
+    try:
+        row = connection.execute(
+            "SELECT value_wei, gas_fee_wei, receipt_status FROM evm_settlements WHERE operation_id = ?",
+            (operation["operation_id"],),
+        ).fetchone()
+    finally:
+        connection.close()
+    assert row["receipt_status"] == 0
+    assert row["value_wei"] == "0"
+    assert row["gas_fee_wei"] == str(21_000 * 2_000_000_000)
+
+
+def test_settlement_audit_failure_rolls_back_all_local_state(tmp_path, monkeypatch):
+    store, policy_id = make_store(tmp_path / "rollback.db")
+    operation = submit_and_claim(store, policy_id, key="rollback")
+
+    def fail_audit(*args, **kwargs):
+        raise RuntimeError("audit write failed")
+
+    monkeypatch.setattr(store, "_insert_gateway_event", fail_audit)
+    with pytest.raises(RuntimeError, match="audit write failed"):
+        store.settle_evm_authorization(
+            operation["operation_id"], TX_HASH, make_verifier()
+        )
+
+    connection = store._connect()
+    try:
+        settlement_count = connection.execute(
+            "SELECT COUNT(*) FROM evm_settlements"
+        ).fetchone()[0]
+        reservation = connection.execute(
+            "SELECT reservation_status FROM daily_reservations WHERE request_id = ?",
+            (f"gateway:{operation['operation_id']}",),
+        ).fetchone()
+        occupancy = connection.execute(
+            "SELECT status FROM evm_nonce_occupancies WHERE operation_id = ?",
+            (operation["operation_id"],),
+        ).fetchone()
+    finally:
+        connection.close()
+    assert settlement_count == 0
+    assert reservation["reservation_status"] == "RESERVED"
+    assert occupancy["status"] == "CLAIMED"
+
+
+def test_concurrent_settlement_from_separate_store_instances_accepts_one_record(tmp_path):
+    database = tmp_path / "settlement-race.db"
+    store, policy_id = make_store(database)
+    operation = submit_and_claim(store, policy_id, key="race")
+    other_store = SQLitePolicyStore(database)
+
+    def settle(target):
+        return target.settle_evm_authorization(
+            operation["operation_id"], TX_HASH, make_verifier()
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(settle, (store, other_store)))
+
+    assert sum(result["already_settled"] is False for result in results) == 1
+    assert sum(result["already_settled"] is True for result in results) == 1
+    connection = store._connect()
+    try:
+        count = connection.execute(
+            "SELECT COUNT(*) FROM evm_settlements WHERE operation_id = ?",
+            (operation["operation_id"],),
+        ).fetchone()[0]
+    finally:
+        connection.close()
+    assert count == 1
+
+
+def test_canonical_block_disagreement_pauses_chain_and_blocks_new_authorizations(tmp_path):
+    store, policy_id = make_store(tmp_path / "pause.db")
+    operation = submit_and_claim(store, policy_id, key="pause")
+
+    with pytest.raises(RPCProviderError) as error:
+        store.settle_evm_authorization(
+            operation["operation_id"], TX_HASH,
+            make_verifier(mismatch_block=True),
+        )
+    assert error.value.code is RPCErrorCode.BLOCK_HASH_MISMATCH
+
+    connection = store._connect()
+    try:
+        pause = connection.execute(
+            "SELECT pause_reason FROM evm_chain_pauses WHERE chain_id = '11155111'"
+        ).fetchone()
+        incident_count = connection.execute(
+            "SELECT COUNT(*) FROM evm_chain_incidents"
+        ).fetchone()[0]
+    finally:
+        connection.close()
+    assert pause["pause_reason"] == RPCErrorCode.BLOCK_HASH_MISMATCH.value
+    assert incident_count == 1
+
+    denied = store.begin_evm_gateway_operation(
+        policy_id, make_transaction(nonce=8), AGENT_TOKEN, "after-pause"
+    )
+    assert denied is not None and denied["allowed"] is False
+    assert denied["reason_code"] == "chain_paused"
