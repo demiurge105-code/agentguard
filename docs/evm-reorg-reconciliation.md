@@ -88,7 +88,7 @@ The evidence must identify the exact competing transaction, not merely show that
 
 For this release's native-ETH accounting scope, the competing transaction must be measurable as a supported native-ETH transaction. If it invokes unsupported contract/token behavior, has an unsupported transaction type, or has fee components the verifier cannot account for, do not resume under this resolution. A later broader asset-accounting design is required.
 
-The competing transaction's native-ETH debit is classified as unapproved external spend and counted against the policy associated with the same sender. This is conservative: otherwise a wallet transaction that bypassed AgentGuard could free policy budget and permit further spend. It is not re-labelled as agent-approved activity.
+The competing transaction's native-ETH debit is classified as unapproved external spend. The current data model does not yet define a canonical wallet-to-policy ownership relation, so implementation must not guess which policy owns the sender. Before this outcome can unpause the chain, either introduce a wallet-level budget ledger or prove and enforce an unambiguous policy attribution rule. If the same sender is used by multiple policies and the system cannot account for all of them conservatively, remain `UNRESOLVED`. This is conservative: otherwise a wallet transaction that bypassed AgentGuard could free policy budget and permit further spend. It is not re-labelled as agent-approved activity.
 
 ### 4.4 No evidence of re-inclusion or nonce consumption
 
@@ -98,7 +98,7 @@ Absence from a provider, a lower pending nonce, a timeout, or an operator statem
 
 The original `evm_settlements` table remains the immutable first accepted settlement. Do not update its block, receipt, amount, or checkpoint columns.
 
-Implementation should add two append-only concepts:
+Implementation should add two append-only concepts. A separate open design decision is how unapproved external debits map to wallet-level budgets; do not ship the competing-nonce outcome until this is resolved:
 
 ### 5.1 Canonical evidence revisions
 
@@ -126,16 +126,18 @@ Add an `evm_accounting_entries` (name provisional) ledger. Suggested fields:
 Use unique idempotency keys and append-only update/delete triggers. Validate canonical decimal strings and the applicable uint256 bounds before storage. Perform arithmetic with Python integers; reject malformed values and overflow at the defined transaction-field boundary. Never use SQLite floating-point arithmetic for wei.
 
 For a re-inclusion:
-1. append a `CREDIT` reversing the original settlement debit on its original inclusion day;
+1. append a `CREDIT` reversing the debit from the immediately preceding accepted canonical evidence revision on that revision's inclusion day;
 2. append a `DEBIT` for the newly verified debit on the new inclusion day.
 
+For repeated reorgs, always reverse only the latest accepted revision's debit. Never credit the immutable base settlement more than once. The revision sequence and ledger entries must make this mechanically enforceable.
+
 For a competing nonce:
-1. append a `CREDIT` reversing the original settlement debit on its original inclusion day;
+1. append a `CREDIT` reversing the debit from the immediately preceding accepted canonical evidence revision on that revision's inclusion day;
 2. append an `EXTERNAL_NONCE_DEBIT` for the measured competing native-ETH debit on its canonical inclusion day.
 
 Both entries in a correction pair, the evidence revision, occupancy transition, resolution incident, audit event, and pause removal must commit atomically. If any write or audit append fails, none of them may commit.
 
-Daily EVM budget usage must be derived from immutable base settlements plus the signed effect of accounting entries, grouped by policy and budget day. A credit cannot exceed the unreversed debit it references. Replaying the same resolution must not double-credit or double-debit. The original `daily_reservations` row remains historical; do not mutate it to pretend the first settlement never happened.
+Daily EVM budget usage must be derived from immutable base settlements plus the signed effect of accounting entries, grouped by the correct wallet/policy budget and UTC day. A credit cannot exceed the unreversed debit it references. Replaying the same resolution must not double-credit or double-debit. The original `daily_reservations` row remains historical; do not mutate it to pretend the first settlement never happened. For an external nonce transaction, measure native-ETH debit as `value_wei + gas_used * effective_gas_price_wei` when the receipt succeeds, or gas fee only when it reverts. If the transaction's native-ETH debit cannot be calculated exactly, do not resolve it.
 
 ## 6. Reconciliation snapshot and concurrency
 
