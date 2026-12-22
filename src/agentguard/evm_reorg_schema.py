@@ -402,6 +402,13 @@ def initialise_evm_reorg_schema(connection: sqlite3.Connection) -> None:
                 END"""
             )
             connection.execute(
+                """CREATE TRIGGER trg_evm_accounting_entries_no_update
+                BEFORE UPDATE ON evm_accounting_entries
+                BEGIN
+                    SELECT RAISE(ABORT, 'EVM accounting entries are append-only');
+                END"""
+            )
+            connection.execute(
                 """CREATE TRIGGER trg_evm_accounting_entries_no_delete
                 BEFORE DELETE ON evm_accounting_entries
                 BEGIN
