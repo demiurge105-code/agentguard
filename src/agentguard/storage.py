@@ -16,7 +16,6 @@ from agentguard.chains.rpc import (
     ChainStateVerifier,
     RPCErrorCode,
     RPCProviderError,
-    VerifiedSettlementEvidence,
 )
 from agentguard.authorization import EVMAuthorizationBinding
 from agentguard.policy import (
