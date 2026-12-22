@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
 from datetime import datetime, timezone
 from typing import Protocol
 
@@ -87,6 +88,19 @@ class EVMFinalityWatcher:
                         "transaction_hash": row["tx_hash"],
                         "accepted_checkpoint_number": str(row["accepted_checkpoint_number"]),
                         "accepted_checkpoint_hash": row["accepted_checkpoint_hash"],
+                        "provider_observations": json.dumps(
+                            [
+                                {
+                                    "provider_id": provider_id,
+                                    "block_number": block_number,
+                                    "block_hash": block_hash,
+                                }
+                                for provider_id, block_number, block_hash in error.observations
+                            ],
+                            ensure_ascii=True,
+                            separators=(",", ":"),
+                            sort_keys=True,
+                        ),
                         "observed_at": timestamp,
                     },
                     now=now,
