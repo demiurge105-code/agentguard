@@ -2064,6 +2064,19 @@ class SQLitePolicyStore:
                 raise RuntimeError(
                     "Accepted EVM settlement has malformed persisted authorization evidence."
                 ) from error
+            gas_used = int(settlement["gas_used"])
+            effective_gas_price = int(settlement["effective_gas_price_wei"])
+            gas_fee = int(settlement["gas_fee_wei"])
+            settled_value = int(settlement["value_wei"])
+            actual_debit = int(settlement["actual_debit_wei"])
+            maximum_debit = int(settlement["maximum_debit_wei"])
+            if (
+                gas_used * effective_gas_price != gas_fee
+                or settled_value + gas_fee != actual_debit
+                or actual_debit > maximum_debit
+            ):
+                raise RuntimeError("Persisted EVM settlement debit arithmetic is inconsistent.")
+
             if (
                 authorization["chain_id"] != settlement["chain_id"]
                 or authorization["sender"] != settlement["sender"]
