@@ -2035,7 +2035,8 @@ class SQLitePolicyStore:
                           authorizations.claimed_at,
                           operations.status AS operation_status,
                           reservations.reservation_status,
-                          occupancies.status AS nonce_occupancy_status
+                          occupancies.status AS nonce_occupancy_status,
+                          settlements.settlement_id AS existing_settlement_id
                 FROM evm_authorizations AS authorizations
                 JOIN gateway_operations AS operations
                   ON operations.operation_id = authorizations.operation_id
@@ -2355,8 +2356,12 @@ class SQLitePolicyStore:
                 or canonical["version"] != 1
                 or canonical["operation_id"] != authorization["operation_id"]
                 or canonical["policy_id"] != authorization["policy_id"]
+                or type(canonical["version"]) is not int
                 or not isinstance(canonical["decision"], dict)
+                or set(canonical["decision"]) != {"allowed", "reason_code", "reason"}
                 or canonical["decision"].get("allowed") is not True
+                or canonical["decision"].get("reason_code") != "allowed"
+                or not isinstance(canonical["decision"].get("reason"), str)
                 or not isinstance(canonical["transaction"], dict)
             ):
                 raise ValueError("canonical authorization envelope is invalid")
@@ -2503,20 +2508,25 @@ class SQLitePolicyStore:
                  AND reservations.request_id = 'gateway:' || authorizations.operation_id
                 LEFT JOIN evm_nonce_occupancies AS occupancies
                   ON occupancies.operation_id = authorizations.operation_id
+                LEFT JOIN evm_settlements AS settlements
+                  ON settlements.operation_id = authorizations.operation_id
                 WHERE authorizations.operation_id = ?""",
                 (parsed_operation_id,),
             ).fetchone()
             if authorization is None:
                 return None
+            already_settled = authorization["existing_settlement_id"] is not None
+            expected_reservation_state = "SETTLED" if already_settled else "RESERVED"
+            expected_occupancy_states = {"CONSUMED"} if already_settled else {
+                "CLAIMED", "SIGNED", "BROADCAST", "UNKNOWN"
+            }
             if (
                 authorization["claimed_at"] is None
                 or authorization["revoked_at"] is not None
                 or authorization["expired_at"] is not None
                 or authorization["operation_status"] != "APPROVED"
-                or authorization["reservation_status"] != "RESERVED"
-                or authorization["nonce_occupancy_status"] not in {
-                    "CLAIMED", "SIGNED", "BROADCAST", "UNKNOWN"
-                }
+                or authorization["reservation_status"] != expected_reservation_state
+                or authorization["nonce_occupancy_status"] not in expected_occupancy_states
             ):
                 raise RuntimeError("EVM authorization is not in a claimed, settleable state.")
             canonical_snapshot = authorization["canonical_json"]
