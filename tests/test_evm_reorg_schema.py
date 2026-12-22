@@ -1,4 +1,3 @@
-import json
 import sqlite3
 
 import pytest
@@ -88,7 +87,7 @@ def _insert_reinclusion_revision(connection):
 
 def _accounting_entry(*, entry_id, idempotency_key, amount="52",
                       entry_kind="REINCLUSION_DEBIT", direction="DEBIT",
-                      reverses_entry_id=None):
+                      reverses_revision_id=None):
     return {
         "entry_id": entry_id,
         "policy_id": "policy-schema-test",
@@ -100,12 +99,12 @@ def _accounting_entry(*, entry_id, idempotency_key, amount="52",
         "entry_kind": entry_kind,
         "direction": direction,
         "amount_wei": amount,
-        "budget_utc_day": "2026-12-22" if entry_kind != "SETTLEMENT_REVERSAL" else "2026-12-21",
+        "budget_utc_day": "2026-12-21" if entry_kind == "SETTLEMENT_REVERSAL" else "2026-12-22",
         "tx_hash": TX_HASH,
-        "block_number": "120",
-        "block_hash": "0x" + "f" * 64,
+        "block_number": "100" if entry_kind == "SETTLEMENT_REVERSAL" else "120",
+        "block_hash": BLOCK_HASH if entry_kind == "SETTLEMENT_REVERSAL" else "0x" + "f" * 64,
         "evidence_digest": "a" * 64,
-        "reverses_entry_id": reverses_entry_id,
+        "reverses_revision_id": reverses_revision_id,
         "idempotency_key": idempotency_key,
         "created_at": "2026-12-22T10:00:00+00:00",
     }
@@ -233,7 +232,7 @@ def test_revision_sequence_and_accounting_idempotency_are_enforced(tmp_path):
             idempotency_key="reversal-idem",
             entry_kind="SETTLEMENT_REVERSAL",
             direction="CREDIT",
-            reverses_entry_id="debit-1",
+            reverses_revision_id="rev0:" + SETTLEMENT_ID,
         )
         _insert_entry(connection, reversal)
         duplicate_reversal = dict(reversal)
