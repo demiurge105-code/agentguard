@@ -34,6 +34,7 @@ class DecisionReason(str, Enum):
     GAS_LIMIT_EXCEEDS_MAXIMUM = "gas_limit_exceeds_maximum"
     FEE_PER_GAS_EXCEEDS_MAXIMUM = "fee_per_gas_exceeds_maximum"
     NONCE_ALREADY_RESERVED = "nonce_already_reserved"
+    CHAIN_PAUSED = "chain_paused"
 
 
 @dataclass(frozen=True)
