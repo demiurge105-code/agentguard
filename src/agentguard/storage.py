@@ -19,6 +19,7 @@ from agentguard.chains.rpc import (
     RPCProviderError,
 )
 from agentguard.authorization import EVMAuthorizationBinding
+from agentguard.evm_reorg_schema import initialise_evm_reorg_schema
 from agentguard.policy import (
     EXACT_ARITHMETIC_PRECISION,
     Decision,
@@ -1041,6 +1042,7 @@ class SQLitePolicyStore:
                     (component, version, installed_at) VALUES ('evm_settlement', 1, ?)""",
                     (datetime.now(timezone.utc).isoformat(),),
                 )
+            initialise_evm_reorg_schema(connection)
             connection.execute("RELEASE SAVEPOINT evm_settlement_schema_v1")
         except Exception:
             connection.execute("ROLLBACK TO SAVEPOINT evm_settlement_schema_v1")
