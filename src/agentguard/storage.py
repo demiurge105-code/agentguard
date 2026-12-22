@@ -2499,7 +2499,8 @@ class SQLitePolicyStore:
                 """SELECT authorizations.*,
                           operations.status AS operation_status,
                           reservations.reservation_status,
-                          occupancies.status AS nonce_occupancy_status
+                          occupancies.status AS nonce_occupancy_status,
+                          settlements.settlement_id AS existing_settlement_id
                 FROM evm_authorizations AS authorizations
                 JOIN gateway_operations AS operations
                   ON operations.operation_id = authorizations.operation_id
