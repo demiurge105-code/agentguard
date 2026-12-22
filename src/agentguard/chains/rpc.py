@@ -506,8 +506,10 @@ class ChainStateVerifier:
 
     @property
     def overall_timeout_seconds(self) -> float:
-        """Maximum wall-clock budget for one settlement verification."""
-        return float(self._config.overall_timeout_seconds)
+        """Conservative budget for one persisted-settlement recheck."""
+        # verify_persisted_settlement performs settlement evidence verification
+        # and a second independent accepted-checkpoint verification.
+        return 2.0 * float(self._config.overall_timeout_seconds)
 
     def _timeout(self, deadline: float) -> float:
         remaining = deadline - time.monotonic()
