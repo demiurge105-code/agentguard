@@ -219,3 +219,16 @@ The checkpoint format and its integrity, snapshot, and verification rules are sp
 Checkpoint verification validates the document schema and hash, installation identity, predecessor link, every checkpointed operation's complete current local event chain, and the event hash at the checkpointed prefix position. For v2, a locally stored registry anchor and snapshot event watermark also let the verifier compare the exact operation set present at export time; later-created operations and appended events do not invalidate an older checkpoint. V1 documents remain readable but report `completeness_verified: false`.
 
 The endpoints require the owner/admin bearer token. No checkpoint is published or stored externally by AgentGuard, and no GitHub credentials are held. The owner must retain the returned JSON independently. A checkpoint hash is not a signature or proof of publisher identity; anyone able to rewrite the database and every external copy can still replace the history.
+
+
+## EVM finality watcher
+
+`agentguard.chains.watcher.EVMFinalityWatcher` provides a bounded, one-batch re-verification primitive for accepted Sepolia settlements. Each scan reconstructs the authorized transaction from the immutable persisted authorization snapshot, then asks the configured dual-provider verifier to re-check the settlement receipt, inclusion block, and the checkpoint hash accepted when the settlement was recorded.
+
+The watcher compares both the original inclusion block and the original accepted finalized checkpoint against current provider observations. It does not trust a newer finalized head alone: a previously accepted checkpoint changing is a finality incident even if both providers now agree on a later head.
+
+A scan processes at most 100 settlements. The caller advances the stable rowid-based offset between runs; scheduling, process supervision, and cursor persistence are intentionally external to this first implementation. Repeated identical observations map to a deterministic incident ID. Incident insertion, durable Sepolia pause, and the operation audit event commit atomically. Audit failure rolls back the incident and pause together.
+
+RPC verification failures create an incident and retain the pause. A successful scan does not clear an existing pause. The watcher never changes settlement evidence, reverses actual debit, releases reservations, frees nonce occupancy, or resumes the chain.
+
+The watcher is a monitoring primitive, not yet a complete operator control plane. Authenticated incident inspection, evidence-backed manual reconciliation, explicit resume, and durable scan scheduling remain follow-up work. Two RPC providers still provide corroboration rather than independent consensus proof.
