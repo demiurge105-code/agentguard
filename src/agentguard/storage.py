@@ -2031,15 +2031,31 @@ class SQLitePolicyStore:
                 )
             reservation = reservation_rows[0]
 
-            occupancy_rows = connection.execute(
+            operation_occupancy_rows = connection.execute(
                 "SELECT * FROM evm_nonce_occupancies WHERE operation_id = ?",
                 (operation_id,),
             ).fetchall()
-            if len(occupancy_rows) != 1:
+            if len(operation_occupancy_rows) != 1:
                 raise RuntimeError(
                     "Accepted EVM settlement has a missing or ambiguous nonce occupancy."
                 )
-            occupancy = occupancy_rows[0]
+            occupancy = operation_occupancy_rows[0]
+            nonce_occupancies = connection.execute(
+                """SELECT * FROM evm_nonce_occupancies
+                WHERE chain_id = ? AND sender = ? AND nonce = ?
+                ORDER BY operation_id""",
+                (settlement["chain_id"], settlement["sender"], settlement["nonce"]),
+            ).fetchall()
+            if (
+                not any(row["operation_id"] == operation_id for row in nonce_occupancies)
+                or any(
+                    row["operation_id"] != operation_id and row["status"] != "RELEASED"
+                    for row in nonce_occupancies
+                )
+            ):
+                raise RuntimeError(
+                    "Sepolia sender/nonce has an ambiguous or unresolved competing occupancy."
+                )
 
             try:
                 canonical_authorization = json.loads(authorization["canonical_json"])
@@ -2134,7 +2150,7 @@ class SQLitePolicyStore:
 
             linked_row_count += (
                 len(authorization_rows) + len(operation_rows) + len(policy_rows)
-                + len(reservation_rows) + len(occupancy_rows)
+                + len(reservation_rows) + len(nonce_occupancies)
                 + len(revisions) + len(accounting_entries)
             )
             if linked_row_count > 1000:
@@ -2154,7 +2170,7 @@ class SQLitePolicyStore:
                 "operation": operation_snapshot,
                 "policy": dict(policy),
                 "reservation": dict(reservation),
-                "nonce_occupancy": dict(occupancy),
+                "nonce_occupancies": [dict(row) for row in nonce_occupancies],
                 "revisions": [dict(row) for row in revisions],
                 "accounting_entries": [dict(row) for row in accounting_entries],
             })
