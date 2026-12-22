@@ -477,3 +477,130 @@ def test_finality_watcher_detects_change_to_previously_accepted_checkpoint(tmp_p
     evidence = json.loads(incident["evidence_json"])
     observations = json.loads(evidence["provider_observations"])
     assert {item["block_hash"] for item in observations} == {changed_checkpoint_hash}
+
+
+def _pause_settled_operation_for_reconciliation(store, operation):
+    connection = store._connect()
+    try:
+        settlement = connection.execute(
+            "SELECT settlement_id FROM evm_settlements WHERE operation_id = ?",
+            (operation["operation_id"],),
+        ).fetchone()
+    finally:
+        connection.close()
+    assert settlement is not None
+    EVMFinalityWatcher(
+        store, make_verifier(mismatch_block=True), batch_size=10
+    ).run_once()
+    state = store.get_evm_finality_control_state(limit=10)
+    assert state["active_pause"] is not None
+    return settlement["settlement_id"], state["active_pause"]["incident_id"]
+
+
+def test_manual_finality_reconciliation_requires_each_settlement_check_and_appends_resolution(
+    tmp_path,
+):
+    store, policy_id = make_store(tmp_path / "manual-reconciliation.db")
+    operation = submit_and_claim(store, policy_id, key="manual-reconciliation")
+    store.settle_evm_authorization(operation["operation_id"], TX_HASH, make_verifier())
+    settlement_id, pause_incident_id = _pause_settled_operation_for_reconciliation(
+        store, operation
+    )
+    snapshot = store.get_evm_finality_reconciliation_snapshot()
+    assert snapshot["complete"] is True
+    assert snapshot["settlement_count"] == 1
+
+    reconciliation_id = uuid.uuid4().hex
+    with pytest.raises(RuntimeError, match="Every accepted settlement"):
+        store.complete_evm_finality_reconciliation(
+            expected_pause_incident_id=pause_incident_id,
+            expected_snapshot_digest=snapshot["snapshot_digest"],
+            expected_incident_watermark=snapshot["incident_watermark"],
+            reconciliation_id=reconciliation_id,
+            verified_settlement_count=1,
+            actor_id="owner-api",
+            reason="Operator inspected the incident and requested a recheck.",
+        )
+
+    verified = make_verifier().verify_persisted_settlement(
+        TX_HASH,
+        snapshot["settlements"][0]["transaction"],
+        snapshot["settlements"][0]["accepted_checkpoint_number"],
+        snapshot["settlements"][0]["accepted_checkpoint_hash"],
+        snapshot["settlements"][0]["receipt_block_number"],
+        snapshot["settlements"][0]["receipt_block_hash"],
+    )
+    store.record_evm_finality_reconciliation_check(
+        reconciliation_id=reconciliation_id,
+        settlement_id=settlement_id,
+        expected_pause_incident_id=pause_incident_id,
+        expected_snapshot_digest=snapshot["snapshot_digest"],
+        expected_incident_watermark=snapshot["incident_watermark"],
+        evidence={
+            "transaction_hash": TX_HASH,
+            "verified_checkpoint_number": str(verified.chain_state.checkpoint_number),
+            "verified_checkpoint_hash": verified.chain_state.checkpoint_hash,
+            "provider_ids": json.dumps(verified.chain_state.provider_ids),
+            "finalized_heights": json.dumps(verified.chain_state.finalized_heights),
+            "verified_inclusion_number": str(verified.inclusion_block.number),
+            "verified_inclusion_hash": verified.inclusion_block.block_hash,
+            "observed_at": verified.chain_state.observed_at.isoformat(),
+        },
+    )
+
+    result = store.complete_evm_finality_reconciliation(
+        expected_pause_incident_id=pause_incident_id,
+        expected_snapshot_digest=snapshot["snapshot_digest"],
+        expected_incident_watermark=snapshot["incident_watermark"],
+        reconciliation_id=reconciliation_id,
+        verified_settlement_count=1,
+        actor_id="owner-api",
+        reason="Operator inspected the incident and requested a recheck.",
+    )
+
+    assert result["resumed"] is True
+    state = store.get_evm_finality_control_state(limit=10)
+    assert state["active_pause"] is None
+    resolution = next(
+        item for item in state["incidents"]
+        if item["incident_type"] == "MANUAL_RECONCILIATION_RESOLVED"
+    )
+    assert resolution["evidence"]["actor_id"] == "owner-api"
+    assert resolution["evidence"]["reason"] == "Operator inspected the incident and requested a recheck."
+
+
+def test_new_incident_during_manual_reconciliation_prevents_resume(tmp_path):
+    store, policy_id = make_store(tmp_path / "manual-reconciliation-race.db")
+    operation = submit_and_claim(store, policy_id, key="manual-reconciliation-race")
+    store.settle_evm_authorization(operation["operation_id"], TX_HASH, make_verifier())
+    settlement_id, pause_incident_id = _pause_settled_operation_for_reconciliation(
+        store, operation
+    )
+    snapshot = store.get_evm_finality_reconciliation_snapshot()
+    reconciliation_id = uuid.uuid4().hex
+
+    store.record_evm_finality_incident(
+        settlement_id,
+        "FINALITY_RECHECK_FAILED",
+        {
+            "error_code": "RPC_TIMEOUT",
+            "settlement_id": settlement_id,
+            "transaction_hash": TX_HASH,
+            "accepted_checkpoint_number": "100",
+            "accepted_checkpoint_hash": CHECKPOINT_HASH,
+            "provider_observations": "[]",
+            "observed_at": datetime.now(timezone.utc).isoformat(),
+        },
+    )
+
+    with pytest.raises(RuntimeError, match="new chain incident"):
+        store.record_evm_finality_reconciliation_check(
+            reconciliation_id=reconciliation_id,
+            settlement_id=settlement_id,
+            expected_pause_incident_id=pause_incident_id,
+            expected_snapshot_digest=snapshot["snapshot_digest"],
+            expected_incident_watermark=snapshot["incident_watermark"],
+            evidence={"transaction_hash": TX_HASH},
+        )
+
+    assert store.get_evm_finality_control_state()["active_pause"] is not None
