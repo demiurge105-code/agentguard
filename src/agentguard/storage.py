@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import re
 import sqlite3
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -1698,6 +1699,177 @@ class SQLitePolicyStore:
                     "snapshot_error": snapshot_error,
                 })
             return results
+        finally:
+            connection.close()
+
+    @staticmethod
+    def _evm_finality_snapshot_digest(connection: sqlite3.Connection) -> tuple[int, str]:
+        """Hash the immutable settlement evidence and authorization snapshots."""
+        rows = connection.execute(
+            """SELECT settlements.*, authorizations.canonical_json AS authorization_canonical_json
+            FROM evm_settlements AS settlements
+            JOIN evm_authorizations AS authorizations
+              ON authorizations.operation_id = settlements.operation_id
+            WHERE settlements.chain_id = '11155111'
+            ORDER BY settlements.rowid"""
+        ).fetchall()
+        material = json.dumps(
+            [dict(row) for row in rows],
+            ensure_ascii=True,
+            separators=(",", ":"),
+            sort_keys=True,
+        ).encode("utf-8")
+        return len(rows), hashlib.sha256(material).hexdigest()
+
+    def get_evm_finality_reconciliation_snapshot(
+        self, limit: int = 100
+    ) -> dict[str, object]:
+        """Read a consistent, bounded snapshot for an explicit operator reconciliation."""
+        if type(limit) is not int or not 1 <= limit <= 100:
+            raise ValueError("limit must be an integer between 1 and 100.")
+        connection = self._connect()
+        try:
+            connection.execute("BEGIN")
+            settlement_count, snapshot_digest = self._evm_finality_snapshot_digest(connection)
+            if settlement_count > limit:
+                return {
+                    "settlement_count": settlement_count,
+                    "snapshot_digest": snapshot_digest,
+                    "settlements": [],
+                    "complete": False,
+                }
+            rows = connection.execute(
+                """SELECT authorizations.*,
+                          settlements.settlement_id,
+                          settlements.chain_id AS settlement_chain_id,
+                          settlements.tx_hash,
+                          settlements.receipt_block_number,
+                          settlements.receipt_block_hash,
+                          settlements.accepted_checkpoint_number,
+                          settlements.accepted_checkpoint_hash,
+                          settlements.evidence_json
+                FROM evm_settlements AS settlements
+                JOIN evm_authorizations AS authorizations
+                  ON authorizations.operation_id = settlements.operation_id
+                WHERE settlements.chain_id = '11155111'
+                ORDER BY settlements.rowid"""
+            ).fetchall()
+            settlements: list[dict[str, object]] = []
+            for row in rows:
+                try:
+                    transaction = self._transaction_from_evm_authorization_snapshot(row)
+                    snapshot_error = None
+                except RuntimeError:
+                    transaction = None
+                    snapshot_error = "invalid_persisted_authorization"
+                settlements.append({
+                    "settlement_id": row["settlement_id"],
+                    "operation_id": row["operation_id"],
+                    "chain_id": int(row["settlement_chain_id"]),
+                    "tx_hash": row["tx_hash"],
+                    "receipt_block_number": int(row["receipt_block_number"]),
+                    "receipt_block_hash": row["receipt_block_hash"],
+                    "accepted_checkpoint_number": int(row["accepted_checkpoint_number"]),
+                    "accepted_checkpoint_hash": row["accepted_checkpoint_hash"],
+                    "transaction": transaction,
+                    "snapshot_error": snapshot_error,
+                })
+            if len(settlements) != settlement_count:
+                raise RuntimeError("Settlement and authorization snapshot is inconsistent.")
+            return {
+                "settlement_count": settlement_count,
+                "snapshot_digest": snapshot_digest,
+                "settlements": settlements,
+                "complete": True,
+            }
+        except Exception:
+            if connection.in_transaction:
+                connection.rollback()
+            raise
+        finally:
+            connection.close()
+
+    def complete_evm_finality_reconciliation(
+        self,
+        *,
+        expected_pause_incident_id: str,
+        expected_snapshot_digest: str,
+        verified_settlement_count: int,
+        actor_id: str,
+        reason: str,
+        now: datetime | None = None,
+    ) -> dict[str, object]:
+        """Append the operator resolution and remove the pause in one atomic transaction."""
+        if not isinstance(expected_pause_incident_id, str) or not expected_pause_incident_id:
+            raise ValueError("expected_pause_incident_id must be non-empty.")
+        if not isinstance(expected_snapshot_digest, str) or not re.fullmatch(
+            r"[0-9a-f]{64}", expected_snapshot_digest
+        ):
+            raise ValueError("expected_snapshot_digest must be a lowercase SHA-256 digest.")
+        if type(verified_settlement_count) is not int or not 0 <= verified_settlement_count <= 100:
+            raise ValueError("verified_settlement_count must be between 0 and 100.")
+        if actor_id != "owner-api":
+            raise ValueError("actor_id must be the authenticated owner principal.")
+        if not isinstance(reason, str) or not reason.strip() or len(reason.strip()) > 500:
+            raise ValueError("reason must contain 1-500 non-whitespace characters.")
+        if now is not None and (
+            not isinstance(now, datetime) or now.tzinfo is None or now.utcoffset() is None
+        ):
+            raise ValueError("now must be a timezone-aware datetime.")
+        timestamp = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat()
+        resolution_id = str(uuid.uuid4())
+        evidence = {
+            "actor_id": actor_id,
+            "reason": reason.strip(),
+            "previous_pause_incident_id": expected_pause_incident_id,
+            "verified_settlement_count": str(verified_settlement_count),
+            "snapshot_digest": expected_snapshot_digest,
+            "resolved_at": timestamp,
+        }
+        evidence_json = json.dumps(
+            evidence, ensure_ascii=True, separators=(",", ":"), sort_keys=True
+        )
+        connection = self._connect()
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            pause = connection.execute(
+                "SELECT incident_id FROM evm_chain_pauses WHERE chain_id = '11155111'"
+            ).fetchone()
+            if pause is None or pause["incident_id"] != expected_pause_incident_id:
+                raise RuntimeError("The active Sepolia pause changed; reconciliation was not applied.")
+            settlement_count, current_digest = self._evm_finality_snapshot_digest(connection)
+            if (
+                settlement_count != verified_settlement_count
+                or current_digest != expected_snapshot_digest
+            ):
+                raise RuntimeError("The persisted settlement snapshot changed during reconciliation.")
+            connection.execute(
+                """INSERT INTO evm_chain_incidents (
+                    incident_id, chain_id, settlement_id, incident_type,
+                    evidence_json, detected_at, created_at
+                ) VALUES (?, '11155111', NULL, 'MANUAL_RECONCILIATION_RESOLVED', ?, ?, ?)""",
+                (resolution_id, evidence_json, timestamp, timestamp),
+            )
+            deleted = connection.execute(
+                """DELETE FROM evm_chain_pauses
+                WHERE chain_id = '11155111' AND incident_id = ?""",
+                (expected_pause_incident_id,),
+            ).rowcount
+            if deleted != 1:
+                raise RuntimeError("The active Sepolia pause changed during reconciliation.")
+            connection.commit()
+            return {
+                "resolution_id": resolution_id,
+                "resumed": True,
+                "verified_settlement_count": settlement_count,
+                "snapshot_digest": current_digest,
+                "actor_id": actor_id,
+                "resolved_at": timestamp,
+            }
+        except Exception:
+            if connection.in_transaction:
+                connection.rollback()
+            raise
         finally:
             connection.close()
 
