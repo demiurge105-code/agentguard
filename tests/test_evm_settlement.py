@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
+import json
 import sqlite3
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -382,6 +383,9 @@ def test_finality_watcher_detects_changed_inclusion_and_pauses_chain(tmp_path):
         pause = connection.execute(
             "SELECT incident_id FROM evm_chain_pauses WHERE chain_id = '11155111'"
         ).fetchone()
+        incident = connection.execute(
+            "SELECT evidence_json FROM evm_chain_incidents"
+        ).fetchone()
         incident_count = connection.execute(
             "SELECT COUNT(*) FROM evm_chain_incidents"
         ).fetchone()[0]
@@ -389,6 +393,9 @@ def test_finality_watcher_detects_changed_inclusion_and_pauses_chain(tmp_path):
         connection.close()
     assert pause["incident_id"] == result.incident_ids[0]
     assert incident_count == 1
+    evidence = json.loads(incident["evidence_json"])
+    provider_observations = json.loads(evidence["provider_observations"])
+    assert {item["provider_id"] for item in provider_observations} == {"primary", "secondary"}
 
 
 def test_finality_watcher_repeated_observation_is_idempotent(tmp_path):
