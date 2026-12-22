@@ -1699,7 +1699,7 @@ class SQLitePolicyStore:
         try:
             if after_rowid is None:
                 rows = connection.execute(
-                    """SELECT settlements.rowid AS settlement_rowid, authorizations.*,
+                    """SELECT settlements.rowid AS settlement_rowid, settlements.operation_id AS settlement_operation_id, authorizations.*,
                               settlements.settlement_id,
                               settlements.chain_id AS settlement_chain_id,
                               settlements.tx_hash,
@@ -1709,7 +1709,7 @@ class SQLitePolicyStore:
                               settlements.accepted_checkpoint_hash,
                               settlements.evidence_json
                     FROM evm_settlements AS settlements
-                    JOIN evm_authorizations AS authorizations
+                    LEFT JOIN evm_authorizations AS authorizations
                       ON authorizations.operation_id = settlements.operation_id
                     ORDER BY settlements.rowid
                     LIMIT ? OFFSET ?""",
@@ -1717,7 +1717,7 @@ class SQLitePolicyStore:
                 ).fetchall()
             else:
                 rows = connection.execute(
-                    """SELECT settlements.rowid AS settlement_rowid, authorizations.*,
+                    """SELECT settlements.rowid AS settlement_rowid, settlements.operation_id AS settlement_operation_id, authorizations.*,
                               settlements.settlement_id,
                               settlements.chain_id AS settlement_chain_id,
                               settlements.tx_hash,
@@ -1727,7 +1727,7 @@ class SQLitePolicyStore:
                               settlements.accepted_checkpoint_hash,
                               settlements.evidence_json
                     FROM evm_settlements AS settlements
-                    JOIN evm_authorizations AS authorizations
+                    LEFT JOIN evm_authorizations AS authorizations
                       ON authorizations.operation_id = settlements.operation_id
                     WHERE settlements.rowid > ? AND settlements.rowid <= ?
                     ORDER BY settlements.rowid
@@ -1747,7 +1747,7 @@ class SQLitePolicyStore:
                 results.append({
                     "settlement_rowid": int(row["settlement_rowid"]),
                     "settlement_id": row["settlement_id"],
-                    "operation_id": row["operation_id"],
+                    "operation_id": row["settlement_operation_id"],
                     "chain_id": int(row["settlement_chain_id"]),
                     "tx_hash": row["tx_hash"],
                     "receipt_block_number": int(row["receipt_block_number"]),
@@ -1917,7 +1917,7 @@ class SQLitePolicyStore:
         rows = connection.execute(
             """SELECT settlements.*, authorizations.canonical_json AS authorization_canonical_json
             FROM evm_settlements AS settlements
-            JOIN evm_authorizations AS authorizations
+            LEFT JOIN evm_authorizations AS authorizations
               ON authorizations.operation_id = settlements.operation_id
             WHERE settlements.chain_id = '11155111'
             ORDER BY settlements.rowid"""
@@ -1967,7 +1967,7 @@ class SQLitePolicyStore:
                           settlements.accepted_checkpoint_hash,
                           settlements.evidence_json
                 FROM evm_settlements AS settlements
-                JOIN evm_authorizations AS authorizations
+                LEFT JOIN evm_authorizations AS authorizations
                   ON authorizations.operation_id = settlements.operation_id
                 WHERE settlements.chain_id = '11155111'
                 ORDER BY settlements.rowid"""
