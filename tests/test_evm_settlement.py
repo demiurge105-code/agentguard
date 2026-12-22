@@ -140,9 +140,13 @@ def make_verifier(*, status=1, gas_used=21_000, gas_price=1_000_000_000,
         "secondary", transaction, receipt, timestamp=timestamp,
         mismatch_block=mismatch_block,
     )
-    return ChainStateVerifier(
+    verifier = ChainStateVerifier(
         primary, secondary, VerifierConfig(max_provider_lag_blocks=32)
     )
+    verifier.expected_inclusion_day = datetime.fromtimestamp(
+        timestamp, timezone.utc
+    ).date().isoformat()
+    return verifier
 
 
 def test_settlement_replaces_maximum_hold_with_actual_spend_and_is_idempotent(tmp_path):
@@ -180,7 +184,7 @@ def test_settlement_replaces_maximum_hold_with_actual_spend_and_is_idempotent(tm
     assert reservation["reservation_status"] == "SETTLED"
     assert reservation["utc_day"] == reservation_time.date().isoformat()
     assert settlement["reservation_utc_day"] == reservation_time.date().isoformat()
-    assert settlement["inclusion_utc_day"] == datetime.now(timezone.utc).date().isoformat()
+    assert settlement["inclusion_utc_day"] == verifier.expected_inclusion_day
     assert reservation["amount"] == str(make_transaction().maximum_debit)
     assert occupancy["status"] == "CONSUMED"
     assert settlement["actual_debit_wei"] == first["actual_debit_wei"]
