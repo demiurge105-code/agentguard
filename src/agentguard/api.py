@@ -1089,6 +1089,7 @@ def create_app(
                     settlement_id=settlement_id,
                     expected_pause_incident_id=data.incident_id,
                     expected_snapshot_digest=str(snapshot["snapshot_digest"]),
+                    expected_incident_watermark=int(snapshot["incident_watermark"]),
                     evidence=evidence,
                 )
             except (ValueError, RuntimeError) as error:
@@ -1103,6 +1104,7 @@ def create_app(
             result = store_instance.complete_evm_finality_reconciliation(
                 expected_pause_incident_id=data.incident_id,
                 expected_snapshot_digest=str(snapshot["snapshot_digest"]),
+                expected_incident_watermark=int(snapshot["incident_watermark"]),
                 reconciliation_id=reconciliation_id,
                 verified_settlement_count=settlement_count,
                 actor_id="owner-api",
