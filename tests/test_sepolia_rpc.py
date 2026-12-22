@@ -601,6 +601,77 @@ def test_authorized_transaction_verification_rejects_intent_mismatch(field, valu
     assert error.value.code is RPCErrorCode.TRANSACTION_AUTHORIZATION_MISMATCH
 
 
+def test_settlement_evidence_binds_transaction_receipt_block_and_utc_day():
+    from agentguard.chains.rpc import VerifiedSettlementEvidence
+
+    inclusion_timestamp = int(datetime.now(timezone.utc).timestamp()) - 30
+    transaction = _transaction()
+    receipt = _receipt()
+    a = FakeProvider(
+        "primary", transaction=transaction, receipt=receipt,
+        timestamp=inclusion_timestamp,
+    )
+    b = FakeProvider(
+        "secondary", transaction=transaction, receipt=receipt,
+        timestamp=inclusion_timestamp,
+    )
+    verifier = ChainStateVerifier(a, b, TEST_CONFIG)
+
+    evidence = verifier.verify_settlement_evidence(TX_HASH, _authorized_intent())
+
+    assert isinstance(evidence, VerifiedSettlementEvidence)
+    assert evidence.transaction == transaction
+    assert evidence.receipt == receipt
+    assert evidence.inclusion_block.number == receipt.block_number
+    assert evidence.inclusion_block.block_hash == receipt.block_hash
+    assert evidence.inclusion_utc_day == datetime.fromtimestamp(
+        inclusion_timestamp, timezone.utc
+    ).date().isoformat()
+    assert "transaction" in a.calls and "receipt" in a.calls and "block" in a.calls
+    assert "transaction" in b.calls and "receipt" in b.calls and "block" in b.calls
+
+
+def test_settlement_evidence_accepts_reverted_receipt_for_fee_accounting():
+    transaction = _transaction()
+    receipt = _receipt(status=0, gas_used=21000, effective_gas_price=2_000_000_000)
+    a = FakeProvider("primary", transaction=transaction, receipt=receipt)
+    b = FakeProvider("secondary", transaction=transaction, receipt=receipt)
+
+    evidence = ChainStateVerifier(a, b, TEST_CONFIG).verify_settlement_evidence(
+        TX_HASH, _authorized_intent()
+    )
+
+    assert evidence.receipt.status == 0
+    assert evidence.receipt.gas_used * evidence.receipt.effective_gas_price == 42_000_000_000_000
+
+
+def test_settlement_evidence_rejects_transaction_receipt_inclusion_mismatch():
+    transaction = _transaction()
+    receipt = _receipt(block_number=89, block_hash=HASH_B)
+    a = FakeProvider("primary", transaction=transaction, receipt=receipt)
+    b = FakeProvider("secondary", transaction=transaction, receipt=receipt)
+
+    with pytest.raises(RPCProviderError) as error:
+        ChainStateVerifier(a, b, TEST_CONFIG).verify_settlement_evidence(
+            TX_HASH, _authorized_intent()
+        )
+    assert error.value.code is RPCErrorCode.RECEIPT_MISMATCH
+
+
+def test_settlement_evidence_rejects_inclusion_block_timestamp_disagreement():
+    transaction = _transaction()
+    receipt = _receipt()
+    base_timestamp = int(datetime.now(timezone.utc).timestamp()) - 30
+    a = FakeProvider("primary", transaction=transaction, receipt=receipt, timestamp=base_timestamp)
+    b = FakeProvider("secondary", transaction=transaction, receipt=receipt, timestamp=base_timestamp + 1)
+
+    with pytest.raises(RPCProviderError) as error:
+        ChainStateVerifier(a, b, TEST_CONFIG).verify_settlement_evidence(
+            TX_HASH, _authorized_intent()
+        )
+    assert error.value.code is RPCErrorCode.BLOCK_HASH_MISMATCH
+
+
 def test_authorized_transaction_verification_rejects_unvalidated_intent_object():
     a = FakeProvider("primary", transaction=_transaction())
     b = FakeProvider("secondary", transaction=_transaction())
