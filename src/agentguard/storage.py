@@ -19,7 +19,10 @@ from agentguard.chains.rpc import (
     RPCProviderError,
 )
 from agentguard.authorization import EVMAuthorizationBinding
-from agentguard.evm_reorg_schema import initialise_evm_reorg_schema
+from agentguard.evm_reorg_schema import (
+    ensure_initial_settlement_revision,
+    initialise_evm_reorg_schema,
+)
 from agentguard.policy import (
     EXACT_ARITHMETIC_PRECISION,
     Decision,
@@ -3761,35 +3764,7 @@ class SQLitePolicyStore:
             )
             # Every newly accepted settlement must immediately receive the
             # immutable revision-zero baseline used by reconciliation.
-            connection.execute(
-                """INSERT INTO evm_settlement_revisions (
-                    revision_id, settlement_id, revision_number, previous_revision_id,
-                    chain_id, sender, nonce, tx_hash, tx_digest,
-                    reservation_utc_day, inclusion_utc_day, maximum_debit_wei,
-                    value_wei, gas_fee_wei, actual_debit_wei, receipt_status,
-                    gas_used, effective_gas_price_wei, receipt_block_number,
-                    receipt_block_hash, accepted_checkpoint_number,
-                    accepted_checkpoint_hash, primary_provider_id,
-                    secondary_provider_id, verifier_version, spec_version,
-                    evidence_json, resolution_type, incident_id, resolution_id,
-                    operator_principal, accepted_at, created_at, idempotency_key
-                )
-                SELECT
-                    'rev0:' || settlement_id, settlement_id, 0, NULL,
-                    chain_id, sender, nonce, tx_hash, tx_digest,
-                    reservation_utc_day, inclusion_utc_day, maximum_debit_wei,
-                    value_wei, gas_fee_wei, actual_debit_wei, receipt_status,
-                    gas_used, effective_gas_price_wei, receipt_block_number,
-                    receipt_block_hash, accepted_checkpoint_number,
-                    accepted_checkpoint_hash, primary_provider_id,
-                    secondary_provider_id, verifier_version, spec_version,
-                    evidence_json, 'INITIAL_SETTLEMENT', NULL, NULL,
-                    NULL, accepted_at, created_at,
-                    'settlement:' || settlement_id || ':revision:0'
-                FROM evm_settlements
-                WHERE settlement_id = ?""",
-                (settlement_id,),
-            )
+            ensure_initial_settlement_revision(connection, settlement_id)
             reservation_update = connection.execute(
                 """UPDATE daily_reservations SET reservation_status = 'SETTLED'
                 WHERE policy_id = ? AND request_id = ? AND reservation_status = 'RESERVED'""",
