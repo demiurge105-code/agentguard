@@ -945,6 +945,26 @@ class SQLitePolicyStore:
                 )"""
             )
             connection.execute(
+                """CREATE TABLE IF NOT EXISTS evm_finality_watch_state (
+                    chain_id TEXT PRIMARY KEY CHECK (chain_id = '11155111'),
+                    cursor_rowid INTEGER NOT NULL DEFAULT 0 CHECK (cursor_rowid >= 0),
+                    scan_watermark_rowid INTEGER CHECK (
+                        scan_watermark_rowid IS NULL OR scan_watermark_rowid >= cursor_rowid
+                    ),
+                    lease_owner TEXT,
+                    lease_expires_at TEXT,
+                    fencing_token INTEGER NOT NULL DEFAULT 0 CHECK (fencing_token >= 0),
+                    CHECK (
+                        (lease_owner IS NULL AND lease_expires_at IS NULL)
+                        OR (lease_owner IS NOT NULL AND lease_expires_at IS NOT NULL)
+                    )
+                )"""
+            )
+            connection.execute(
+                """INSERT OR IGNORE INTO evm_finality_watch_state (chain_id)
+                VALUES ('11155111')"""
+            )
+            connection.execute(
                 """CREATE INDEX IF NOT EXISTS idx_evm_settlements_inclusion_day
                 ON evm_settlements(chain_id, inclusion_utc_day)"""
             )
@@ -1651,31 +1671,65 @@ class SQLitePolicyStore:
         finally:
             connection.close()
 
-    def get_evm_settlements_for_watch(self, limit: int = 100, offset: int = 0) -> list[dict[str, object]]:
-        """Return a bounded batch of accepted settlements and their persisted intents."""
+    def get_evm_settlements_for_watch(
+        self,
+        limit: int = 100,
+        offset: int = 0,
+        *,
+        after_rowid: int | None = None,
+        through_rowid: int | None = None,
+    ) -> list[dict[str, object]]:
+        """Return a bounded batch, optionally within a stable append-only rowid window."""
         if type(limit) is not int or not 1 <= limit <= 1000:
             raise ValueError("limit must be an integer between 1 and 1000.")
         if type(offset) is not int or offset < 0 or offset > 10_000_000:
             raise ValueError("offset must be a non-negative bounded integer.")
+        if (after_rowid is None) != (through_rowid is None):
+            raise ValueError("after_rowid and through_rowid must be provided together.")
+        if after_rowid is not None and (
+            type(after_rowid) is not int or type(through_rowid) is not int
+            or after_rowid < 0 or through_rowid < after_rowid
+        ):
+            raise ValueError("watch rowid window is invalid.")
         connection = self._connect()
         try:
-            rows = connection.execute(
-                """SELECT authorizations.*,
-                          settlements.settlement_id,
-                          settlements.chain_id AS settlement_chain_id,
-                          settlements.tx_hash,
-                          settlements.receipt_block_number,
-                          settlements.receipt_block_hash,
-                          settlements.accepted_checkpoint_number,
-                          settlements.accepted_checkpoint_hash,
-                          settlements.evidence_json
-                FROM evm_settlements AS settlements
-                JOIN evm_authorizations AS authorizations
-                  ON authorizations.operation_id = settlements.operation_id
-                ORDER BY settlements.rowid
-                LIMIT ? OFFSET ?""",
-                (limit, offset),
-            ).fetchall()
+            if after_rowid is None:
+                rows = connection.execute(
+                    """SELECT settlements.rowid AS settlement_rowid, authorizations.*,
+                              settlements.settlement_id,
+                              settlements.chain_id AS settlement_chain_id,
+                              settlements.tx_hash,
+                              settlements.receipt_block_number,
+                              settlements.receipt_block_hash,
+                              settlements.accepted_checkpoint_number,
+                              settlements.accepted_checkpoint_hash,
+                              settlements.evidence_json
+                    FROM evm_settlements AS settlements
+                    JOIN evm_authorizations AS authorizations
+                      ON authorizations.operation_id = settlements.operation_id
+                    ORDER BY settlements.rowid
+                    LIMIT ? OFFSET ?""",
+                    (limit, offset),
+                ).fetchall()
+            else:
+                rows = connection.execute(
+                    """SELECT settlements.rowid AS settlement_rowid, authorizations.*,
+                              settlements.settlement_id,
+                              settlements.chain_id AS settlement_chain_id,
+                              settlements.tx_hash,
+                              settlements.receipt_block_number,
+                              settlements.receipt_block_hash,
+                              settlements.accepted_checkpoint_number,
+                              settlements.accepted_checkpoint_hash,
+                              settlements.evidence_json
+                    FROM evm_settlements AS settlements
+                    JOIN evm_authorizations AS authorizations
+                      ON authorizations.operation_id = settlements.operation_id
+                    WHERE settlements.rowid > ? AND settlements.rowid <= ?
+                    ORDER BY settlements.rowid
+                    LIMIT ?""",
+                    (after_rowid, through_rowid, limit),
+                ).fetchall()
             results: list[dict[str, object]] = []
             for row in rows:
                 if row["settlement_chain_id"] != "11155111":
@@ -1687,6 +1741,7 @@ class SQLitePolicyStore:
                     transaction = None
                     snapshot_error = "invalid_persisted_authorization"
                 results.append({
+                    "settlement_rowid": int(row["settlement_rowid"]),
                     "settlement_id": row["settlement_id"],
                     "operation_id": row["operation_id"],
                     "chain_id": int(row["settlement_chain_id"]),
@@ -1699,6 +1754,156 @@ class SQLitePolicyStore:
                     "snapshot_error": snapshot_error,
                 })
             return results
+        finally:
+            connection.close()
+
+    def claim_evm_finality_watch(
+        self,
+        worker_id: str,
+        *,
+        lease_seconds: int = 300,
+        now: datetime | None = None,
+    ) -> dict[str, object] | None:
+        """Claim or resume one durable append-only settlement scan."""
+        if not isinstance(worker_id, str) or not worker_id or worker_id.strip() != worker_id or len(worker_id) > 100:
+            raise ValueError("worker_id must contain 1-100 non-whitespace characters.")
+        if type(lease_seconds) is not int or not 10 <= lease_seconds <= 900:
+            raise ValueError("lease_seconds must be between 10 and 900.")
+        if now is not None and (
+            not isinstance(now, datetime) or now.tzinfo is None or now.utcoffset() is None
+        ):
+            raise ValueError("now must be a timezone-aware datetime.")
+        timestamp = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        expires_at = (timestamp + timedelta(seconds=lease_seconds)).isoformat()
+        connection = self._connect()
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            state = connection.execute(
+                "SELECT * FROM evm_finality_watch_state WHERE chain_id = '11155111'"
+            ).fetchone()
+            if state is None:
+                raise RuntimeError("EVM finality watcher state is missing.")
+            current_expiry = (
+                datetime.fromisoformat(state["lease_expires_at"])
+                if state["lease_expires_at"] is not None else None
+            )
+            if (
+                state["lease_owner"] is not None
+                and state["lease_owner"] != worker_id
+                and current_expiry is not None
+                and current_expiry > timestamp
+            ):
+                connection.rollback()
+                return None
+            fencing_token = int(state["fencing_token"])
+            if state["lease_owner"] != worker_id or current_expiry is None or current_expiry <= timestamp:
+                fencing_token += 1
+            watermark = state["scan_watermark_rowid"]
+            cursor = int(state["cursor_rowid"])
+            if watermark is None:
+                row = connection.execute(
+                    "SELECT COALESCE(MAX(rowid), 0) AS watermark FROM evm_settlements WHERE chain_id = '11155111'"
+                ).fetchone()
+                watermark = int(row["watermark"])
+                cursor = 0
+            connection.execute(
+                """UPDATE evm_finality_watch_state
+                SET cursor_rowid = ?, scan_watermark_rowid = ?,
+                    lease_owner = ?, lease_expires_at = ?, fencing_token = ?
+                WHERE chain_id = '11155111'""",
+                (cursor, watermark, worker_id, expires_at, fencing_token),
+            )
+            connection.commit()
+            return {
+                "worker_id": worker_id,
+                "fencing_token": fencing_token,
+                "cursor_rowid": cursor,
+                "scan_watermark_rowid": int(watermark),
+                "lease_expires_at": expires_at,
+            }
+        except Exception:
+            if connection.in_transaction:
+                connection.rollback()
+            raise
+        finally:
+            connection.close()
+
+    def advance_evm_finality_watch(
+        self,
+        worker_id: str,
+        fencing_token: int,
+        *,
+        last_rowid: int | None,
+        scan_complete: bool,
+        lease_seconds: int = 300,
+        now: datetime | None = None,
+    ) -> bool:
+        """Persist progress only for the current, unexpired watcher lease."""
+        if not isinstance(worker_id, str) or not worker_id or type(fencing_token) is not int or fencing_token < 1:
+            raise ValueError("watcher lease identity is invalid.")
+        if type(scan_complete) is not bool:
+            raise ValueError("scan_complete must be a boolean.")
+        if last_rowid is not None and (type(last_rowid) is not int or last_rowid < 1):
+            raise ValueError("last_rowid must be a positive integer or None.")
+        if type(lease_seconds) is not int or not 10 <= lease_seconds <= 900:
+            raise ValueError("lease_seconds must be between 10 and 900.")
+        if now is not None and (
+            not isinstance(now, datetime) or now.tzinfo is None or now.utcoffset() is None
+        ):
+            raise ValueError("now must be a timezone-aware datetime.")
+        timestamp = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        connection = self._connect()
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            state = connection.execute(
+                "SELECT * FROM evm_finality_watch_state WHERE chain_id = '11155111'"
+            ).fetchone()
+            if (
+                state is None
+                or state["lease_owner"] != worker_id
+                or int(state["fencing_token"]) != fencing_token
+                or state["lease_expires_at"] is None
+                or datetime.fromisoformat(state["lease_expires_at"]) <= timestamp
+            ):
+                connection.rollback()
+                return False
+            cursor = int(state["cursor_rowid"])
+            watermark = int(state["scan_watermark_rowid"])
+            if last_rowid is not None:
+                exists = connection.execute(
+                    """SELECT 1 FROM evm_settlements
+                    WHERE rowid = ? AND rowid > ? AND rowid <= ? AND chain_id = '11155111'""",
+                    (last_rowid, cursor, watermark),
+                ).fetchone()
+                if exists is None:
+                    raise RuntimeError("Watcher progress does not reference a settlement in the active scan.")
+                cursor = last_rowid
+            if scan_complete:
+                connection.execute(
+                    """UPDATE evm_finality_watch_state
+                    SET cursor_rowid = 0, scan_watermark_rowid = NULL,
+                        lease_owner = NULL, lease_expires_at = NULL
+                    WHERE chain_id = '11155111' AND lease_owner = ? AND fencing_token = ?""",
+                    (worker_id, fencing_token),
+                )
+            else:
+                connection.execute(
+                    """UPDATE evm_finality_watch_state
+                    SET cursor_rowid = ?, lease_expires_at = ?
+                    WHERE chain_id = '11155111' AND lease_owner = ? AND fencing_token = ?""",
+                    (
+                        cursor,
+                        (timestamp + timedelta(seconds=lease_seconds)).isoformat(),
+                        worker_id,
+                        fencing_token,
+                    ),
+                )
+            connection.commit()
+            return True
+        except Exception:
+            if connection.in_transaction:
+                connection.rollback()
+            raise
         finally:
             connection.close()
 
