@@ -132,7 +132,7 @@ def test_v1_settlements_are_backfilled_as_immutable_revision_zero(tmp_path):
             "SELECT version FROM evm_settlement_schema_versions "
             "WHERE component = 'evm_reorg_reconciliation'"
         ).fetchone()
-        assert version == (1,)
+        assert version == (2,)
 
         rows = connection.execute(
             """SELECT revision_number, previous_revision_id, tx_hash, tx_digest,
@@ -322,7 +322,7 @@ def test_unsupported_reorg_schema_version_fails_closed(tmp_path):
     connection = sqlite3.connect(path)
     try:
         connection.execute(
-            "UPDATE evm_settlement_schema_versions SET version = 2 "
+            "UPDATE evm_settlement_schema_versions SET version = 3 "
             "WHERE component = 'evm_reorg_reconciliation'"
         )
         connection.commit()
