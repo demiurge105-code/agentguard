@@ -19,6 +19,7 @@ from agentguard.chains.rpc import (
 from agentguard.chains.transactions import EVMTransaction
 from agentguard.policy import Policy
 from agentguard.storage import SQLitePolicyStore
+from agentguard.chains.watcher import EVMFinalityWatcher
 
 
 SENDER = "0x" + "11" * 20
@@ -358,3 +359,86 @@ def test_canonical_block_disagreement_pauses_chain_and_blocks_new_authorizations
     )
     assert denied is not None and denied["allowed"] is False
     assert denied["reason_code"] == "chain_paused"
+
+
+
+def test_finality_watcher_detects_changed_inclusion_and_pauses_chain(tmp_path):
+    store, policy_id = make_store(tmp_path / "watcher-reorg.db")
+    operation = submit_and_claim(store, policy_id, key="watcher-reorg")
+    store.settle_evm_authorization(
+        operation["operation_id"], TX_HASH, make_verifier()
+    )
+
+    watcher = EVMFinalityWatcher(
+        store, make_verifier(mismatch_block=True), batch_size=10
+    )
+    result = watcher.run_once()
+
+    assert result.checked_count == 1
+    assert len(result.incident_ids) == 1
+    assert result.has_more is False
+    connection = store._connect()
+    try:
+        pause = connection.execute(
+            "SELECT incident_id FROM evm_chain_pauses WHERE chain_id = '11155111'"
+        ).fetchone()
+        incident_count = connection.execute(
+            "SELECT COUNT(*) FROM evm_chain_incidents"
+        ).fetchone()[0]
+    finally:
+        connection.close()
+    assert pause["incident_id"] == result.incident_ids[0]
+    assert incident_count == 1
+
+
+def test_finality_watcher_repeated_observation_is_idempotent(tmp_path):
+    store, policy_id = make_store(tmp_path / "watcher-idempotent.db")
+    operation = submit_and_claim(store, policy_id, key="watcher-idempotent")
+    store.settle_evm_authorization(
+        operation["operation_id"], TX_HASH, make_verifier()
+    )
+    watcher = EVMFinalityWatcher(
+        store, make_verifier(mismatch_block=True), batch_size=10
+    )
+
+    first = watcher.run_once()
+    second = watcher.run_once()
+
+    assert first.incident_ids == second.incident_ids
+    connection = store._connect()
+    try:
+        incident_count = connection.execute(
+            "SELECT COUNT(*) FROM evm_chain_incidents"
+        ).fetchone()[0]
+        event_count = connection.execute(
+            """SELECT COUNT(*) FROM gateway_operation_events
+            WHERE operation_id = ? AND event_type = 'EVM_FINALITY_INCIDENT'""",
+            (operation["operation_id"],),
+        ).fetchone()[0]
+    finally:
+        connection.close()
+    assert incident_count == 1
+    assert event_count == 1
+
+
+def test_finality_watcher_keeps_chain_unpaused_when_reverification_succeeds(tmp_path):
+    store, policy_id = make_store(tmp_path / "watcher-healthy.db")
+    operation = submit_and_claim(store, policy_id, key="watcher-healthy")
+    store.settle_evm_authorization(
+        operation["operation_id"], TX_HASH, make_verifier()
+    )
+
+    result = EVMFinalityWatcher(
+        store, make_verifier(), batch_size=10
+    ).run_once()
+
+    assert result.checked_count == 1
+    assert result.incident_ids == ()
+    connection = store._connect()
+    try:
+        pause_count = connection.execute(
+            "SELECT COUNT(*) FROM evm_chain_pauses"
+        ).fetchone()[0]
+    finally:
+        connection.close()
+    assert pause_count == 0
