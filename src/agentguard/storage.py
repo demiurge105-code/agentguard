@@ -1789,6 +1789,108 @@ class SQLitePolicyStore:
         finally:
             connection.close()
 
+    def record_evm_finality_reconciliation_check(
+        self,
+        *,
+        reconciliation_id: str,
+        settlement_id: str,
+        expected_pause_incident_id: str,
+        expected_snapshot_digest: str,
+        evidence: dict[str, str],
+        actor_id: str = "owner-api",
+        now: datetime | None = None,
+    ) -> dict[str, object]:
+        """Append one successful dual-provider recheck, bound to the active pause and snapshot."""
+        for name, value in (
+            ("reconciliation_id", reconciliation_id),
+            ("settlement_id", settlement_id),
+            ("expected_pause_incident_id", expected_pause_incident_id),
+        ):
+            if not isinstance(value, str) or not value:
+                raise ValueError(f"{name} must be a non-empty string.")
+        if not re.fullmatch(r"[0-9a-f]{64}", expected_snapshot_digest):
+            raise ValueError("expected_snapshot_digest must be a lowercase SHA-256 digest.")
+        if actor_id != "owner-api":
+            raise ValueError("actor_id must be the authenticated owner principal.")
+        if not isinstance(evidence, dict) or not all(
+            isinstance(key, str) and isinstance(value, str)
+            for key, value in evidence.items()
+        ):
+            raise ValueError("reconciliation evidence must be a string-to-string mapping.")
+        if len(evidence) > 10 or any(
+            len(key) > 64 or len(value) > 512 for key, value in evidence.items()
+        ):
+            raise ValueError("reconciliation evidence exceeds its bounded schema.")
+        if now is not None and (
+            not isinstance(now, datetime) or now.tzinfo is None or now.utcoffset() is None
+        ):
+            raise ValueError("now must be a timezone-aware datetime.")
+        timestamp = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat()
+        incident_id = str(uuid.uuid5(
+            uuid.NAMESPACE_URL,
+            f"agentguard:manual-finality:{reconciliation_id}:{settlement_id}",
+        ))
+        stored_evidence = {
+            **evidence,
+            "actor_id": actor_id,
+            "pause_incident_id": expected_pause_incident_id,
+            "reconciliation_id": reconciliation_id,
+            "snapshot_digest": expected_snapshot_digest,
+        }
+        evidence_json = json.dumps(
+            stored_evidence, ensure_ascii=True, separators=(",", ":"), sort_keys=True
+        )
+        connection = self._connect()
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            pause = connection.execute(
+                "SELECT incident_id FROM evm_chain_pauses WHERE chain_id = '11155111'"
+            ).fetchone()
+            if pause is None or pause["incident_id"] != expected_pause_incident_id:
+                raise RuntimeError("The active Sepolia pause changed during reconciliation.")
+            _, current_digest = self._evm_finality_snapshot_digest(connection)
+            if current_digest != expected_snapshot_digest:
+                raise RuntimeError("The persisted settlement snapshot changed during reconciliation.")
+            settlement = connection.execute(
+                """SELECT operation_id FROM evm_settlements
+                WHERE settlement_id = ? AND chain_id = '11155111'""",
+                (settlement_id,),
+            ).fetchone()
+            if settlement is None:
+                raise ValueError("Accepted EVM settlement was not found.")
+            inserted = connection.execute(
+                """INSERT OR IGNORE INTO evm_chain_incidents (
+                    incident_id, chain_id, settlement_id, incident_type,
+                    evidence_json, detected_at, created_at
+                ) VALUES (?, '11155111', ?, 'MANUAL_RECONCILIATION_SETTLEMENT_VERIFIED', ?, ?, ?)""",
+                (incident_id, settlement_id, evidence_json, timestamp, timestamp),
+            ).rowcount == 1
+            if inserted:
+                operation = connection.execute(
+                    "SELECT status FROM gateway_operations WHERE operation_id = ?",
+                    (settlement["operation_id"],),
+                ).fetchone()
+                if operation is not None:
+                    self._insert_gateway_event(
+                        connection,
+                        settlement["operation_id"],
+                        operation["status"],
+                        operation["status"],
+                        "EVM_FINALITY_MANUAL_RECHECK_PASSED",
+                        "owner",
+                        actor_id,
+                        "Owner completed a dual-provider finality recheck.",
+                        timestamp,
+                    )
+            connection.commit()
+            return {"incident_id": incident_id, "created": inserted}
+        except Exception:
+            if connection.in_transaction:
+                connection.rollback()
+            raise
+        finally:
+            connection.close()
+
     def complete_evm_finality_reconciliation(
         self,
         *,
