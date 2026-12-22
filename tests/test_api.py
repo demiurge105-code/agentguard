@@ -1754,3 +1754,24 @@ async def test_evm_finality_inspection_is_owner_only_and_returns_bounded_inciden
     assert body["settlement_count"] == 0
     assert body["incidents"][0]["evidence"]["error_code"] == "TEST"
     assert invalid.status_code == 422
+
+
+@pytest.mark.anyio
+async def test_evm_finality_reconciliation_requires_owner_auth_and_dual_provider_config(
+    app, admin_token
+):
+    payload = {
+        "incident_id": "active-incident",
+        "reason": "Reviewed provider observations and accepted settlement history.",
+    }
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        denied = await client.post("/gateway/evm/finality/reconcile", json=payload)
+        unavailable = await client.post(
+            "/gateway/evm/finality/reconcile",
+            json=payload,
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+    assert denied.status_code == 401
+    assert unavailable.status_code == 503
+    assert "not configured" in unavailable.json()["detail"]
