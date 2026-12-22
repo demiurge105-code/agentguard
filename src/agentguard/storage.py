@@ -2149,6 +2149,8 @@ class SQLitePolicyStore:
                 (settlement["settlement_id"],),
             ).fetchall()
             revision_by_id = {row["revision_id"]: row for row in revisions}
+            reinclusion_revision_ids: set[str] = set()
+            reversed_revision_ids: set[str] = set()
             for entry in accounting_entries:
                 current_revision = revision_by_id.get(entry["revision_id"])
                 if (
@@ -2161,6 +2163,9 @@ class SQLitePolicyStore:
                         "EVM accounting entry is not bound to its settlement, revision, policy, and incident."
                     )
                 if entry["entry_kind"] == "REINCLUSION_DEBIT":
+                    if entry["revision_id"] in reinclusion_revision_ids:
+                        raise RuntimeError("Duplicate EVM re-inclusion debit exists for one evidence revision.")
+                    reinclusion_revision_ids.add(entry["revision_id"])
                     if not (
                         entry["direction"] == "DEBIT"
                         and entry["reverses_revision_id"] is None
@@ -2175,6 +2180,9 @@ class SQLitePolicyStore:
                     ):
                         raise RuntimeError("EVM re-inclusion accounting entry does not match its evidence revision.")
                 elif entry["entry_kind"] == "SETTLEMENT_REVERSAL":
+                    if entry["reverses_revision_id"] in reversed_revision_ids:
+                        raise RuntimeError("Duplicate EVM settlement reversal exists for one evidence revision.")
+                    reversed_revision_ids.add(entry["reverses_revision_id"])
                     previous_revision = revision_by_id.get(entry["reverses_revision_id"])
                     if not (
                         entry["direction"] == "CREDIT"
