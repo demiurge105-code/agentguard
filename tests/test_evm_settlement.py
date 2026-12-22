@@ -790,6 +790,16 @@ def test_reconciliation_snapshot_fails_closed_when_required_link_is_missing(
             "UPDATE policies SET created_at = '2099-01-01T00:00:00+00:00' WHERE policy_id = ?",
             lambda policy_id, operation: (policy_id,),
         ),
+        (
+            "evm_authorizations",
+            "UPDATE evm_authorizations SET expires_at = '2099-01-01T00:00:00+00:00' WHERE operation_id = ?",
+            lambda policy_id, operation: (operation["operation_id"],),
+        ),
+        (
+            "gateway_operations",
+            "UPDATE gateway_operations SET result = 'changed' WHERE operation_id = ?",
+            lambda policy_id, operation: (operation["operation_id"],),
+        ),
     ],
 )
 def test_reconciliation_snapshot_digest_binds_linked_mutable_records(
