@@ -1,0 +1,238 @@
+# EVM post-finality reorganization recovery design
+
+**Status:** Proposed design; not implemented.  
+**Scope:** Sepolia, chain ID `11155111`, current native-ETH Type 2 transaction model.  
+**Related:** Issue #118; settlement/finality control plane in PRs #114 and #115.
+
+This document defines the recovery contract required before AgentGuard adds a Signer or Broadcaster. It does not authorize signing, broadcasting, mainnet use, or automatic transaction replacement.
+
+## 1. Problem and current boundary
+
+The current `evm_settlements` row is immutable and stores the first accepted finalized evidence: transaction hash, receipt outcome, actual debit, inclusion block, and accepted finalized checkpoint. The watcher rechecks those exact inclusion and checkpoint hashes. A mismatch correctly creates an incident and a durable chain pause.
+
+The current owner reconciliation path re-verifies every settlement against those original hashes. It can clear a transient provider incident when the original evidence is still canonical. It cannot accept a new canonical inclusion after a genuine reorganization. It also hashes settlement rows and authorization snapshots, but does not independently bind the related `daily_reservations`, `evm_nonce_occupancies`, or future accounting-correction state into the reconciliation snapshot.
+
+**Do not weaken the existing verifier to make reorgs pass.** A changed hash must not be treated as a successful recheck. Recovery needs a separate, evidence-classifying workflow and append-only records.
+
+## 2. Security invariants
+
+1. The chain remains paused from incident detection until one supported resolution is committed atomically.
+2. Provider outage, stale data, malformed responses, disagreement, missing receipts, or an unidentifiable nonce consumer are **unknown**, never proof that a transaction did not execute.
+3. No operator assertion, free-form reason, or manually entered transaction hash is sufficient chain evidence.
+4. Original settlement, incident, and audit evidence is never updated or deleted.
+5. Accounting corrections use exact integer wei. No float arithmetic; no implicit rounding.
+6. A nonce occupancy is never released merely because its transaction disappeared from one provider or one block.
+7. A resolution cannot be committed against a stale snapshot, a changed active pause, or a newer incident.
+8. Every state transition, accounting entry, and audit event commits in one SQLite write transaction. Any failure rolls the whole transition back.
+9. The watcher must monitor the latest accepted canonical evidence after a successful re-inclusion resolution, not permanently compare only with the original settlement row.
+10. Two RPC providers are corroborating observers, not a cryptographic proof of consensus. Provider independence is an operational trust assumption.
+
+## 3. Evidence classification
+
+The workflow must separate **operational verification failure** from **positive evidence of canonicality change**.
+
+### 3.1 Transient or inconclusive observation
+
+Examples:
+- timeout, rate limit, unavailable endpoint;
+- stale finalized checkpoint;
+- malformed or incomplete RPC response;
+- providers disagree on chain ID, checkpoint, transaction, receipt, or block hash;
+- transaction/receipt cannot be found;
+- provider data cannot identify the transaction that consumed a nonce.
+
+Outcome: `UNRESOLVED`. Keep the pause, preserve all accounting and occupancy state, append the observation, and retry only through a new bounded reconciliation attempt. Never reverse a settlement based on absence or disagreement.
+
+### 3.2 Positive canonicality-change evidence
+
+A candidate reorg may be classified only when both configured providers:
+- report Sepolia and a fresh finalized checkpoint;
+- agree on the canonical block hash at every block used as resolution evidence;
+- return matching transaction and receipt data;
+- show the accepted inclusion or checkpoint hash is no longer canonical, where applicable;
+- show the candidate inclusion is at or below the agreed finalized checkpoint.
+
+A mismatch between providers is not a reorg classification; it remains unresolved.
+
+The verifier must preserve sanitized per-provider observations, provider IDs, checkpoint heights/hashes, transaction/receipt identity, and the observation time. The system must not claim that two providers prove consensus.
+
+## 4. Supported resolution outcomes
+
+The operator selects an outcome only after the verifier has produced the corresponding evidence. The operator's reason is audit metadata, not evidence.
+
+| Outcome | Required evidence | Accounting effect | Nonce/reservation effect |
+|---|---|---|---|
+| `ORIGINAL_STILL_CANONICAL` | Original inclusion remains canonical and the transaction/receipt still match. If only the old checkpoint changed, the inclusion must be re-finalized under a fresh agreed checkpoint. | No debit correction. Append a fresh canonical-evidence revision. | Keep occupancy `CONSUMED`; reservation remains historically `SETTLED`. |
+| `SAME_TX_REINCLUDED` | Same transaction hash is found in a different canonical inclusion; transaction body still matches the persisted authorization; new receipt and inclusion are finalized by both providers. | Reverse the old debit on the old inclusion day and book the newly verified debit on the new inclusion day. | Keep occupancy `CONSUMED`; do not create a second reservation or release the nonce. |
+| `NONCE_CONSUMED_EXTERNALLY` | A different transaction is proven canonical and finalized with the same chain, sender, and nonce; the original transaction is not canonical in the current finalized view. The competing transaction's native-ETH debit must be measurable under the supported scope. | Reverse the original settlement debit; book the competing transaction's native-ETH debit as an **unapproved external debit** against the same wallet policy. | Mark the original authorization's occupancy as terminally `EXTERNALLY_CONSUMED` (new explicit state); never reuse or release that nonce. Keep the original reservation row as history. |
+| `UNRESOLVED` | Any evidence is missing, contradictory, stale, unsupported, or cannot be independently corroborated. | No correction. | No release, no reactivation, no unpause. |
+
+### 4.1 Original evidence still canonical
+
+This is the current transient-incident recovery case. A fresh finalized checkpoint may differ from the originally accepted checkpoint while the original inclusion remains canonical. In that case, record a new evidence revision that binds the unchanged inclusion to the new finalized checkpoint. Do not rewrite the original settlement.
+
+### 4.2 Same transaction re-included
+
+Ethereum transaction hash is derived from the signed transaction, so a genuine re-inclusion of the same transaction must retain the same hash and transaction fields. Receipt outcome and gas used can nevertheless differ because execution occurs against a different state. Therefore, recompute the actual debit from the new finalized receipt:
+
+- successful receipt: `value_wei + gas_used * effective_gas_price_wei`;
+- reverted receipt: `gas_used * effective_gas_price_wei`.
+
+Revalidate gas limit, fee cap, maximum gas cost, and maximum debit against the original authorization. If any bound fails or the transaction fields differ, remain paused. Do not treat the old receipt as authoritative for the new inclusion.
+
+### 4.3 Different transaction consumes the nonce
+
+A competing transaction is not an AgentGuard-authorized transaction. It must not be represented as a successful settlement of the original authorization.
+
+The evidence must identify the exact competing transaction, not merely show that the account nonce increased. Standard `eth_getTransactionCount` can show that a nonce is below the account's current nonce, but it does **not** identify which transaction consumed it. The verifier therefore needs a bounded canonical lookup capability that returns the exact transaction and block. The lookup may use provider indexing or bounded block scanning, but the result must then be independently checked using canonical block, transaction, and receipt reads. If the providers cannot independently identify the same transaction, outcome stays `UNRESOLVED`.
+
+For this release's native-ETH accounting scope, the competing transaction must be measurable as a supported native-ETH transaction. If it invokes unsupported contract/token behavior, has an unsupported transaction type, or has fee components the verifier cannot account for, do not resume under this resolution. A later broader asset-accounting design is required.
+
+The competing transaction's native-ETH debit is classified as unapproved external spend. The current data model does not yet define a canonical wallet-to-policy ownership relation, so implementation must not guess which policy owns the sender. Before this outcome can unpause the chain, either introduce a wallet-level budget ledger or prove and enforce an unambiguous policy attribution rule. If the same sender is used by multiple policies and the system cannot account for all of them conservatively, remain `UNRESOLVED`. This is conservative: otherwise a wallet transaction that bypassed AgentGuard could free policy budget and permit further spend. It is not re-labelled as agent-approved activity.
+
+### 4.4 No evidence of re-inclusion or nonce consumption
+
+Absence from a provider, a lower pending nonce, a timeout, or an operator statement that a transaction was dropped is not proof that it can never be mined. Keep the pause and the nonce locked. There is intentionally no `DROPPED_AND_RELEASED` resolution in this design.
+
+## 5. Append-only evidence and accounting model
+
+The original `evm_settlements` table remains the immutable first accepted settlement. Do not update its block, receipt, amount, or checkpoint columns.
+
+Implementation should add two append-only concepts. A separate open design decision is how unapproved external debits map to wallet-level budgets; do not ship the competing-nonce outcome until this is resolved:
+
+### 5.1 Canonical evidence revisions
+
+An `evm_settlement_revisions` (name provisional) record is appended whenever an operator resolution establishes a new canonical anchor. It should contain:
+- revision ID and monotonically increasing revision number per settlement;
+- settlement ID, chain ID, transaction hash and transaction digest;
+- canonical inclusion number/hash and finalized checkpoint number/hash;
+- receipt status, gas used, effective gas price, value, gas fee, actual debit, and inclusion UTC day;
+- provider IDs, verifier version, evidence digest, resolution/incident IDs, operator principal, and timestamp;
+- a unique idempotency key.
+
+Revision 0 is the original immutable `evm_settlements` evidence. Later revisions never overwrite it. The watcher reads the latest accepted revision as the current canonical anchor. A later reorg creates a new incident against that latest anchor. This is required to avoid repeatedly flagging the original block after a valid re-inclusion.
+
+For `NONCE_CONSUMED_EXTERNALLY`, append a terminal nonce-consumption evidence record that identifies the competing transaction and is itself watched for later canonicality changes. If that competing transaction is later reorganized, pause again; do not silently reactivate the old authorization.
+
+### 5.2 Append-only accounting entries
+
+Add an `evm_accounting_entries` (name provisional) ledger. Suggested fields:
+- entry ID, policy ID, sender, settlement ID (nullable only for non-settlement evidence), incident ID, resolution ID;
+- entry kind: `SETTLEMENT_REVERSAL`, `REINCLUSION_DEBIT`, or `EXTERNAL_NONCE_DEBIT`;
+- direction: `DEBIT` or `CREDIT`;
+- canonical non-negative decimal-string `amount_wei`, budget UTC day, source transaction hash and block reference;
+- evidence digest, idempotency key, timestamp.
+
+Use unique idempotency keys and append-only update/delete triggers. Validate canonical decimal strings and the applicable uint256 bounds before storage. Perform arithmetic with Python integers; reject malformed values and overflow at the defined transaction-field boundary. Never use SQLite floating-point arithmetic for wei.
+
+For a re-inclusion:
+1. append a `CREDIT` reversing the debit from the immediately preceding accepted canonical evidence revision on that revision's inclusion day;
+2. append a `DEBIT` for the newly verified debit on the new inclusion day.
+
+For repeated reorgs, always reverse only the latest accepted revision's debit. Never credit the immutable base settlement more than once. The revision sequence and ledger entries must make this mechanically enforceable.
+
+For a competing nonce:
+1. append a `CREDIT` reversing the debit from the immediately preceding accepted canonical evidence revision on that revision's inclusion day;
+2. append an `EXTERNAL_NONCE_DEBIT` for the measured competing native-ETH debit on its canonical inclusion day.
+
+Both entries in a correction pair, the evidence revision, occupancy transition, resolution incident, audit event, and pause removal must commit atomically. If any write or audit append fails, none of them may commit.
+
+Daily EVM budget usage must be derived from immutable base settlements plus the signed effect of accounting entries, grouped by the correct wallet/policy budget and UTC day. A credit cannot exceed the unreversed debit it references. Replaying the same resolution must not double-credit or double-debit. The original `daily_reservations` row remains historical; do not mutate it to pretend the first settlement never happened. For an external nonce transaction, measure native-ETH debit as `value_wei + gas_used * effective_gas_price_wei` when the receipt succeeds, or gas fee only when it reverts. If the transaction's native-ETH debit cannot be calculated exactly, do not resolve it.
+
+## 6. Reconciliation snapshot and concurrency
+
+The current settlement-only digest is insufficient for this workflow. A new reconciliation snapshot must bind all local state that can affect the decision:
+
+- every settlement and its authorization snapshot;
+- every canonical evidence revision and external nonce-consumption anchor;
+- each linked `daily_reservations` row, including amount, UTC day, and status;
+- each linked `evm_nonce_occupancies` row, including chain, sender, nonce, and status;
+- all accounting entries for the affected policies/senders;
+- active pause identity and incident watermark;
+- policy identity/version/hash snapshots needed to interpret the accounting.
+
+Use canonical serialization, stable ordering, and SHA-256. The snapshot must be complete or reconciliation must refuse to proceed; no truncated snapshot may be used to resume a chain.
+
+Network reads occur outside the SQLite write transaction. At commit, use `BEGIN IMMEDIATE` and revalidate:
+- the active pause still matches;
+- the complete snapshot digest and incident watermark are unchanged;
+- the reconciliation session/fencing token is still current;
+- the expected latest evidence revision is unchanged;
+- linked reservation and nonce rows still satisfy their invariants;
+- no new watcher incident or settlement was committed.
+
+Only then append revisions/accounting/audit evidence, apply the explicit terminal occupancy transition if applicable, append the resolution record, and remove the pause. Concurrent watcher or settlement activity must either commit before this check and invalidate the snapshot, or observe the pause and fail closed.
+
+A bounded reconciliation session should prevent two operators from independently resolving the same pause at once. Lease expiry may allow a new session, but a monotonically increasing fencing token must make the old session unable to commit.
+
+## 7. Required local invariants
+
+Before any resolution is accepted, validate at least:
+
+- exactly one authorization, reservation, nonce occupancy, and base settlement for each accepted settlement;
+- settlement chain/sender/nonce/tx digest match the persisted authorization snapshot;
+- reservation amount equals the authorization's maximum debit and its status is consistent with the base settlement;
+- nonce occupancy chain/sender/nonce match the authorization and status is valid for its lifecycle;
+- no duplicate active `(chain_id, sender, nonce)` occupancy exists;
+- all accounting entries reference an existing settlement or an explicitly supported external nonce-consumption record;
+- credits are linked to prior debits and never make the effective debit negative;
+- latest evidence revision is unique, sequential, and agrees with its referenced resolution;
+- all amounts are canonical integer wei strings; no NaN, Infinity, signs in unsigned amount fields, leading zeros, or floating-point conversions.
+
+Any missing row, orphan, impossible status combination, digest mismatch, malformed evidence, or duplicate active nonce is a hard failure. Do not repair corrupted rows as a side effect of reconciliation.
+
+## 8. Audit and operator boundary
+
+The authenticated control-plane principal must come from the authentication boundary, never the request body. Record the selected outcome, incident, evidence digest, snapshot digest, resolution ID, actor, reason, and exact accounting entries.
+
+Current `owner-api` is a shared bearer-token principal; it cannot distinguish multiple humans or provide role separation. This limitation is acceptable only as a documented MVP boundary, not as strong production operator accountability. Before real funds or a production Signer, require stronger operator identity, scoped authorization, secret rotation, and preferably dual control for accounting corrections or chain unpause.
+
+The operator cannot supply arbitrary replacement amounts, block hashes, transaction hashes, provider observations, or actor IDs. Those are verifier-derived values. The operator may choose among outcomes already proven by the verifier and provide a bounded reason.
+
+## 9. Negative and concurrency test plan
+
+The implementation must add tests for:
+
+### Evidence classification
+- one provider reports a changed block while the other reports the original block;
+- both providers are stale, unavailable, malformed, or disagree on receipt/transaction;
+- transaction is absent but finalized account nonce has not advanced;
+- account nonce has advanced but the exact competing transaction cannot be found;
+- provider index returns a candidate that fails canonical block/receipt verification;
+- same transaction hash is re-included but transaction fields differ from the persisted authorization;
+- same transaction is re-included with changed receipt status or gas usage;
+- competing transaction has the same sender but a different nonce, or same nonce but different sender;
+- competing transaction uses unsupported type/data/asset behavior;
+- candidate inclusion is above the agreed finalized checkpoint.
+
+### Accounting
+- original inclusion day differs from re-inclusion day;
+- receipt status changes from success to revert or vice versa;
+- gas used/effective gas price changes within and beyond authorization caps;
+- reversal plus replacement debit is exact and idempotent;
+- external native-ETH debit is counted as unapproved spend;
+- credits cannot exceed the referenced original debit;
+- malformed, negative, leading-zero, over-bound, or non-integer wei values are rejected;
+- daily usage across UTC rollover has no double count or unaccounted gap.
+
+### State, audit, and concurrency
+- stale snapshot, changed reservation, changed nonce occupancy, new incident, or new evidence revision blocks commit;
+- watcher and reconciliation race in both commit orders;
+- settlement that began RPC verification before pause cannot commit after the pause is active;
+- two reconciliation sessions race; stale fencing token cannot commit;
+- failure while appending either accounting entry, revision, audit event, or resolution rolls back every state change and preserves the pause;
+- repeated identical resolution is idempotent;
+- external nonce-consumption anchor later reorgs and re-pauses the chain;
+- no failure path releases a nonce, reservation, or pause.
+
+## 10. Implementation order
+
+1. **Keep current behavior unchanged.** Existing reconciliation remains limited to rechecking original evidence.
+2. Add schema/version design for canonical evidence revisions and append-only accounting entries.
+3. Expand the reconciliation snapshot to cover linked reservations, nonce occupancy, policies, and accounting history.
+4. Add a verifier result model that distinguishes canonical original evidence, same-tx re-inclusion, proven competing nonce, and unresolved evidence. Keep provider lookup bounded and independently corroborated.
+5. Implement `ORIGINAL_STILL_CANONICAL` and `SAME_TX_REINCLUDED` first, with full accounting and watcher revision support.
+6. Implement `NONCE_CONSUMED_EXTERNALLY` only after exact competing-transaction discovery, supported external-debit accounting, and monitoring of the external canonical anchor are proven.
+7. Keep `UNRESOLVED` as a permanent fail-closed outcome until fresh evidence supports a later explicit attempt.
+
+Do not start Signer/Broadcaster implementation until this design is reviewed, the unresolved provider-lookup and operator-identity decisions are accepted, and the required tests pass.
