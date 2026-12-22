@@ -413,6 +413,8 @@ def _build_evm_finality_verifier_from_env() -> ChainStateVerifier | None:
         return None
     if not primary_url or not secondary_url:
         raise ValueError("Both Sepolia RPC provider URLs must be configured together.")
+    if hmac.compare_digest(primary_url, secondary_url):
+        raise ValueError("Sepolia RPC providers must use distinct endpoint URLs.")
     request_timeout = _optional_positive_float_env(
         "AGENTGUARD_SEPOLIA_RPC_REQUEST_TIMEOUT_SECONDS", 5.0, 0.1, 30.0
     )
