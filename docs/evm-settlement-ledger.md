@@ -1,7 +1,9 @@
-# EVM Settlement Ledger — schema boundary
+# EVM Settlement and Reorganization Evidence Schema
 
-This document describes the first persistence layer for the Sepolia EVM settlement work.
-It does **not** mean that settlement is enabled.
+This document describes the persistence boundary for the current Sepolia EVM
+settlement implementation and the append-only schema foundation for future
+post-finality reorganization recovery. The new revision/accounting tables do
+**not** implement a recovery workflow.
 
 ## Separation from legacy accounting
 
@@ -9,31 +11,59 @@ The EVM ledger uses dedicated SQLite tables. It does not reinterpret or rewrite
 `daily_reservations`, which remains shared with the legacy Decimal simulation.
 
 All wei, nonce, gas, and block-number quantities are represented as canonical
-base-10 strings in SQLite `TEXT` columns. This avoids SQLite's signed 64-bit
-integer limit and prevents accidental floating-point arithmetic at the storage
-boundary.
+base-10 strings in SQLite `TEXT` columns. The reorganization schema additionally
+enforces the uint256 upper bound. This avoids SQLite's signed 64-bit integer
+limit and prevents accidental floating-point arithmetic at the storage boundary.
 
-## Version 1 tables
+## Existing settlement schema
 
-- `evm_settlement_schema_versions`: explicit component schema version.
+The `evm_settlement` component version 1 contains:
+
 - `evm_settlements`: one immutable accepted settlement per authorization, with
   reservation/inclusion UTC days, maximum and actual debit evidence, receipt,
   finalized checkpoint, provider identities, verifier/spec versions, and the
   normalized evidence snapshot.
 - `evm_chain_incidents`: append-only evidence for chain-level incidents.
 - `evm_chain_pauses`: durable chain pause state linked to an incident.
+- `evm_finality_watch_state`: durable watcher cursor, lease, and fencing state.
 
 Settlement and incident evidence reject UPDATE and DELETE operations at the
-database level. A pause is a separate mutable control record; this change only
-creates the persistence boundary and does not implement automatic resume.
+database level. A pause is a separate mutable control record.
 
-## Not implemented by this schema change
+## Reorganization schema component version 1
 
-No API accepts settlement requests yet. No RPC call is made by storage. No
-reservation is released, no nonce is consumed, no spend is charged, and no
-settlement row is inserted. The atomic transition must be implemented separately
-after the storage preconditions and evidence-verification boundary are reviewed.
+The separately versioned `evm_reorg_reconciliation` component adds:
 
-Two RPC providers remain corroborating sources, not cryptographic proof or
-Ethereum consensus. Post-finality reorganization monitoring and authenticated
-operator reconciliation remain in follow-up Issue #111.
+- `evm_settlement_revisions`: immutable canonical-evidence revisions. Migration
+  backfills revision 0 from each existing `evm_settlements` row without modifying
+  the original settlement. Later revisions must extend the immediately preceding
+  revision for the same settlement and preserve its transaction hash, digest,
+  sender, and nonce.
+- `evm_accounting_entries`: append-only exact-wei correction entries. The
+  initial schema supports `SETTLEMENT_REVERSAL` credits that reference the
+  preceding evidence revision and `REINCLUSION_DEBIT` debits that exactly match
+  a newly accepted same-transaction re-inclusion revision.
+
+The database enforces canonical unsigned uint256 strings, revision sequencing,
+unique idempotency keys, revision/settlement relationships, exact reversal
+references, and UPDATE/DELETE rejection. Revision 0 is a baseline of the
+immutable original settlement, not an accounting correction entry.
+
+## Explicitly not implemented
+
+This migration only installs schema and backfills revision 0. It does not:
+
+- verify a re-included transaction or classify reorganization outcomes;
+- insert later evidence revisions or accounting entries at runtime;
+- calculate daily budget usage from correction entries;
+- reconcile wallet-to-policy attribution for externally consumed nonces;
+- mutate reservations or nonce occupancy;
+- change watcher behavior, create a reconciliation session, or unpause a chain.
+
+Until those later stages are implemented and reviewed, the existing finality
+watcher and reconciliation behavior remains unchanged and fail-closed. A genuine
+post-finality reorganization must not trigger an automatic debit reversal,
+reservation release/recreation, nonce release, or chain unpause.
+
+Two RPC providers remain corroborating sources, not cryptographic proof of
+Ethereum consensus. This schema does not change that trust boundary.
