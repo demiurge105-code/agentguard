@@ -119,6 +119,17 @@ def ensure_initial_settlement_revision(
         if len(baseline) != 1 or existing[0]["revision_number"] != 0:
             raise RuntimeError("EVM settlement has revisions without a unique revision-zero baseline.")
         revision = baseline[0]
+        if (
+            revision["revision_id"] != f"rev0:{settlement_id}"
+            or revision["revision_number"] != 0
+            or revision["previous_revision_id"] is not None
+            or revision["resolution_type"] != "INITIAL_SETTLEMENT"
+            or revision["incident_id"] is not None
+            or revision["resolution_id"] is not None
+            or revision["operator_principal"] is not None
+            or revision["idempotency_key"] != f"settlement:{settlement_id}:revision:0"
+        ):
+            raise RuntimeError("EVM settlement revision zero metadata is invalid.")
         mirrored_fields = (
             "chain_id", "sender", "nonce", "tx_hash", "tx_digest",
             "reservation_utc_day", "inclusion_utc_day", "maximum_debit_wei",
