@@ -504,6 +504,11 @@ class ChainStateVerifier:
         self._providers = (provider_a, provider_b)
         self._config = config
 
+    @property
+    def overall_timeout_seconds(self) -> float:
+        """Maximum wall-clock budget for one settlement verification."""
+        return float(self._config.overall_timeout_seconds)
+
     def _timeout(self, deadline: float) -> float:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
