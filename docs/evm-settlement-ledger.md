@@ -30,15 +30,18 @@ The `evm_settlement` component version 1 contains:
 Settlement and incident evidence reject UPDATE and DELETE operations at the
 database level. A pause is a separate mutable control record.
 
-## Reorganization schema component version 1
+## Reorganization schema component version 2
 
 The separately versioned `evm_reorg_reconciliation` component adds:
 
 - `evm_settlement_revisions`: immutable canonical-evidence revisions. Migration
   backfills revision 0 from each existing `evm_settlements` row without modifying
-  the original settlement. Later revisions must extend the immediately preceding
-  revision for the same settlement and preserve its transaction hash, digest,
-  sender, and nonce.
+  the original settlement. Version 2 repairs the version-1 gap by backfilling
+  missing revision-zero baselines for settlements accepted before runtime
+  baseline creation was added. Every newly accepted settlement now creates
+  revision 0 in the same database transaction. Later revisions must extend the
+  immediately preceding revision for the same settlement and preserve its
+  transaction hash, digest, sender, and nonce.
 - `evm_accounting_entries`: append-only exact-wei correction entries. The
   initial schema supports `SETTLEMENT_REVERSAL` credits that reference the
   preceding evidence revision and `REINCLUSION_DEBIT` debits that exactly match
@@ -75,7 +78,7 @@ settlement checks without weakening detection of concurrent incidents.
 
 ## Explicitly not implemented
 
-This migration only installs schema and backfills revision 0. It does not:
+This migration installs the schema and maintains revision-zero baselines. It does not:
 
 - verify a re-included transaction or classify reorganization outcomes;
 - insert later evidence revisions or accounting entries at runtime;
