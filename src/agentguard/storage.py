@@ -1650,10 +1650,12 @@ class SQLitePolicyStore:
         finally:
             connection.close()
 
-    def get_evm_settlements_for_watch(self, limit: int = 100) -> list[dict[str, object]]:
+    def get_evm_settlements_for_watch(self, limit: int = 100, offset: int = 0) -> list[dict[str, object]]:
         """Return a bounded batch of accepted settlements and their persisted intents."""
         if type(limit) is not int or not 1 <= limit <= 1000:
             raise ValueError("limit must be an integer between 1 and 1000.")
+        if type(offset) is not int or offset < 0 or offset > 10_000_000:
+            raise ValueError("offset must be a non-negative bounded integer.")
         connection = self._connect()
         try:
             rows = connection.execute(
@@ -1669,9 +1671,9 @@ class SQLitePolicyStore:
                 FROM evm_settlements AS settlements
                 JOIN evm_authorizations AS authorizations
                   ON authorizations.operation_id = settlements.operation_id
-                ORDER BY settlements.accepted_at, settlements.settlement_id
-                LIMIT ?""",
-                (limit,),
+                ORDER BY settlements.rowid
+                LIMIT ? OFFSET ?""",
+                (limit, offset),
             ).fetchall()
             results: list[dict[str, object]] = []
             for row in rows:
