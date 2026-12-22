@@ -2,7 +2,7 @@ from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import sqlite3
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -90,16 +90,17 @@ def make_store(path, *, daily_limit="100000000000000"):
     return store, policy_id
 
 
-def submit_and_claim(store, policy_id, *, nonce=7, key="settlement"):
+def submit_and_claim(store, policy_id, *, nonce=7, key="settlement", now=None):
     operation = store.begin_evm_gateway_operation(
         policy_id,
         make_transaction(nonce=nonce),
         AGENT_TOKEN,
         key,
+        now=now,
     )
     assert operation is not None and operation["allowed"] is True
     claimed = store.claim_evm_authorization(
-        operation["operation_id"], str(uuid.uuid4()), "test-signer"
+        operation["operation_id"], str(uuid.uuid4()), "test-signer", now=now
     )
     assert claimed is not None and claimed["status"] == "CLAIMED"
     return operation
@@ -146,7 +147,8 @@ def make_verifier(*, status=1, gas_used=21_000, gas_price=1_000_000_000,
 
 def test_settlement_replaces_maximum_hold_with_actual_spend_and_is_idempotent(tmp_path):
     store, policy_id = make_store(tmp_path / "settlement.db")
-    operation = submit_and_claim(store, policy_id)
+    reservation_time = datetime.now(timezone.utc) - timedelta(days=1)
+    operation = submit_and_claim(store, policy_id, now=reservation_time)
     verifier = make_verifier()
 
     first = store.settle_evm_authorization(operation["operation_id"], TX_HASH, verifier)
@@ -176,12 +178,12 @@ def test_settlement_replaces_maximum_hold_with_actual_spend_and_is_idempotent(tm
         connection.close()
 
     assert reservation["reservation_status"] == "SETTLED"
+    assert reservation["utc_day"] == reservation_time.date().isoformat()
+    assert settlement["reservation_utc_day"] == reservation_time.date().isoformat()
+    assert settlement["inclusion_utc_day"] == datetime.now(timezone.utc).date().isoformat()
     assert reservation["amount"] == str(make_transaction().maximum_debit)
     assert occupancy["status"] == "CONSUMED"
     assert settlement["actual_debit_wei"] == first["actual_debit_wei"]
-    assert settlement["inclusion_utc_day"] == datetime.fromtimestamp(
-        int(datetime.now(timezone.utc).timestamp()) - 60, timezone.utc
-    ).date().isoformat()
     events = store.list_gateway_operation_events(operation["operation_id"])
     assert sum(event["event_type"] == "EVM_SETTLEMENT_ACCEPTED" for event in events) == 1
 
@@ -269,6 +271,59 @@ def test_concurrent_settlement_from_separate_store_instances_accepts_one_record(
         connection.close()
     assert count == 1
 
+
+
+def test_daily_budget_uses_actual_settled_debit_not_original_maximum_hold(tmp_path):
+    store, policy_id = make_store(
+        tmp_path / "actual-spend-budget.db",
+        daily_limit="100000000000000",
+    )
+    first = submit_and_claim(store, policy_id, key="first")
+    store.settle_evm_authorization(
+        first["operation_id"], TX_HASH, make_verifier(gas_price=1_000_000_000)
+    )
+
+    second = store.begin_evm_gateway_operation(
+        policy_id,
+        make_transaction(nonce=8),
+        AGENT_TOKEN,
+        "second",
+    )
+
+    # Actual first spend (~21e12 wei) plus the next max hold (~63e12)
+    # fits the 100e12 limit. Counting the original first max hold would not.
+    assert second is not None and second["allowed"] is True
+
+
+def test_fee_above_authorized_cap_does_not_release_reservation_or_nonce(tmp_path):
+    store, policy_id = make_store(tmp_path / "fee-cap.db")
+    operation = submit_and_claim(store, policy_id, key="fee-cap")
+
+    with pytest.raises(ValueError, match="effective gas price exceeds"):
+        store.settle_evm_authorization(
+            operation["operation_id"],
+            TX_HASH,
+            make_verifier(gas_price=MAX_FEE + 1),
+        )
+
+    connection = store._connect()
+    try:
+        reservation = connection.execute(
+            "SELECT reservation_status FROM daily_reservations WHERE request_id = ?",
+            (f"gateway:{operation['operation_id']}",),
+        ).fetchone()
+        occupancy = connection.execute(
+            "SELECT status FROM evm_nonce_occupancies WHERE operation_id = ?",
+            (operation["operation_id"],),
+        ).fetchone()
+        settlement_count = connection.execute(
+            "SELECT COUNT(*) FROM evm_settlements"
+        ).fetchone()[0]
+    finally:
+        connection.close()
+    assert reservation["reservation_status"] == "RESERVED"
+    assert occupancy["status"] == "CLAIMED"
+    assert settlement_count == 0
 
 def test_canonical_block_disagreement_pauses_chain_and_blocks_new_authorizations(tmp_path):
     store, policy_id = make_store(tmp_path / "pause.db")
