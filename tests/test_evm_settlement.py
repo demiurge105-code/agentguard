@@ -772,7 +772,7 @@ def test_reconciliation_snapshot_fails_closed_when_required_link_is_missing(
         ),
         (
             "policies",
-            "UPDATE policies SET max_transaction = '999' WHERE policy_id = ?",
+            "UPDATE policies SET created_at = '2099-01-01T00:00:00+00:00' WHERE policy_id = ?",
             lambda policy_id, operation: (policy_id,),
         ),
     ],
