@@ -1019,6 +1019,10 @@ class SQLitePolicyStore:
                 "evm_chain_pauses": {
                     "chain_id", "incident_id", "pause_reason", "paused_at",
                 },
+                "evm_finality_watch_state": {
+                    "chain_id", "cursor_rowid", "scan_watermark_rowid",
+                    "lease_owner", "lease_expires_at", "fencing_token",
+                },
             }
             for table, expected_columns in required.items():
                 actual_columns = {
@@ -1795,9 +1799,9 @@ class SQLitePolicyStore:
             ):
                 connection.rollback()
                 return None
-            fencing_token = int(state["fencing_token"])
-            if state["lease_owner"] != worker_id or current_expiry is None or current_expiry <= timestamp:
-                fencing_token += 1
+            # Every successful claim gets a fresh fence, including a second
+            # process accidentally configured with the same worker_id.
+            fencing_token = int(state["fencing_token"]) + 1
             watermark = state["scan_watermark_rowid"]
             cursor = int(state["cursor_rowid"])
             if watermark is None:
