@@ -2079,6 +2079,24 @@ class SQLitePolicyStore:
                 raise RuntimeError(
                     "Accepted EVM settlement is missing its immutable baseline revision."
                 )
+            baseline = revisions[0]
+            baseline_fields = (
+                "chain_id", "sender", "nonce", "tx_hash", "tx_digest",
+                "reservation_utc_day", "inclusion_utc_day", "maximum_debit_wei",
+                "value_wei", "gas_fee_wei", "actual_debit_wei", "receipt_status",
+                "gas_used", "effective_gas_price_wei", "receipt_block_number",
+                "receipt_block_hash", "accepted_checkpoint_number",
+                "accepted_checkpoint_hash", "primary_provider_id",
+                "secondary_provider_id", "verifier_version", "spec_version",
+                "evidence_json", "accepted_at", "created_at",
+            )
+            if (
+                baseline["resolution_type"] != "INITIAL_SETTLEMENT"
+                or any(baseline[field] != settlement[field] for field in baseline_fields)
+            ):
+                raise RuntimeError(
+                    "EVM settlement revision zero does not match its immutable settlement."
+                )
             previous_revision_id = None
             for expected_number, revision in enumerate(revisions):
                 if (
