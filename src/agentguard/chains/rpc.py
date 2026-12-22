@@ -528,7 +528,14 @@ class ChainStateVerifier:
         if any(block.number != checkpoint for block in blocks):
             raise RPCProviderError(RPCErrorCode.INVALID_RPC_RESPONSE, "verifier")
         if blocks[0].block_hash != blocks[1].block_hash:
-            raise RPCProviderError(RPCErrorCode.BLOCK_HASH_MISMATCH, "verifier")
+            raise RPCProviderError(
+                RPCErrorCode.BLOCK_HASH_MISMATCH,
+                "verifier",
+                observations=tuple(
+                    (provider.identity.provider_id, block.number, block.block_hash)
+                    for provider, block in zip(self._providers, blocks)
+                ),
+            )
         return VerifiedChainState(
             SEPOLIA_CHAIN_ID, checkpoint, blocks[0].block_hash,
             (self._providers[0].identity.provider_id, self._providers[1].identity.provider_id),
@@ -701,7 +708,14 @@ class ChainStateVerifier:
             or blocks[0].number != receipt.block_number
             or blocks[0].block_hash != receipt.block_hash
         ):
-            raise RPCProviderError(RPCErrorCode.BLOCK_HASH_MISMATCH, "verifier")
+            raise RPCProviderError(
+                RPCErrorCode.BLOCK_HASH_MISMATCH,
+                "verifier",
+                observations=tuple(
+                    (provider.identity.provider_id, block.number, block.block_hash)
+                    for provider, block in zip(self._providers, blocks)
+                ),
+            )
         try:
             return VerifiedSettlementEvidence(
                 chain_state, transaction, receipt, blocks[0]
