@@ -1967,7 +1967,29 @@ class SQLitePolicyStore:
         ).fetchall()
         material["incidents"] = [dict(row) for row in incidents]
 
+        orphan_revisions = connection.execute(
+            """SELECT COUNT(*) AS row_count
+            FROM evm_settlement_revisions AS revisions
+            LEFT JOIN evm_settlements AS settlements
+              ON settlements.settlement_id = revisions.settlement_id
+            WHERE settlements.settlement_id IS NULL
+               OR settlements.chain_id <> '11155111'"""
+        ).fetchone()["row_count"]
+        orphan_accounting = connection.execute(
+            """SELECT COUNT(*) AS row_count
+            FROM evm_accounting_entries AS entries
+            LEFT JOIN evm_settlements AS settlements
+              ON settlements.settlement_id = entries.settlement_id
+            WHERE settlements.settlement_id IS NULL
+               OR settlements.chain_id <> '11155111'"""
+        ).fetchone()["row_count"]
+        if orphan_revisions or orphan_accounting:
+            raise RuntimeError(
+                "EVM revision or accounting records are orphaned from accepted Sepolia settlements."
+            )
+
         linked_row_count = len(settlements) + len(incidents) + len(pause)
+        incident_ids = {row["incident_id"] for row in incidents}
         for settlement in settlements:
             operation_id = settlement["operation_id"]
             authorization_rows = connection.execute(
@@ -2034,6 +2056,7 @@ class SQLitePolicyStore:
                 or occupancy["nonce"] != settlement["nonce"]
                 or policy["policy_version"] != authorization["policy_version"]
                 or policy["policy_hash"] != authorization["policy_hash"]
+                or policy_fingerprint(SQLitePolicyStore._policy(policy)) != policy["policy_hash"]
                 or reservation["utc_day"] != settlement["reservation_utc_day"]
                 or reservation["amount"] != settlement["maximum_debit_wei"]
                 or reservation["reservation_status"] != "SETTLED"
@@ -2053,12 +2076,40 @@ class SQLitePolicyStore:
                 raise RuntimeError(
                     "Accepted EVM settlement is missing its immutable baseline revision."
                 )
+            previous_revision_id = None
+            for expected_number, revision in enumerate(revisions):
+                if (
+                    revision["revision_number"] != expected_number
+                    or revision["previous_revision_id"] != previous_revision_id
+                    or revision["settlement_id"] != settlement["settlement_id"]
+                    or revision["chain_id"] != settlement["chain_id"]
+                    or revision["sender"] != settlement["sender"]
+                    or revision["nonce"] != settlement["nonce"]
+                    or revision["tx_hash"] != settlement["tx_hash"]
+                    or revision["tx_digest"] != settlement["tx_digest"]
+                ):
+                    raise RuntimeError(
+                        "EVM settlement revision chain is incomplete or inconsistent."
+                    )
+                previous_revision_id = revision["revision_id"]
+
             accounting_entries = connection.execute(
                 """SELECT * FROM evm_accounting_entries
                 WHERE settlement_id = ?
                 ORDER BY created_at, entry_id""",
                 (settlement["settlement_id"],),
             ).fetchall()
+            revision_ids = {row["revision_id"] for row in revisions}
+            for entry in accounting_entries:
+                if (
+                    entry["revision_id"] not in revision_ids
+                    or entry["incident_id"] not in incident_ids
+                    or entry["policy_id"] != authorization["policy_id"]
+                    or entry["sender"] != settlement["sender"]
+                ):
+                    raise RuntimeError(
+                        "EVM accounting entry is not bound to its settlement, revision, policy, and incident."
+                    )
 
             linked_row_count += (
                 len(authorization_rows) + len(operation_rows) + len(policy_rows)
