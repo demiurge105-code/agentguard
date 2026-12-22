@@ -6,6 +6,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 
 import pytest
+from fastapi.testclient import TestClient
 
 from agentguard.chains.rpc import (
     ChainStateVerifier,
@@ -21,6 +22,7 @@ from agentguard.chains.transactions import EVMTransaction
 from agentguard.policy import Policy
 from agentguard.storage import SQLitePolicyStore
 from agentguard.chains.watcher import EVMFinalityWatcher
+from agentguard.api import create_app
 
 
 SENDER = "0x" + "11" * 20
@@ -604,3 +606,34 @@ def test_new_incident_during_manual_reconciliation_prevents_resume(tmp_path):
         )
 
     assert store.get_evm_finality_control_state()["active_pause"] is not None
+
+
+def test_owner_api_can_resume_only_after_full_dual_provider_reconciliation(tmp_path):
+    store, policy_id = make_store(tmp_path / "manual-reconciliation-api.db")
+    operation = submit_and_claim(store, policy_id, key="manual-reconciliation-api")
+    store.settle_evm_authorization(operation["operation_id"], TX_HASH, make_verifier())
+    _, pause_incident_id = _pause_settled_operation_for_reconciliation(store, operation)
+    app = create_app(store, "owner-admin-token", make_verifier())
+
+    with TestClient(app) as client:
+        denied = client.post(
+            "/gateway/evm/finality/reconcile",
+            json={
+                "incident_id": pause_incident_id,
+                "reason": "Reviewed the incident and rechecked the accepted settlement.",
+            },
+        )
+        resumed = client.post(
+            "/gateway/evm/finality/reconcile",
+            json={
+                "incident_id": pause_incident_id,
+                "reason": "Reviewed the incident and rechecked the accepted settlement.",
+            },
+            headers={"Authorization": "Bearer owner-admin-token"},
+        )
+
+    assert denied.status_code == 401
+    assert resumed.status_code == 200
+    assert resumed.json()["status"] == "RESUMED"
+    assert resumed.json()["verified_settlement_count"] == 1
+    assert store.get_evm_finality_control_state()["active_pause"] is None
