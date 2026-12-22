@@ -1797,6 +1797,67 @@ class SQLitePolicyStore:
         finally:
             connection.close()
 
+    def get_evm_finality_control_state(
+        self, limit: int = 50, offset: int = 0
+    ) -> dict[str, object]:
+        """Return bounded, read-only Sepolia pause and incident state."""
+        if type(limit) is not int or not 1 <= limit <= 100:
+            raise ValueError("limit must be an integer between 1 and 100.")
+        if type(offset) is not int or offset < 0 or offset > 1_000_000:
+            raise ValueError("offset must be a non-negative bounded integer.")
+        connection = self._connect()
+        try:
+            pause_row = connection.execute(
+                """SELECT chain_id, incident_id, pause_reason, paused_at
+                FROM evm_chain_pauses WHERE chain_id = '11155111'"""
+            ).fetchone()
+            total_incidents = connection.execute(
+                "SELECT COUNT(*) AS count FROM evm_chain_incidents WHERE chain_id = '11155111'"
+            ).fetchone()["count"]
+            total_settlements = connection.execute(
+                "SELECT COUNT(*) AS count FROM evm_settlements WHERE chain_id = '11155111'"
+            ).fetchone()["count"]
+            rows = connection.execute(
+                """SELECT incident_id, chain_id, settlement_id, incident_type,
+                          evidence_json, detected_at, created_at
+                FROM evm_chain_incidents
+                WHERE chain_id = '11155111'
+                ORDER BY created_at DESC, incident_id DESC
+                LIMIT ? OFFSET ?""",
+                (limit, offset),
+            ).fetchall()
+            incidents: list[dict[str, object]] = []
+            for row in rows:
+                try:
+                    evidence = json.loads(row["evidence_json"])
+                    if not isinstance(evidence, dict):
+                        raise ValueError("evidence must be an object")
+                    evidence_error = None
+                except (TypeError, ValueError):
+                    evidence = None
+                    evidence_error = "invalid_persisted_incident_evidence"
+                incidents.append({
+                    "incident_id": row["incident_id"],
+                    "chain_id": row["chain_id"],
+                    "settlement_id": row["settlement_id"],
+                    "incident_type": row["incident_type"],
+                    "evidence": evidence,
+                    "evidence_error": evidence_error,
+                    "detected_at": row["detected_at"],
+                    "created_at": row["created_at"],
+                })
+            return {
+                "active_pause": None if pause_row is None else dict(pause_row),
+                "incident_count": int(total_incidents),
+                "settlement_count": int(total_settlements),
+                "incidents": incidents,
+                "limit": limit,
+                "offset": offset,
+                "has_more": offset + len(rows) < total_incidents,
+            }
+        finally:
+            connection.close()
+
     def get_evm_authorization(self, operation_id: str) -> dict[str, object] | None:
         """Return the persisted EVM authorization snapshot for one operation."""
         if not isinstance(operation_id, str) or not operation_id:
