@@ -1700,3 +1700,57 @@ async def test_evm_policy_creation_rejects_numeric_json_gas_caps(app, admin_toke
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         response = await create_policy(client, admin_token, payload)
     assert response.status_code == 422
+
+
+@pytest.mark.anyio
+async def test_evm_finality_inspection_is_owner_only_and_returns_bounded_incidents(
+    app, admin_token
+):
+    connection = app.state.store._connect()
+    try:
+        connection.execute(
+            """INSERT INTO evm_chain_incidents (
+                incident_id, chain_id, settlement_id, incident_type,
+                evidence_json, detected_at, created_at
+            ) VALUES (?, '11155111', NULL, ?, ?, ?, ?)""",
+            (
+                "inspection-incident",
+                "MANUAL_TEST_INCIDENT",
+                json.dumps({"error_code": "TEST", "provider_observations": "[]"}),
+                "2026-12-22T00:00:00+00:00",
+                "2026-12-22T00:00:00+00:00",
+            ),
+        )
+        connection.execute(
+            """INSERT INTO evm_chain_pauses (
+                chain_id, incident_id, pause_reason, paused_at
+            ) VALUES ('11155111', ?, ?, ?)""",
+            (
+                "inspection-incident",
+                "MANUAL_TEST_INCIDENT",
+                "2026-12-22T00:00:00+00:00",
+            ),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        denied = await client.get("/gateway/evm/finality")
+        allowed = await client.get(
+            "/gateway/evm/finality?limit=1&offset=0",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        invalid = await client.get(
+            "/gateway/evm/finality?limit=101",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+    assert denied.status_code == 401
+    assert allowed.status_code == 200
+    body = allowed.json()
+    assert body["active_pause"]["incident_id"] == "inspection-incident"
+    assert body["incident_count"] == 1
+    assert body["settlement_count"] == 0
+    assert body["incidents"][0]["evidence"]["error_code"] == "TEST"
+    assert invalid.status_code == 422
