@@ -867,6 +867,31 @@ def test_reconciliation_snapshot_digest_binds_revisions_and_accounting_entries(t
     after_accounting = store.get_evm_finality_reconciliation_snapshot()
     assert after_accounting["snapshot_digest"] != after_revision["snapshot_digest"]
 
+    connection = store._connect()
+    try:
+        connection.execute(
+            """INSERT INTO evm_accounting_entries (
+                entry_id, policy_id, settlement_id, revision_id, incident_id,
+                resolution_id, sender, entry_kind, direction, amount_wei,
+                budget_utc_day, tx_hash, block_number, block_hash,
+                evidence_digest, reverses_revision_id, idempotency_key, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'REINCLUSION_DEBIT', 'DEBIT', ?, ?, ?, ?, ?, ?, NULL, ?, ?)""",
+            (
+                str(uuid.uuid4()), policy_id, revision1["settlement_id"],
+                revision1["revision_id"], incident_id, revision1["resolution_id"],
+                revision1["sender"], revision1["actual_debit_wei"],
+                revision1["inclusion_utc_day"], revision1["tx_hash"],
+                revision1["receipt_block_number"], revision1["receipt_block_hash"],
+                "d" * 64, "test-accounting-entry-duplicate", timestamp,
+            ),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    with pytest.raises(RuntimeError, match="Duplicate EVM re-inclusion debit"):
+        store.get_evm_finality_reconciliation_snapshot()
+
 
 def test_reconciliation_snapshot_refuses_more_than_supported_linked_rows(tmp_path):
     store, policy_id, operation = _create_settled_snapshot_fixture(
