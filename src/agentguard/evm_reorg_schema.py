@@ -12,7 +12,7 @@ from datetime import date, datetime, timezone
 
 
 _COMPONENT = "evm_reorg_reconciliation"
-_SCHEMA_VERSION = 1
+_SCHEMA_VERSION = 2
 _UINT256_MAX = "115792089237316195423570985008687907853269984665640564039457584007913129639935"
 _UINT256_FIELDS = (
     "nonce",
@@ -95,6 +95,75 @@ def _validate_legacy_settlements(connection: sqlite3.Connection) -> None:
             )
 
 
+
+def ensure_initial_settlement_revision(
+    connection: sqlite3.Connection, settlement_id: str
+) -> None:
+    """Ensure an accepted settlement has its immutable revision-zero baseline."""
+    if not isinstance(settlement_id, str) or not settlement_id:
+        raise ValueError("settlement_id must be a non-empty string.")
+    settlement_rows = connection.execute(
+        "SELECT * FROM evm_settlements WHERE settlement_id = ?",
+        (settlement_id,),
+    ).fetchall()
+    if len(settlement_rows) != 1:
+        raise RuntimeError("Cannot create an EVM baseline revision for a missing or ambiguous settlement.")
+    settlement = settlement_rows[0]
+    existing = connection.execute(
+        """SELECT * FROM evm_settlement_revisions
+        WHERE settlement_id = ? ORDER BY revision_number""",
+        (settlement_id,),
+    ).fetchall()
+    if existing:
+        baseline = [row for row in existing if row["revision_number"] == 0]
+        if len(baseline) != 1 or existing[0]["revision_number"] != 0:
+            raise RuntimeError("EVM settlement has revisions without a unique revision-zero baseline.")
+        revision = baseline[0]
+        mirrored_fields = (
+            "chain_id", "sender", "nonce", "tx_hash", "tx_digest",
+            "reservation_utc_day", "inclusion_utc_day", "maximum_debit_wei",
+            "value_wei", "gas_fee_wei", "actual_debit_wei", "receipt_status",
+            "gas_used", "effective_gas_price_wei", "receipt_block_number",
+            "receipt_block_hash", "accepted_checkpoint_number",
+            "accepted_checkpoint_hash", "primary_provider_id",
+            "secondary_provider_id", "verifier_version", "spec_version",
+            "evidence_json", "accepted_at", "created_at",
+        )
+        if any(revision[field] != settlement[field] for field in mirrored_fields):
+            raise RuntimeError("EVM settlement revision zero does not match its immutable settlement.")
+        return
+
+    connection.execute(
+        """INSERT INTO evm_settlement_revisions (
+            revision_id, settlement_id, revision_number, previous_revision_id,
+            chain_id, sender, nonce, tx_hash, tx_digest,
+            reservation_utc_day, inclusion_utc_day, maximum_debit_wei,
+            value_wei, gas_fee_wei, actual_debit_wei, receipt_status,
+            gas_used, effective_gas_price_wei, receipt_block_number,
+            receipt_block_hash, accepted_checkpoint_number,
+            accepted_checkpoint_hash, primary_provider_id,
+            secondary_provider_id, verifier_version, spec_version,
+            evidence_json, resolution_type, incident_id, resolution_id,
+            operator_principal, accepted_at, created_at, idempotency_key
+        )
+        SELECT
+            'rev0:' || settlement_id, settlement_id, 0, NULL,
+            chain_id, sender, nonce, tx_hash, tx_digest,
+            reservation_utc_day, inclusion_utc_day, maximum_debit_wei,
+            value_wei, gas_fee_wei, actual_debit_wei, receipt_status,
+            gas_used, effective_gas_price_wei, receipt_block_number,
+            receipt_block_hash, accepted_checkpoint_number,
+            accepted_checkpoint_hash, primary_provider_id,
+            secondary_provider_id, verifier_version, spec_version,
+            evidence_json, 'INITIAL_SETTLEMENT', NULL, NULL,
+            NULL, accepted_at, created_at,
+            'settlement:' || settlement_id || ':revision:0'
+        FROM evm_settlements
+        WHERE settlement_id = ?""",
+        (settlement_id,),
+    )
+
+
 def initialise_evm_reorg_schema(connection: sqlite3.Connection) -> None:
     """Install the revision/accounting schema and backfill immutable revision 0."""
     connection.execute("SAVEPOINT evm_reorg_schema_v1")
@@ -119,7 +188,7 @@ def initialise_evm_reorg_schema(connection: sqlite3.Connection) -> None:
             ).fetchall()
         }
         expected_tables = {"evm_settlement_revisions", "evm_accounting_entries"}
-        if version is not None and version["version"] != _SCHEMA_VERSION:
+        if version is not None and version["version"] not in (1, _SCHEMA_VERSION):
             raise RuntimeError("Unsupported EVM reorg schema version; refusing startup.")
         if version is None and existing_tables:
             raise RuntimeError(
@@ -448,6 +517,23 @@ def initialise_evm_reorg_schema(connection: sqlite3.Connection) -> None:
                 """INSERT INTO evm_settlement_schema_versions
                 (component, version, installed_at) VALUES (?, ?, ?)""",
                 (_COMPONENT, _SCHEMA_VERSION, datetime.now(timezone.utc).isoformat()),
+            )
+        elif version["version"] == 1:
+            # Version 1 could be installed before runtime settlement creation
+            # began writing revision zero. Backfill only settlements with no
+            # revision history; a partial history without revision zero is
+            # ambiguous and must fail closed.
+            _validate_legacy_settlements(connection)
+            settlement_ids = connection.execute(
+                "SELECT settlement_id FROM evm_settlements ORDER BY settlement_id"
+            ).fetchall()
+            for row in settlement_ids:
+                ensure_initial_settlement_revision(connection, row["settlement_id"])
+            connection.execute(
+                """UPDATE evm_settlement_schema_versions
+                SET version = ?, installed_at = ?
+                WHERE component = ? AND version = 1""",
+                (_SCHEMA_VERSION, datetime.now(timezone.utc).isoformat(), _COMPONENT),
             )
 
         required = {
