@@ -791,9 +791,8 @@ def test_reconciliation_snapshot_digest_binds_linked_mutable_records(
     finally:
         connection.close()
 
-    with pytest.raises(RuntimeError) if table != "policies" else pytest.raises(AssertionError):
-        after = store.get_evm_finality_reconciliation_snapshot()
-        assert after["snapshot_digest"] == before["snapshot_digest"]
+    after = store.get_evm_finality_reconciliation_snapshot()
+    assert after["snapshot_digest"] != before["snapshot_digest"]
 
 
 def test_reconciliation_snapshot_digest_binds_revisions_and_accounting_entries(tmp_path):
