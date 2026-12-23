@@ -18,6 +18,7 @@ def _seed_v1_settlement_database(path, *, evidence_json='{"source":"test"}'):
     connection = sqlite3.connect(path)
     try:
         connection.execute("PRAGMA foreign_keys = OFF")
+        connection.execute("DROP TABLE evm_incident_resolutions")
         connection.execute("DROP TABLE evm_accounting_entries")
         connection.execute("DROP TABLE evm_settlement_revisions")
         connection.execute(
@@ -52,6 +53,13 @@ def _seed_v1_settlement_database(path, *, evidence_json='{"source":"test"}'):
 
 def _insert_reinclusion_revision(connection):
     connection.row_factory = sqlite3.Row
+    connection.execute(
+        """INSERT INTO evm_chain_incidents (
+            incident_id, chain_id, settlement_id, incident_type,
+            evidence_json, detected_at, created_at
+        ) VALUES ('incident-1', '11155111', ?, 'SETTLEMENT_INCLUSION_CHANGED', '{}', ?, ?)""",
+        (SETTLEMENT_ID, "2026-12-22T10:00:00+00:00", "2026-12-22T10:00:00+00:00"),
+    )
     original = connection.execute(
         "SELECT * FROM evm_settlement_revisions WHERE settlement_id = ?",
         (SETTLEMENT_ID,),
@@ -119,6 +127,93 @@ def _insert_entry(connection, values):
     )
 
 
+
+def _insert_incident_resolution(connection, *, resolution_id="resolution-1",
+                                 incident_id="incident-1", idempotency_key="resolution-idem",
+                                 evidence_digest="a" * 64):
+    values = {
+        "resolution_id": resolution_id,
+        "incident_id": incident_id,
+        "chain_id": "11155111",
+        "settlement_id": SETTLEMENT_ID,
+        "revision_id": "revision-1",
+        "resolution_type": "SAME_TX_REINCLUDED",
+        "evidence_digest": evidence_digest,
+        "operator_principal": "owner-api",
+        "idempotency_key": idempotency_key,
+        "resolved_at": "2026-12-22T10:00:00+00:00",
+    }
+    columns = list(values)
+    connection.execute(
+        f"INSERT INTO evm_incident_resolutions ({', '.join(columns)}) "
+        f"VALUES ({', '.join('?' for _ in columns)})",
+        [values[column] for column in columns],
+    )
+    return values
+
+
+def test_incident_resolution_ledger_is_append_only_and_outcome_bound(tmp_path):
+    path = tmp_path / "incident-resolution-ledger.db"
+    _seed_v1_settlement_database(path)
+    store = SQLitePolicyStore(path)
+
+    connection = store._connect()
+    try:
+        _insert_reinclusion_revision(connection)
+        _insert_incident_resolution(connection)
+
+        with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+            connection.execute(
+                "UPDATE evm_incident_resolutions SET operator_principal = 'other' "
+                "WHERE resolution_id = 'resolution-1'"
+            )
+        with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+            connection.execute(
+                "DELETE FROM evm_incident_resolutions WHERE resolution_id = 'resolution-1'"
+            )
+        with pytest.raises(sqlite3.IntegrityError):
+            _insert_incident_resolution(
+                connection,
+                resolution_id="resolution-duplicate",
+                idempotency_key="resolution-idem-duplicate",
+            )
+        with pytest.raises(sqlite3.IntegrityError, match="must bind"):
+            _insert_incident_resolution(
+                connection,
+                resolution_id="resolution-orphan",
+                incident_id="missing-incident",
+                idempotency_key="resolution-orphan",
+            )
+    finally:
+        connection.close()
+
+
+def test_snapshot_rejects_orphaned_incident_resolution_record(tmp_path):
+    path = tmp_path / "orphan-incident-resolution.db"
+    _seed_v1_settlement_database(path)
+    store = SQLitePolicyStore(path)
+
+    connection = store._connect()
+    try:
+        connection.execute("PRAGMA foreign_keys = OFF")
+        connection.execute("DROP TRIGGER trg_evm_incident_resolutions_binding")
+        connection.execute(
+            """INSERT INTO evm_incident_resolutions (
+                resolution_id, incident_id, chain_id, settlement_id, revision_id,
+                resolution_type, evidence_digest, operator_principal,
+                idempotency_key, resolved_at
+            ) VALUES (
+                'orphan-resolution', 'missing-incident', '11155111',
+                'missing-settlement', 'missing-revision', 'SAME_TX_REINCLUDED',
+                ?, 'owner-api', 'orphan-resolution-key', '2026-12-22T10:00:00+00:00'
+            )""",
+            ("a" * 64,),
+        )
+        with pytest.raises(RuntimeError, match="orphaned, malformed, or inconsistently linked"):
+            store._evm_finality_snapshot_digest(connection)
+    finally:
+        connection.close()
+
 def test_v1_settlements_are_backfilled_as_immutable_revision_zero(tmp_path):
     path = tmp_path / "reorg-revision-backfill.db"
     _seed_v1_settlement_database(path)
@@ -132,7 +227,7 @@ def test_v1_settlements_are_backfilled_as_immutable_revision_zero(tmp_path):
             "SELECT version FROM evm_settlement_schema_versions "
             "WHERE component = 'evm_reorg_reconciliation'"
         ).fetchone()
-        assert version == (2,)
+        assert version == (3,)
 
         rows = connection.execute(
             """SELECT revision_number, previous_revision_id, tx_hash, tx_digest,
@@ -302,6 +397,7 @@ def test_malformed_legacy_evidence_rolls_back_reorg_schema_migration(tmp_path):
         }
         assert "evm_settlement_revisions" not in tables
         assert "evm_accounting_entries" not in tables
+        assert "evm_incident_resolutions" not in tables
         assert connection.execute(
             "SELECT COUNT(*) FROM evm_settlement_schema_versions "
             "WHERE component = 'evm_reorg_reconciliation'"
@@ -322,7 +418,7 @@ def test_unsupported_reorg_schema_version_fails_closed(tmp_path):
     connection = sqlite3.connect(path)
     try:
         connection.execute(
-            "UPDATE evm_settlement_schema_versions SET version = 3 "
+            "UPDATE evm_settlement_schema_versions SET version = 4 "
             "WHERE component = 'evm_reorg_reconciliation'"
         )
         connection.commit()
