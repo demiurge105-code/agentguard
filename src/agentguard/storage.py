@@ -4310,6 +4310,65 @@ class SQLitePolicyStore:
             now or datetime.now(timezone.utc)
         ).astimezone(timezone.utc).isoformat()
 
+        # A retry re-verifies against the predecessor revision and returns the
+        # prior result only when the exact persisted evidence digest matches.
+        if prior_resolution is not None:
+            connection = self._connect()
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+                _, current_snapshot_digest = self._evm_finality_snapshot_digest(connection)
+                prior = connection.execute(
+                    """SELECT * FROM evm_settlement_revisions
+                    WHERE idempotency_key = ?""",
+                    (revision_idempotency_key,),
+                ).fetchone()
+                prior_entries = (
+                    connection.execute(
+                        """SELECT * FROM evm_accounting_entries
+                        WHERE resolution_id = ? ORDER BY entry_kind""",
+                        (prior["resolution_id"],),
+                    ).fetchall()
+                    if prior is not None else []
+                )
+                pause = connection.execute(
+                    "SELECT incident_id FROM evm_chain_pauses WHERE chain_id = '11155111'"
+                ).fetchone()
+                if (
+                    current_snapshot_digest != initial_snapshot_digest
+                    or prior is None
+                    or prior["settlement_id"] != parsed_settlement_id
+                    or prior["resolution_type"] != "SAME_TX_REINCLUDED"
+                    or prior["incident_id"] != parsed_incident_id
+                    or prior["operator_principal"] != operator_principal
+                    or prior["evidence_json"] != observed_evidence_json
+                    or len(prior_entries) != 2
+                    or any(entry["evidence_digest"] != evidence_digest for entry in prior_entries)
+                    or {entry["entry_kind"] for entry in prior_entries}
+                    != {"SETTLEMENT_REVERSAL", "REINCLUSION_DEBIT"}
+                    or pause is None
+                    or pause["incident_id"] != parsed_incident_id
+                ):
+                    raise IdempotencyConflict(
+                        "Reorganization retry does not match the exact stored request and evidence digest."
+                    )
+                connection.commit()
+                return {
+                    "settlement_id": parsed_settlement_id,
+                    "revision_id": prior["revision_id"],
+                    "resolution_id": prior["resolution_id"],
+                    "evidence_digest": evidence_digest,
+                    "actual_debit_wei": prior["actual_debit_wei"],
+                    "inclusion_utc_day": prior["inclusion_utc_day"],
+                    "already_resolved": True,
+                    "chain_paused": True,
+                }
+            except Exception:
+                if connection.in_transaction:
+                    connection.rollback()
+                raise
+            finally:
+                connection.close()
+
         connection = self._connect()
         try:
             connection.execute("BEGIN IMMEDIATE")
