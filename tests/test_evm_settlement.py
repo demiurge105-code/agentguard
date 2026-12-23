@@ -1128,3 +1128,235 @@ def test_finality_watch_and_reconciliation_do_not_skip_missing_authorization_row
         incident["incident_type"] == "PERSISTED_EVIDENCE_INVALID"
         for incident in state["incidents"]
     )
+
+
+def _make_previous_day_verifier():
+    """Return accepted evidence with yesterday's inclusion and a fresh checkpoint."""
+    from agentguard.chains.rpc import RPCBlock
+
+    base = make_verifier()
+    timestamp_now = int(datetime.now(timezone.utc).timestamp()) - 30
+    providers = []
+    for original in base._providers:
+        class PreviousDayProvider(FakeProvider):
+            def get_block(self, number, timeout=None):
+                if number == 100:
+                    return RPCBlock(100, CHECKPOINT_HASH, timestamp_now)
+                if number == 90:
+                    return RPCBlock(90, INCLUSION_HASH, timestamp_now - 86400)
+                return RPCBlock(number, INCLUSION_HASH, timestamp_now - 86400)
+
+        providers.append(
+            PreviousDayProvider(
+                original.identity.provider_id,
+                original.transaction,
+                original.receipt,
+                timestamp=timestamp_now,
+                checkpoint_hash=CHECKPOINT_HASH,
+            )
+        )
+    verifier = ChainStateVerifier(
+        providers[0], providers[1], VerifierConfig(max_provider_lag_blocks=32)
+    )
+    return verifier
+
+
+def _make_reincluded_verifier():
+    """Return fresh dual-provider evidence for the same tx in a different block."""
+    from dataclasses import replace
+    from agentguard.chains.rpc import RPCBlock
+
+    base = make_verifier()
+    timestamp_now = int(datetime.now(timezone.utc).timestamp()) - 20
+    reincluded_hash = "0x" + "d" * 64
+    original_transaction = base._providers[0].transaction
+    original_receipt = base._providers[0].receipt
+    candidate_transaction = replace(
+        original_transaction,
+        block_number=95,
+        block_hash=reincluded_hash,
+    )
+    candidate_receipt = replace(
+        original_receipt,
+        block_number=95,
+        block_hash=reincluded_hash,
+    )
+    providers = []
+    for original in base._providers:
+        class ReincludedProvider(FakeProvider):
+            def get_block(self, number, timeout=None):
+                if number == 100:
+                    return RPCBlock(100, CHECKPOINT_HASH, timestamp_now)
+                if number == 95:
+                    return RPCBlock(95, reincluded_hash, timestamp_now)
+                return RPCBlock(number, reincluded_hash, timestamp_now)
+
+        providers.append(
+            ReincludedProvider(
+                original.identity.provider_id,
+                candidate_transaction,
+                candidate_receipt,
+                timestamp=timestamp_now,
+                checkpoint_hash=CHECKPOINT_HASH,
+            )
+        )
+    return ChainStateVerifier(
+        providers[0], providers[1], VerifierConfig(max_provider_lag_blocks=32)
+    )
+
+
+def test_same_tx_reinclusion_appends_atomic_accounting_and_preserves_pause(tmp_path):
+    store, policy_id = make_store(
+        tmp_path / "same-tx-reinclusion.db",
+        daily_limit="80000000000000",
+    )
+    operation = submit_and_claim(store, policy_id, key="same-tx-reinclusion")
+    accepted_verifier = _make_previous_day_verifier()
+    settlement = store.settle_evm_authorization(
+        operation["operation_id"], TX_HASH, accepted_verifier
+    )
+    assert settlement is not None
+
+    incident = store.record_evm_finality_incident(
+        settlement["settlement_id"],
+        "SETTLEMENT_INCLUSION_CHANGED",
+        {
+            "error_code": "BLOCK_HASH_MISMATCH",
+            "observed_checkpoint_hash": "0x" + "e" * 64,
+        },
+    )
+    incident_id = incident["incident_id"]
+
+    result = store.resolve_evm_same_tx_reinclusion(
+        settlement["settlement_id"],
+        incident_id,
+        _make_reincluded_verifier(),
+        "owner-api",
+        "same-tx-reinclusion-resolution-1",
+    )
+    assert result["already_resolved"] is False
+    assert result["chain_paused"] is True
+    assert result["actual_debit_wei"] == str(123 + 21_000 * 1_000_000_000)
+
+    replay = store.resolve_evm_same_tx_reinclusion(
+        settlement["settlement_id"],
+        incident_id,
+        _make_reincluded_verifier(),
+        "owner-api",
+        "same-tx-reinclusion-resolution-1",
+    )
+    assert replay["already_resolved"] is True
+    assert replay["resolution_id"] == result["resolution_id"]
+
+    connection = store._connect()
+    try:
+        revisions = connection.execute(
+            """SELECT revision_number, resolution_type, inclusion_utc_day,
+                      actual_debit_wei, receipt_block_number, receipt_block_hash
+            FROM evm_settlement_revisions
+            WHERE settlement_id = ? ORDER BY revision_number""",
+            (settlement["settlement_id"],),
+        ).fetchall()
+        entries = connection.execute(
+            """SELECT entry_kind, direction, amount_wei, budget_utc_day,
+                      reverses_revision_id, evidence_digest
+            FROM evm_accounting_entries
+            WHERE settlement_id = ? ORDER BY entry_kind""",
+            (settlement["settlement_id"],),
+        ).fetchall()
+        reservation = connection.execute(
+            """SELECT reservation_status FROM daily_reservations
+            WHERE policy_id = ? AND request_id = ?""",
+            (policy_id, f"gateway:{operation['operation_id']}"),
+        ).fetchone()
+        occupancy = connection.execute(
+            """SELECT status FROM evm_nonce_occupancies
+            WHERE operation_id = ?""",
+            (operation["operation_id"],),
+        ).fetchone()
+        pause = connection.execute(
+            "SELECT incident_id FROM evm_chain_pauses WHERE chain_id = '11155111'"
+        ).fetchone()
+    finally:
+        connection.close()
+
+    assert len(revisions) == 2
+    assert revisions[1]["revision_number"] == 1
+    assert revisions[1]["resolution_type"] == "SAME_TX_REINCLUDED"
+    assert revisions[1]["inclusion_utc_day"] == datetime.now(timezone.utc).date().isoformat()
+    assert revisions[1]["receipt_block_number"] == "95"
+    assert len(entries) == 2
+    by_kind = {entry["entry_kind"]: entry for entry in entries}
+    assert by_kind["SETTLEMENT_REVERSAL"]["direction"] == "CREDIT"
+    assert by_kind["SETTLEMENT_REVERSAL"]["amount_wei"] == revisions[0]["actual_debit_wei"]
+    assert by_kind["SETTLEMENT_REVERSAL"]["budget_utc_day"] == revisions[0]["inclusion_utc_day"]
+    assert by_kind["REINCLUSION_DEBIT"]["direction"] == "DEBIT"
+    assert by_kind["REINCLUSION_DEBIT"]["amount_wei"] == revisions[1]["actual_debit_wei"]
+    assert by_kind["REINCLUSION_DEBIT"]["budget_utc_day"] == revisions[1]["inclusion_utc_day"]
+    assert by_kind["REINCLUSION_DEBIT"]["evidence_digest"] == result["evidence_digest"]
+    assert reservation["reservation_status"] == "SETTLED"
+    assert occupancy["status"] == "CONSUMED"
+    assert pause["incident_id"] == incident_id
+
+    # The runtime resolver deliberately leaves the chain paused. Remove the
+    # pause here only to exercise the independent daily-limit admission path.
+    connection = store._connect()
+    try:
+        connection.execute(
+            "DELETE FROM evm_chain_pauses WHERE chain_id = '11155111'"
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    next_operation = store.begin_evm_gateway_operation(
+        policy_id,
+        make_transaction(nonce=8),
+        AGENT_TOKEN,
+        "daily-limit-after-reinclusion",
+    )
+    assert next_operation is not None
+    assert next_operation["allowed"] is False
+
+
+def test_same_tx_reinclusion_refuses_wrong_active_incident_without_writes(tmp_path):
+    store, policy_id = make_store(tmp_path / "same-tx-wrong-incident.db")
+    operation = submit_and_claim(store, policy_id, key="same-tx-wrong-incident")
+    settlement = store.settle_evm_authorization(
+        operation["operation_id"], TX_HASH, _make_previous_day_verifier()
+    )
+    assert settlement is not None
+    incident = store.record_evm_finality_incident(
+        settlement["settlement_id"],
+        "SETTLEMENT_INCLUSION_CHANGED",
+        {"error_code": "BLOCK_HASH_MISMATCH"},
+    )
+    wrong_incident = str(uuid.uuid4())
+
+    with pytest.raises(RuntimeError, match="exact active Sepolia pause"):
+        store.resolve_evm_same_tx_reinclusion(
+            settlement["settlement_id"],
+            wrong_incident,
+            _make_reincluded_verifier(),
+            "owner-api",
+            "wrong-active-incident",
+        )
+
+    connection = store._connect()
+    try:
+        revisions = connection.execute(
+            "SELECT COUNT(*) FROM evm_settlement_revisions WHERE settlement_id = ?",
+            (settlement["settlement_id"],),
+        ).fetchone()[0]
+        entries = connection.execute(
+            "SELECT COUNT(*) FROM evm_accounting_entries WHERE settlement_id = ?",
+            (settlement["settlement_id"],),
+        ).fetchone()[0]
+        pause = connection.execute(
+            "SELECT incident_id FROM evm_chain_pauses WHERE chain_id = '11155111'"
+        ).fetchone()
+    finally:
+        connection.close()
+    assert revisions == 1
+    assert entries == 0
+    assert pause["incident_id"] == incident["incident_id"]
