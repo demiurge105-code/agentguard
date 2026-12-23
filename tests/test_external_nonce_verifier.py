@@ -385,3 +385,18 @@ def test_missing_nonce_search_start_block_fails_closed():
         verifier.verify_competing_nonce_evidence(accepted)
 
     assert error.value.code is RPCErrorCode.NONCE_SEARCH_RANGE_INVALID
+
+
+
+def test_accepted_transaction_and_competitor_cannot_both_be_canonical():
+    accepted, first, second = _providers()
+    _switch_to_competing_branch(first, second)
+    for provider in (first, second):
+        provider.full_blocks[90] = (
+            RPCBlockTransaction(ACCEPTED_HASH, SENDER, 7, SEPOLIA_CHAIN_ID),
+        )
+
+    with pytest.raises(RPCProviderError) as error:
+        _verifier(first, second).verify_competing_nonce_evidence(accepted)
+
+    assert error.value.code is RPCErrorCode.NONCE_SEARCH_AMBIGUOUS
