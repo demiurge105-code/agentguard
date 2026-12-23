@@ -830,6 +830,11 @@ class ChainStateVerifier:
             or first_tx.max_priority_fee_per_gas > first_tx.max_fee_per_gas
         ):
             raise RPCProviderError(RPCErrorCode.INVALID_RPC_RESPONSE, "verifier")
+        maximum_debit = (
+            first_tx.value + first_tx.gas_limit * first_tx.max_fee_per_gas
+        )
+        if maximum_debit > _MAX_UINT256:
+            raise RPCProviderError(RPCErrorCode.INVALID_RPC_RESPONSE, "verifier")
 
         receipts = tuple(
             provider.get_transaction_receipt(tx_hash, self._timeout(deadline))
