@@ -96,6 +96,8 @@ class EVMFinalityWatcher:
                         "transaction_hash": row["tx_hash"],
                         "accepted_checkpoint_number": str(row["accepted_checkpoint_number"]),
                         "accepted_checkpoint_hash": row["accepted_checkpoint_hash"],
+                        **({"revision_id": row["revision_id"]} if row["revision_id"] is not None else {}),
+                        **({"revision_number": str(row["revision_number"])} if row["revision_number"] is not None else {}),
                         "provider_observations": "[]",
                         "observed_at": timestamp,
                     },
@@ -132,6 +134,8 @@ class EVMFinalityWatcher:
                         "transaction_hash": row["tx_hash"],
                         "accepted_checkpoint_number": str(row["accepted_checkpoint_number"]),
                         "accepted_checkpoint_hash": row["accepted_checkpoint_hash"],
+                        **({"revision_id": row["revision_id"]} if row["revision_id"] is not None else {}),
+                        **({"revision_number": str(row["revision_number"])} if row["revision_number"] is not None else {}),
                         "provider_observations": json.dumps(
                             [
                                 {
@@ -208,6 +212,8 @@ class EVMFinalityWatcher:
                         "transaction_hash": row["tx_hash"],
                         "accepted_checkpoint_number": str(row["accepted_checkpoint_number"]),
                         "accepted_checkpoint_hash": row["accepted_checkpoint_hash"],
+                        **({"revision_id": row["revision_id"]} if row["revision_id"] is not None else {}),
+                        **({"revision_number": str(row["revision_number"])} if row["revision_number"] is not None else {}),
                         "provider_observations": "[]",
                         "observed_at": timestamp,
                     },
@@ -236,6 +242,8 @@ class EVMFinalityWatcher:
                         "transaction_hash": row["tx_hash"],
                         "accepted_checkpoint_number": str(row["accepted_checkpoint_number"]),
                         "accepted_checkpoint_hash": row["accepted_checkpoint_hash"],
+                        **({"revision_id": row["revision_id"]} if row["revision_id"] is not None else {}),
+                        **({"revision_number": str(row["revision_number"])} if row["revision_number"] is not None else {}),
                         "provider_observations": json.dumps(
                             [
                                 {

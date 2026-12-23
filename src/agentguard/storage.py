@@ -1749,16 +1749,89 @@ class SQLitePolicyStore:
                 except RuntimeError:
                     transaction = None
                     snapshot_error = "invalid_persisted_authorization"
+                revision_id = None
+                revision_number = None
+                if snapshot_error is None:
+                    revisions = connection.execute(
+                        """SELECT * FROM evm_settlement_revisions
+                        WHERE settlement_id = ? ORDER BY revision_number""",
+                        (row["settlement_id"],),
+                    ).fetchall()
+                    if not revisions:
+                        snapshot_error = "missing_persisted_revision_chain"
+                    else:
+                        previous = None
+                        invariant_fields = ("chain_id", "sender", "nonce", "tx_hash", "tx_digest")
+                        baseline_fields = (
+                            "chain_id", "tx_hash", "receipt_block_number",
+                            "receipt_block_hash", "accepted_checkpoint_number",
+                            "accepted_checkpoint_hash", "evidence_json",
+                        )
+                        base_mismatch = any(
+                            str(revisions[0][field]) != str(row[field])
+                            for field in baseline_fields
+                        )
+                        valid_chain = not base_mismatch
+                        for expected_number, revision in enumerate(revisions):
+                            if (
+                                revision["revision_number"] != expected_number
+                                or (expected_number == 0 and (
+                                    revision["revision_id"] != f"rev0:{row['settlement_id']}"
+                                    or revision["previous_revision_id"] is not None
+                                    or revision["resolution_type"] != "INITIAL_SETTLEMENT"
+                                ))
+                                or (expected_number > 0 and (
+                                    revision["previous_revision_id"] != previous["revision_id"]
+                                    or revision["revision_id"] == previous["revision_id"]
+                                    or revision["resolution_type"] not in (
+                                        "ORIGINAL_STILL_CANONICAL", "SAME_TX_REINCLUDED"
+                                    )
+                                    or not revision["incident_id"]
+                                    or not revision["resolution_id"]
+                                ))
+                                or any(
+                                    revision[field] != revisions[0][field]
+                                    for field in invariant_fields
+                                )
+                            ):
+                                valid_chain = False
+                                break
+                            try:
+                                persisted_evidence = json.loads(revision["evidence_json"])
+                                if not isinstance(persisted_evidence, dict):
+                                    valid_chain = False
+                                    break
+                            except (TypeError, ValueError):
+                                valid_chain = False
+                                break
+                            previous = revision
+                        if not valid_chain:
+                            snapshot_error = "invalid_persisted_revision_chain"
+                        else:
+                            latest = revisions[-1]
+                            revision_id = latest["revision_id"]
+                            revision_number = int(latest["revision_number"])
+                            row_checkpoint_number = int(latest["accepted_checkpoint_number"])
+                            row_checkpoint_hash = latest["accepted_checkpoint_hash"]
+                            row_inclusion_number = int(latest["receipt_block_number"])
+                            row_inclusion_hash = latest["receipt_block_hash"]
+                if snapshot_error is not None:
+                    row_checkpoint_number = int(row["accepted_checkpoint_number"])
+                    row_checkpoint_hash = row["accepted_checkpoint_hash"]
+                    row_inclusion_number = int(row["receipt_block_number"])
+                    row_inclusion_hash = row["receipt_block_hash"]
                 results.append({
                     "settlement_rowid": int(row["settlement_rowid"]),
                     "settlement_id": row["settlement_id"],
                     "operation_id": row["settlement_operation_id"],
                     "chain_id": int(row["settlement_chain_id"]),
                     "tx_hash": row["tx_hash"],
-                    "receipt_block_number": int(row["receipt_block_number"]),
-                    "receipt_block_hash": row["receipt_block_hash"],
-                    "accepted_checkpoint_number": int(row["accepted_checkpoint_number"]),
-                    "accepted_checkpoint_hash": row["accepted_checkpoint_hash"],
+                    "receipt_block_number": row_inclusion_number,
+                    "receipt_block_hash": row_inclusion_hash,
+                    "accepted_checkpoint_number": row_checkpoint_number,
+                    "accepted_checkpoint_hash": row_checkpoint_hash,
+                    "revision_id": revision_id,
+                    "revision_number": revision_number,
                     "transaction": transaction,
                     "snapshot_error": snapshot_error,
                 })
@@ -2638,7 +2711,9 @@ class SQLitePolicyStore:
             evidence, ensure_ascii=True, separators=(",", ":"), sort_keys=True
         )
         incident_material = json.dumps(
-            [settlement_id, incident_type, evidence.get("error_code", ""),
+            [settlement_id, evidence.get("revision_id", ""),
+             evidence.get("revision_number", ""), incident_type,
+             evidence.get("error_code", ""),
              evidence.get("observed_checkpoint_hash", ""),
              evidence.get("observed_inclusion_hash", ""),
              evidence.get("provider_observations", "")],
@@ -2655,6 +2730,25 @@ class SQLitePolicyStore:
             ).fetchone()
             if settlement is None:
                 raise ValueError("Accepted EVM settlement was not found.")
+            expected_revision_id = evidence.get("revision_id")
+            expected_revision_number = evidence.get("revision_number")
+            if (expected_revision_id is None) != (expected_revision_number is None):
+                raise ValueError("Incident revision identity is incomplete.")
+            if expected_revision_id is not None:
+                latest_revision = connection.execute(
+                    """SELECT revision_id, revision_number
+                    FROM evm_settlement_revisions
+                    WHERE settlement_id = ? ORDER BY revision_number DESC LIMIT 1""",
+                    (settlement_id,),
+                ).fetchone()
+                if (
+                    latest_revision is None
+                    or latest_revision["revision_id"] != expected_revision_id
+                    or str(latest_revision["revision_number"]) != expected_revision_number
+                ):
+                    raise RuntimeError(
+                        "Settlement revision changed during finality observation; refusing stale incident."
+                    )
             inserted = connection.execute(
                 """INSERT OR IGNORE INTO evm_chain_incidents (
                     incident_id, chain_id, settlement_id, incident_type,
