@@ -2552,7 +2552,10 @@ class SQLitePolicyStore:
         reason: str,
         now: datetime | None = None,
     ) -> dict[str, object]:
-        """Append the operator resolution and remove the pause in one atomic transaction."""
+        """Retired generic pause-release operation; never bypass outcome-specific resolution."""
+        raise RuntimeError(
+            "Generic EVM finality pause release is disabled; use the outcome-specific fail-closed recovery path."
+        )
         if not isinstance(expected_pause_incident_id, str) or not expected_pause_incident_id:
             raise ValueError("expected_pause_incident_id must be non-empty.")
         if not isinstance(expected_snapshot_digest, str) or not re.fullmatch(
