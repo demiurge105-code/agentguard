@@ -134,6 +134,8 @@ class ReorgEvidenceResult:
             raise ValueError("Observed evidence must be fresh and internally consistent.")
         if self.accepted.chain_state.provider_ids != self.observed.chain_state.provider_ids:
             raise ValueError("Accepted and observed evidence must use the same provider pair.")
+        if self.observed.chain_state.checkpoint_number < self.accepted.chain_state.checkpoint_number:
+            raise ValueError("Observed finalized checkpoint cannot roll back below the accepted checkpoint.")
         if not _same_transaction_body(self.accepted.transaction, self.observed.transaction):
             raise ValueError("Observed transaction does not match the accepted signed transaction.")
         same_inclusion = (
@@ -199,6 +201,8 @@ class ReorgEvidenceResult:
             return cls(ReorgOutcome.UNRESOLVED, accepted, reason_code="OBSERVATION_STALE_OR_INVALID")
         if accepted.chain_state.provider_ids != observed.chain_state.provider_ids:
             return cls(ReorgOutcome.UNRESOLVED, accepted, reason_code="PROVIDER_PAIR_MISMATCH")
+        if observed.chain_state.checkpoint_number < accepted.chain_state.checkpoint_number:
+            return cls(ReorgOutcome.UNRESOLVED, accepted, reason_code="FINALIZED_CHECKPOINT_ROLLBACK")
         if not _same_transaction_body(accepted.transaction, observed.transaction):
             return cls(ReorgOutcome.UNRESOLVED, accepted, reason_code="TRANSACTION_IDENTITY_MISMATCH")
 
