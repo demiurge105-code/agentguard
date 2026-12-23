@@ -1051,7 +1051,10 @@ def test_reconciliation_completion_rejects_linked_state_change_after_check(tmp_p
     finally:
         connection.close()
 
-    with pytest.raises(RuntimeError, match="snapshot changed"):
+    changed_snapshot = store.get_evm_finality_reconciliation_snapshot()
+    assert changed_snapshot["snapshot_digest"] != snapshot["snapshot_digest"]
+
+    with pytest.raises(RuntimeError, match="Generic EVM finality pause release is disabled"):
         store.complete_evm_finality_reconciliation(
             expected_pause_incident_id=pause_incident_id,
             expected_snapshot_digest=snapshot["snapshot_digest"],
