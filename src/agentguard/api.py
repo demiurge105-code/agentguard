@@ -930,8 +930,12 @@ def create_app(
         data: EVMFinalityReconciliationInput,
         credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
     ) -> dict[str, object]:
-        """Explicitly reverify every accepted Sepolia settlement before owner resume."""
+        """Retired generic resume path; only outcome-specific reconciliation may unpause."""
         require_admin(credentials)
+        raise HTTPException(
+            status_code=409,
+            detail="Generic finality reconciliation is disabled; use the outcome-specific fail-closed recovery path.",
+        )
         if finality_verifier is None:
             raise HTTPException(
                 status_code=503,

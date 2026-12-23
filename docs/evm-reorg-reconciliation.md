@@ -1,6 +1,6 @@
 # EVM post-finality reorganization recovery design
 
-**Status:** Read-only evidence models and candidate verifiers implemented; runtime recovery and accounting reconciliation remain unimplemented.  
+**Status:** Read-only evidence models and candidate verifiers implemented; same-transaction re-inclusion accounting is implemented; safe pause release remains unavailable.  
 **Scope:** Sepolia, chain ID `11155111`, current native-ETH Type 2 transaction model.  
 **Related:** Issue #118; settlement/finality control plane in PRs #114 and #115.
 
@@ -10,7 +10,7 @@ This document defines the recovery contract required before AgentGuard adds a Si
 
 The current `evm_settlements` row is immutable and stores the first accepted finalized evidence: transaction hash, receipt outcome, actual debit, inclusion block, and accepted finalized checkpoint. The watcher rechecks those exact inclusion and checkpoint hashes. A mismatch correctly creates an incident and a durable chain pause.
 
-The current owner reconciliation path re-verifies every settlement against those original hashes. It can clear a transient provider incident when the original evidence is still canonical. It cannot accept a new canonical inclusion after a genuine reorganization. It also hashes settlement rows and authorization snapshots, but does not independently bind the related `daily_reservations`, `evm_nonce_occupancies`, or future accounting-correction state into the reconciliation snapshot.
+The legacy owner reconciliation path previously re-verified every settlement against those original hashes and could clear a transient provider incident. It has now been retired because it used immutable base anchors and a generic pause-release operation; it cannot safely handle later evidence revisions. It also hashes settlement rows and authorization snapshots, but does not independently bind the related `daily_reservations`, `evm_nonce_occupancies`, or future accounting-correction state into the reconciliation snapshot.
 
 **Do not weaken the existing verifier to make reorgs pass.** A changed hash must not be treated as a successful recheck. Recovery needs a separate, evidence-classifying workflow and append-only records.
 
@@ -270,3 +270,12 @@ The method is idempotent for a validated key. A retry reconstructs the accepted 
 `operator_principal` is recorded as audit attribution only. It is not proof of a distinct human identity or an authorization mechanism; the existing shared owner API principal and lack of RBAC remain architectural limitations. The dual-provider result remains corroborating RPC evidence, not a consensus proof.
 
 This slice supports only same-transaction re-inclusion for the currently supported Type 2 native-transfer shape. `NONCE_CONSUMED_EXTERNALLY`, `ORIGINAL_STILL_CANONICAL` runtime resolution, arbitrary contract calls, external debit attribution, reservation/nonce transitions, incident closure, chain unpause, signing, and broadcasting remain unresolved or explicitly out of scope.
+
+
+## 13. Legacy generic pause-release path retired
+
+The legacy `POST /gateway/evm/finality/reconcile` endpoint and its direct storage completion method are disabled. They rechecked immutable base settlement anchors and then removed the chain pause through a generic all-settlements completion flow. That behavior predates revision-aware monitoring and outcome-specific incident resolution.
+
+The endpoint now returns HTTP 409 after owner authentication. The storage completion method also fails closed when called directly. Existing inspection and incident-history APIs remain read-only. This intentionally means the current MVP has no supported path to unpause Sepolia until a dedicated resolution operation proves a specific outcome against the latest accepted revision, binds the exact active incident/pause, checks that no other unresolved incident remains, and commits the revision/incident/audit/pause transition atomically.
+
+Do not restore generic pause deletion as a workaround. Dual-provider RPC agreement remains corroborating evidence, not cryptographic consensus proof.

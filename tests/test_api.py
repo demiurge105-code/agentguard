@@ -1757,25 +1757,24 @@ async def test_evm_finality_inspection_is_owner_only_and_returns_bounded_inciden
 
 
 @pytest.mark.anyio
-async def test_evm_finality_reconciliation_requires_owner_auth_and_dual_provider_config(
+async def test_evm_finality_reconciliation_legacy_route_is_disabled_after_owner_auth(
     app, admin_token
 ):
     payload = {
         "incident_id": "active-incident",
-        "reason": "Reviewed provider observations and accepted settlement history.",
+        "reason": "Legacy route retirement test.",
     }
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         denied = await client.post("/gateway/evm/finality/reconcile", json=payload)
-        unavailable = await client.post(
+        retired = await client.post(
             "/gateway/evm/finality/reconcile",
             json=payload,
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
     assert denied.status_code == 401
-    assert unavailable.status_code == 503
-    assert "not configured" in unavailable.json()["detail"]
-
+    assert retired.status_code == 409
+    assert "disabled" in retired.json()["detail"]
 
 def test_sepolia_finality_verifier_rejects_same_provider_endpoint(monkeypatch):
     monkeypatch.setenv(

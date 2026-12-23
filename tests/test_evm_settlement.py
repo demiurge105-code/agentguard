@@ -578,77 +578,25 @@ def _pause_settled_operation_for_reconciliation(store, operation):
     return settlement["settlement_id"], state["active_pause"]["incident_id"]
 
 
-def test_manual_finality_reconciliation_requires_each_settlement_check_and_appends_resolution(
-    tmp_path,
-):
-    store, policy_id = make_store(tmp_path / "manual-reconciliation.db")
-    operation = submit_and_claim(store, policy_id, key="manual-reconciliation")
+def test_legacy_manual_finality_completion_is_disabled_and_keeps_pause(tmp_path):
+    store, policy_id = make_store(tmp_path / "manual-reconciliation-disabled.db")
+    operation = submit_and_claim(store, policy_id, key="manual-reconciliation-disabled")
     store.settle_evm_authorization(operation["operation_id"], TX_HASH, make_verifier())
-    settlement_id, pause_incident_id = _pause_settled_operation_for_reconciliation(
-        store, operation
-    )
+    _, pause_incident_id = _pause_settled_operation_for_reconciliation(store, operation)
     snapshot = store.get_evm_finality_reconciliation_snapshot()
-    assert snapshot["complete"] is True
-    assert snapshot["settlement_count"] == 1
 
-    reconciliation_id = uuid.uuid4().hex
-    with pytest.raises(RuntimeError, match="Every accepted settlement"):
+    with pytest.raises(RuntimeError, match="Generic EVM finality pause release is disabled"):
         store.complete_evm_finality_reconciliation(
             expected_pause_incident_id=pause_incident_id,
             expected_snapshot_digest=snapshot["snapshot_digest"],
             expected_incident_watermark=snapshot["incident_watermark"],
-            reconciliation_id=reconciliation_id,
+            reconciliation_id=uuid.uuid4().hex,
             verified_settlement_count=1,
             actor_id="owner-api",
-            reason="Operator inspected the incident and requested a recheck.",
+            reason="Attempt legacy generic pause release.",
         )
 
-    verified = make_verifier().verify_persisted_settlement(
-        TX_HASH,
-        snapshot["settlements"][0]["transaction"],
-        snapshot["settlements"][0]["accepted_checkpoint_number"],
-        snapshot["settlements"][0]["accepted_checkpoint_hash"],
-        snapshot["settlements"][0]["receipt_block_number"],
-        snapshot["settlements"][0]["receipt_block_hash"],
-    )
-    store.record_evm_finality_reconciliation_check(
-        reconciliation_id=reconciliation_id,
-        settlement_id=settlement_id,
-        expected_pause_incident_id=pause_incident_id,
-        expected_snapshot_digest=snapshot["snapshot_digest"],
-        expected_incident_watermark=snapshot["incident_watermark"],
-        evidence={
-            "transaction_hash": TX_HASH,
-            "verified_checkpoint_number": str(verified.chain_state.checkpoint_number),
-            "verified_checkpoint_hash": verified.chain_state.checkpoint_hash,
-            "provider_ids": json.dumps(verified.chain_state.provider_ids),
-            "finalized_heights": json.dumps(verified.chain_state.finalized_heights),
-            "verified_inclusion_number": str(verified.inclusion_block.number),
-            "verified_inclusion_hash": verified.inclusion_block.block_hash,
-            "observed_at": verified.chain_state.observed_at.isoformat(),
-        },
-    )
-
-    result = store.complete_evm_finality_reconciliation(
-        expected_pause_incident_id=pause_incident_id,
-        expected_snapshot_digest=snapshot["snapshot_digest"],
-        expected_incident_watermark=snapshot["incident_watermark"],
-        reconciliation_id=reconciliation_id,
-        verified_settlement_count=1,
-        actor_id="owner-api",
-        reason="Operator inspected the incident and requested a recheck.",
-    )
-
-    assert result["resumed"] is True
-    state = store.get_evm_finality_control_state(limit=10)
-    assert state["active_pause"] is None
-    resolution = next(
-        item for item in state["incidents"]
-        if item["incident_type"] == "MANUAL_RECONCILIATION_RESOLVED"
-    )
-    assert resolution["evidence"]["actor_id"] == "owner-api"
-    assert resolution["evidence"]["reason"] == "Operator inspected the incident and requested a recheck."
-
+    assert store.get_evm_finality_control_state()["active_pause"]["incident_id"] == pause_incident_id
 
 def test_new_incident_during_manual_reconciliation_prevents_resume(tmp_path):
     store, policy_id = make_store(tmp_path / "manual-reconciliation-race.db")
@@ -687,9 +635,9 @@ def test_new_incident_during_manual_reconciliation_prevents_resume(tmp_path):
     assert store.get_evm_finality_control_state()["active_pause"] is not None
 
 
-def test_owner_api_can_resume_only_after_full_dual_provider_reconciliation(tmp_path):
-    store, policy_id = make_store(tmp_path / "manual-reconciliation-api.db")
-    operation = submit_and_claim(store, policy_id, key="manual-reconciliation-api")
+def test_owner_api_cannot_use_legacy_generic_reconciliation_to_unpause(tmp_path):
+    store, policy_id = make_store(tmp_path / "manual-reconciliation-api-disabled.db")
+    operation = submit_and_claim(store, policy_id, key="manual-reconciliation-api-disabled")
     store.settle_evm_authorization(operation["operation_id"], TX_HASH, make_verifier())
     _, pause_incident_id = _pause_settled_operation_for_reconciliation(store, operation)
     app = create_app(store, "owner-admin-token", make_verifier())
@@ -697,26 +645,18 @@ def test_owner_api_can_resume_only_after_full_dual_provider_reconciliation(tmp_p
     with TestClient(app) as client:
         denied = client.post(
             "/gateway/evm/finality/reconcile",
-            json={
-                "incident_id": pause_incident_id,
-                "reason": "Reviewed the incident and rechecked the accepted settlement.",
-            },
+            json={"incident_id": pause_incident_id, "reason": "Legacy path test."},
         )
-        resumed = client.post(
+        retired = client.post(
             "/gateway/evm/finality/reconcile",
-            json={
-                "incident_id": pause_incident_id,
-                "reason": "Reviewed the incident and rechecked the accepted settlement.",
-            },
+            json={"incident_id": pause_incident_id, "reason": "Legacy path test."},
             headers={"Authorization": "Bearer owner-admin-token"},
         )
 
     assert denied.status_code == 401
-    assert resumed.status_code == 200
-    assert resumed.json()["status"] == "RESUMED"
-    assert resumed.json()["verified_settlement_count"] == 1
-    assert store.get_evm_finality_control_state()["active_pause"] is None
-
+    assert retired.status_code == 409
+    assert "disabled" in retired.json()["detail"]
+    assert store.get_evm_finality_control_state()["active_pause"]["incident_id"] == pause_incident_id
 
 def test_durable_finality_watcher_persists_cursor_and_fences_concurrent_workers(tmp_path):
     store, policy_id = make_store(tmp_path / "durable-watcher.db")
@@ -1111,7 +1051,10 @@ def test_reconciliation_completion_rejects_linked_state_change_after_check(tmp_p
     finally:
         connection.close()
 
-    with pytest.raises(RuntimeError, match="snapshot changed"):
+    changed_snapshot = store.get_evm_finality_reconciliation_snapshot()
+    assert changed_snapshot["snapshot_digest"] != snapshot["snapshot_digest"]
+
+    with pytest.raises(RuntimeError, match="Generic EVM finality pause release is disabled"):
         store.complete_evm_finality_reconciliation(
             expected_pause_incident_id=pause_incident_id,
             expected_snapshot_digest=snapshot["snapshot_digest"],
