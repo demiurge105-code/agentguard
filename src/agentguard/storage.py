@@ -4071,6 +4071,7 @@ class SQLitePolicyStore:
                     persisted_evidence["chain_id"] != 11155111
                     or persisted_evidence["checkpoint_number"] != int(revision["accepted_checkpoint_number"])
                     or persisted_evidence["checkpoint_hash"] != revision["accepted_checkpoint_hash"]
+                    or persisted_evidence["verifier_version"] != revision["verifier_version"]
                     or transaction_data != expected_transaction_data
                     or state_provider_ids != (
                         revision["primary_provider_id"], revision["secondary_provider_id"]
