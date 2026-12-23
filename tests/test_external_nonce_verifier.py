@@ -1,3 +1,4 @@
+from dataclasses import replace
 from datetime import datetime, timezone
 
 import pytest
@@ -131,6 +132,7 @@ def _providers():
 
 def _switch_to_competing_branch(first, second, *, candidate=None):
     candidate = candidate or _tx(COMPETING_HASH, 85, value=999)
+    candidate = replace(candidate, block_hash=_block_hash(candidate.block_number + 1000))
     receipt = _receipt(candidate, status=0)
     for provider in (first, second):
         provider.height = 110
