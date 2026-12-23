@@ -263,3 +263,123 @@ def test_external_outcome_cannot_be_constructed_without_competing_evidence():
 
     with pytest.raises(ValueError, match="verified competing-transaction evidence"):
         ReorgEvidenceResult(ReorgOutcome.NONCE_CONSUMED_EXTERNALLY, accepted)
+
+
+
+def test_candidate_above_finalized_checkpoint_is_rejected():
+    accepted, first, second = _providers()
+    candidate, _ = _switch_to_competing_branch(first, second)
+    above = _tx(COMPETING_HASH, 111)
+    for provider in (first, second):
+        provider.transactions = {COMPETING_HASH: above}
+        provider.receipts = {COMPETING_HASH: _receipt(above)}
+
+    with pytest.raises(RPCProviderError) as error:
+        _verifier(first, second).verify_competing_nonce_evidence(accepted)
+
+    assert error.value.code is RPCErrorCode.INVALID_RPC_RESPONSE
+
+
+def test_unsupported_competing_transaction_type_fails_closed():
+    accepted, first, second = _providers()
+    candidate = _tx(COMPETING_HASH, 85)
+    candidate = RPCTransaction(
+        transaction_hash=candidate.transaction_hash,
+        block_number=candidate.block_number,
+        block_hash=candidate.block_hash,
+        sender=candidate.sender,
+        recipient=candidate.recipient,
+        nonce=candidate.nonce,
+        value=candidate.value,
+        transaction_type=1,
+        gas_limit=candidate.gas_limit,
+        max_fee_per_gas=candidate.max_fee_per_gas,
+        max_priority_fee_per_gas=candidate.max_priority_fee_per_gas,
+        data=candidate.data,
+        access_list=(),
+        chain_id=SEPOLIA_CHAIN_ID,
+    )
+    _switch_to_competing_branch(first, second, candidate=candidate)
+
+    with pytest.raises(RPCProviderError) as error:
+        _verifier(first, second).verify_competing_nonce_evidence(accepted)
+
+    assert error.value.code is RPCErrorCode.INVALID_RPC_RESPONSE
+
+
+def test_competing_transaction_maximum_debit_overflow_fails_closed():
+    accepted, first, second = _providers()
+    candidate = _tx(
+        COMPETING_HASH, 85,
+        value=(1 << 256) - 1,
+    )
+    candidate = RPCTransaction(
+        transaction_hash=candidate.transaction_hash,
+        block_number=candidate.block_number,
+        block_hash=candidate.block_hash,
+        sender=candidate.sender,
+        recipient=candidate.recipient,
+        nonce=candidate.nonce,
+        value=candidate.value,
+        transaction_type=2,
+        gas_limit=(1 << 256) - 1,
+        max_fee_per_gas=(1 << 256) - 1,
+        max_priority_fee_per_gas=1,
+        data="0x",
+        access_list=(),
+        chain_id=SEPOLIA_CHAIN_ID,
+    )
+    _switch_to_competing_branch(first, second, candidate=candidate)
+
+    with pytest.raises(RPCProviderError) as error:
+        _verifier(first, second).verify_competing_nonce_evidence(accepted)
+
+    assert error.value.code is RPCErrorCode.INVALID_RPC_RESPONSE
+
+
+def test_competing_receipt_disagreement_fails_closed():
+    accepted, first, second = _providers()
+    candidate, _ = _switch_to_competing_branch(first, second)
+    second.receipts[COMPETING_HASH] = _receipt(candidate, status=1)
+
+    with pytest.raises(RPCProviderError) as error:
+        _verifier(first, second).verify_competing_nonce_evidence(accepted)
+
+    assert error.value.code is RPCErrorCode.RECEIPT_MISMATCH
+
+
+def test_candidate_block_reorg_during_final_recheck_fails_closed():
+    accepted, first, second = _providers()
+    _switch_to_competing_branch(first, second)
+    original = first.get_block_transactions
+    reads = 0
+
+    def change_on_final_read(number, timeout=None):
+        nonlocal reads
+        observed = original(number, timeout)
+        if number == 85:
+            reads += 1
+            if reads >= 2:
+                changed = RPCBlock(number, _block_hash(number + 5000), NOW)
+                return RPCBlockTransactions(changed, observed.transactions)
+        return observed
+
+    first.get_block_transactions = change_on_final_read
+
+    with pytest.raises(RPCProviderError) as error:
+        _verifier(first, second).verify_competing_nonce_evidence(accepted)
+
+    assert error.value.code is RPCErrorCode.BLOCK_HASH_MISMATCH
+
+
+def test_missing_nonce_search_start_block_fails_closed():
+    accepted, first, second = _providers()
+    _switch_to_competing_branch(first, second)
+    verifier = ChainStateVerifier(
+        first, second, VerifierConfig(max_provider_lag_blocks=0)
+    )
+
+    with pytest.raises(RPCProviderError) as error:
+        verifier.verify_competing_nonce_evidence(accepted)
+
+    assert error.value.code is RPCErrorCode.NONCE_SEARCH_RANGE_INVALID
