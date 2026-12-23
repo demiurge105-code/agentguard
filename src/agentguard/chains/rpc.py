@@ -1136,6 +1136,7 @@ class ChainStateVerifier:
                     or item.max_priority_fee_per_gas != accepted.transaction.max_priority_fee_per_gas
                     or item.data != accepted.transaction.data
                     or item.access_list != accepted.transaction.access_list
+                    or item.chain_id != SEPOLIA_CHAIN_ID
                     or (
                         accepted.transaction.chain_id is not None
                         and item.chain_id != accepted.transaction.chain_id
