@@ -35,29 +35,35 @@ def _same_transaction_body(left, right) -> bool:
     )
 
 
-def _fresh_dual_provider_observation(
-    evidence: VerifiedSettlementEvidence,
-    *,
-    max_age_seconds: int,
-    now: datetime,
-) -> bool:
+def _consistent_dual_provider_evidence(evidence: VerifiedSettlementEvidence) -> bool:
     state = evidence.chain_state
-    observed_at = state.observed_at
     return (
         state.chain_id == 11155111
         and len(state.provider_ids) == 2
         and state.provider_ids[0] != state.provider_ids[1]
         and state.checkpoint_number == min(state.finalized_heights)
-        and observed_at.tzinfo is not None
-        and observed_at.utcoffset() is not None
-        and observed_at <= now + timedelta(seconds=60)
-        and (now - observed_at).total_seconds() <= max_age_seconds
         and evidence.inclusion_block.number <= state.checkpoint_number
         and evidence.transaction.transaction_hash == evidence.receipt.transaction_hash
         and evidence.transaction.block_number == evidence.receipt.block_number
         and evidence.transaction.block_hash == evidence.receipt.block_hash
         and evidence.receipt.block_number == evidence.inclusion_block.number
         and evidence.receipt.block_hash == evidence.inclusion_block.block_hash
+    )
+
+
+def _fresh_dual_provider_observation(
+    evidence: VerifiedSettlementEvidence,
+    *,
+    max_age_seconds: int,
+    now: datetime,
+) -> bool:
+    observed_at = evidence.chain_state.observed_at
+    return (
+        _consistent_dual_provider_evidence(evidence)
+        and observed_at.tzinfo is not None
+        and observed_at.utcoffset() is not None
+        and observed_at <= now + timedelta(seconds=60)
+        and (now - observed_at).total_seconds() <= max_age_seconds
     )
 
 
@@ -97,10 +103,8 @@ class ReorgEvidenceResult:
         if not isinstance(self.observed, VerifiedSettlementEvidence):
             raise ValueError("Positive evidence results require verified observed evidence.")
         now = datetime.now(timezone.utc)
-        if not _fresh_dual_provider_observation(
-            self.accepted, max_age_seconds=86400, now=now
-        ):
-            raise ValueError("Accepted evidence must contain a valid dual-provider observation.")
+        if not _consistent_dual_provider_evidence(self.accepted):
+            raise ValueError("Accepted evidence must be internally consistent dual-provider evidence.")
         if not _fresh_dual_provider_observation(
             self.observed, max_age_seconds=1800, now=now
         ):
@@ -157,10 +161,8 @@ class ReorgEvidenceResult:
                 accepted,
                 reason_code="NO_VERIFIED_OBSERVATION",
             )
-        if not _fresh_dual_provider_observation(
-            accepted, max_age_seconds=86400, now=timestamp
-        ):
-            return cls(ReorgOutcome.UNRESOLVED, accepted, reason_code="ACCEPTED_EVIDENCE_STALE")
+        if not _consistent_dual_provider_evidence(accepted):
+            return cls(ReorgOutcome.UNRESOLVED, accepted, reason_code="ACCEPTED_EVIDENCE_INVALID")
         if not _fresh_dual_provider_observation(
             observed, max_age_seconds=max_age_seconds, now=timestamp
         ):
