@@ -410,6 +410,44 @@ def test_malformed_legacy_evidence_rolls_back_reorg_schema_migration(tmp_path):
         connection.close()
 
 
+
+def test_v2_schema_migrates_to_append_only_incident_resolution_ledger(tmp_path):
+    path = tmp_path / "reorg-v2-to-v3.db"
+    _seed_v1_settlement_database(path)
+    SQLitePolicyStore(path)
+
+    connection = sqlite3.connect(path)
+    try:
+        connection.execute("DROP TABLE evm_incident_resolutions")
+        connection.execute(
+            "UPDATE evm_settlement_schema_versions SET version = 2 "
+            "WHERE component = 'evm_reorg_reconciliation'"
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    SQLitePolicyStore(path)
+    connection = sqlite3.connect(path)
+    try:
+        assert connection.execute(
+            "SELECT version FROM evm_settlement_schema_versions "
+            "WHERE component = 'evm_reorg_reconciliation'"
+        ).fetchone() == (3,)
+        columns = {
+            row[1] for row in connection.execute(
+                "PRAGMA table_info(evm_incident_resolutions)"
+            )
+        }
+        assert {
+            "resolution_id", "incident_id", "settlement_id", "revision_id",
+            "resolution_type", "evidence_digest", "idempotency_key",
+        }.issubset(columns)
+    finally:
+        connection.close()
+
+
+
 def test_unsupported_reorg_schema_version_fails_closed(tmp_path):
     path = tmp_path / "unsupported-reorg-schema.db"
     _seed_v1_settlement_database(path)
