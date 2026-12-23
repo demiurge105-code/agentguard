@@ -1,6 +1,6 @@
 # EVM post-finality reorganization recovery design
 
-**Status:** Proposed design; not implemented.  
+**Status:** Read-only evidence models and candidate verifiers implemented; runtime recovery and accounting reconciliation remain unimplemented.  
 **Scope:** Sepolia, chain ID `11155111`, current native-ETH Type 2 transaction model.  
 **Related:** Issue #118; settlement/finality control plane in PRs #114 and #115.
 
@@ -236,3 +236,16 @@ The implementation must add tests for:
 7. Keep `UNRESOLVED` as a permanent fail-closed outcome until fresh evidence supports a later explicit attempt.
 
 Do not start Signer/Broadcaster implementation until this design is reviewed, the unresolved provider-lookup and operator-identity decisions are accepted, and the required tests pass.
+
+
+## 11. Current read-only evidence implementation
+
+The current code now includes separate read-only evidence paths:
+
+- verify_reorg_candidate_evidence(accepted) rechecks the originally accepted transaction after a possible reorganization without requiring the old checkpoint hash to remain canonical.
+- verify_competing_nonce_evidence(accepted) performs bounded full-block transaction discovery for a different transaction with the same sender and nonce, then independently verifies its transaction, receipt, canonical inclusion, finalized checkpoint, and a final re-read.
+- ReorgEvidenceResult.classify_external_nonce(accepted, competing) can construct NONCE_CONSUMED_EXTERNALLY only when the competing evidence is fresh, internally consistent, from the same configured provider pair, has the same sender and nonce, has a different transaction hash, and carries Sepolia chain ID. Without this evidence the result remains UNRESOLVED.
+
+The competing-nonce scan requires an explicit nonce_search_start_block and a bounded max_nonce_search_blocks setting. The configured start must be no later than the accepted inclusion height and must represent an operator-trusted lower boundary for the relevant wallet/nonce history. If the configured range is absent, invalid, exceeds the maximum, produces no candidate, or cannot be corroborated, the verifier fails closed. A no-match result is not proof of non-execution.
+
+These additions do not implement any section 5 accounting mutations, policy attribution for external spend, nonce occupancy transitions, incident resolution, audit writes, chain pause removal, signing, or broadcasting. The existing owner reconciliation path remains unchanged. Two provider IDs remain an operational independence assumption, not a consensus proof.
