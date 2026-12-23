@@ -1,0 +1,199 @@
+"""Read-only, fail-closed classification of post-finality EVM observations.
+
+These results are corroborated observations, not consensus proofs and never
+authorize storage mutation, accounting changes, or chain unpause.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from enum import Enum
+import re
+
+from .rpc import RPCProviderError, VerifiedSettlementEvidence
+
+
+class ReorgOutcome(str, Enum):
+    ORIGINAL_STILL_CANONICAL = "ORIGINAL_STILL_CANONICAL"
+    SAME_TX_REINCLUDED = "SAME_TX_REINCLUDED"
+    NONCE_CONSUMED_EXTERNALLY = "NONCE_CONSUMED_EXTERNALLY"
+    UNRESOLVED = "UNRESOLVED"
+
+
+def _same_transaction_body(left, right) -> bool:
+    """Compare signed transaction fields while deliberately excluding inclusion."""
+    return (
+        left.transaction_hash, left.sender, left.recipient, left.nonce,
+        left.value, left.transaction_type, left.gas_limit,
+        left.max_fee_per_gas, left.max_priority_fee_per_gas,
+        left.data, left.access_list,
+    ) == (
+        right.transaction_hash, right.sender, right.recipient, right.nonce,
+        right.value, right.transaction_type, right.gas_limit,
+        right.max_fee_per_gas, right.max_priority_fee_per_gas,
+        right.data, right.access_list,
+    )
+
+
+def _fresh_dual_provider_observation(
+    evidence: VerifiedSettlementEvidence,
+    *,
+    max_age_seconds: int,
+    now: datetime,
+) -> bool:
+    state = evidence.chain_state
+    observed_at = state.observed_at
+    return (
+        state.chain_id == 11155111
+        and len(state.provider_ids) == 2
+        and state.provider_ids[0] != state.provider_ids[1]
+        and state.checkpoint_number == min(state.finalized_heights)
+        and observed_at.tzinfo is not None
+        and observed_at.utcoffset() is not None
+        and observed_at <= now + timedelta(seconds=60)
+        and (now - observed_at).total_seconds() <= max_age_seconds
+        and evidence.inclusion_block.number <= state.checkpoint_number
+        and evidence.transaction.transaction_hash == evidence.receipt.transaction_hash
+        and evidence.transaction.block_number == evidence.receipt.block_number
+        and evidence.transaction.block_hash == evidence.receipt.block_hash
+        and evidence.receipt.block_number == evidence.inclusion_block.number
+        and evidence.receipt.block_hash == evidence.inclusion_block.block_hash
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class ReorgEvidenceResult:
+    """Validated comparison of accepted evidence with a fresh observation.
+
+    These results are observations, not consensus proofs or authorization to
+    mutate storage, accounting, nonce state, or the chain pause.
+    """
+
+    outcome: ReorgOutcome
+    accepted: VerifiedSettlementEvidence
+    observed: VerifiedSettlementEvidence | None = None
+    reason_code: str | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.outcome, ReorgOutcome):
+            raise ValueError("outcome must be a ReorgOutcome.")
+        if not isinstance(self.accepted, VerifiedSettlementEvidence):
+            raise ValueError("accepted must be verified settlement evidence.")
+        if self.outcome is ReorgOutcome.NONCE_CONSUMED_EXTERNALLY:
+            raise ValueError(
+                "External nonce consumption cannot be classified without verified competing-transaction evidence."
+            )
+        if self.outcome is ReorgOutcome.UNRESOLVED:
+            if self.observed is not None:
+                raise ValueError("UNRESOLVED results must not carry unclassified observed evidence.")
+            if (
+                not isinstance(self.reason_code, str)
+                or not re.fullmatch(r"[A-Z][A-Z0-9_]{1,63}", self.reason_code)
+            ):
+                raise ValueError("UNRESOLVED results require a sanitized reason_code.")
+            return
+        if self.reason_code is not None:
+            raise ValueError("Positive evidence results must not include a failure reason.")
+        if not isinstance(self.observed, VerifiedSettlementEvidence):
+            raise ValueError("Positive evidence results require verified observed evidence.")
+        now = datetime.now(timezone.utc)
+        if not _fresh_dual_provider_observation(
+            self.accepted, max_age_seconds=86400, now=now
+        ):
+            raise ValueError("Accepted evidence must contain a valid dual-provider observation.")
+        if not _fresh_dual_provider_observation(
+            self.observed, max_age_seconds=1800, now=now
+        ):
+            raise ValueError("Observed evidence must be fresh and internally consistent.")
+        if self.accepted.chain_state.provider_ids != self.observed.chain_state.provider_ids:
+            raise ValueError("Accepted and observed evidence must use the same provider pair.")
+        if not _same_transaction_body(self.accepted.transaction, self.observed.transaction):
+            raise ValueError("Observed transaction does not match the accepted signed transaction.")
+        same_inclusion = (
+            self.accepted.inclusion_block.number == self.observed.inclusion_block.number
+            and self.accepted.inclusion_block.block_hash == self.observed.inclusion_block.block_hash
+        )
+        if self.outcome is ReorgOutcome.ORIGINAL_STILL_CANONICAL:
+            if not same_inclusion or self.accepted.receipt != self.observed.receipt:
+                raise ValueError("Original-canonical outcome must preserve the original inclusion and receipt.")
+        elif self.outcome is ReorgOutcome.SAME_TX_REINCLUDED:
+            if same_inclusion:
+                raise ValueError("Same-tx re-inclusion must have a different inclusion block.")
+        else:
+            raise ValueError("Unsupported positive reorganization outcome.")
+
+    @classmethod
+    def classify(
+        cls,
+        accepted: VerifiedSettlementEvidence,
+        observed: VerifiedSettlementEvidence | None = None,
+        *,
+        provider_error: RPCProviderError | None = None,
+        max_age_seconds: int = 1800,
+        now: datetime | None = None,
+    ) -> "ReorgEvidenceResult":
+        """Classify only the evidence outcomes currently provable by this verifier."""
+        if not isinstance(accepted, VerifiedSettlementEvidence):
+            raise ValueError("accepted must be verified settlement evidence.")
+        if type(max_age_seconds) is not int or not 1 <= max_age_seconds <= 86400:
+            raise ValueError("max_age_seconds must be an integer between 1 and 86400.")
+        if now is not None and (
+            not isinstance(now, datetime) or now.tzinfo is None or now.utcoffset() is None
+        ):
+            raise ValueError("now must be a timezone-aware datetime.")
+        timestamp = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+
+        if provider_error is not None:
+            if not isinstance(provider_error, RPCProviderError):
+                raise ValueError("provider_error must be an RPCProviderError.")
+            return cls(
+                ReorgOutcome.UNRESOLVED,
+                accepted,
+                reason_code=provider_error.code.value,
+            )
+        if observed is None:
+            return cls(
+                ReorgOutcome.UNRESOLVED,
+                accepted,
+                reason_code="NO_VERIFIED_OBSERVATION",
+            )
+        if not _fresh_dual_provider_observation(
+            accepted, max_age_seconds=86400, now=timestamp
+        ):
+            return cls(ReorgOutcome.UNRESOLVED, accepted, reason_code="ACCEPTED_EVIDENCE_STALE")
+        if not _fresh_dual_provider_observation(
+            observed, max_age_seconds=max_age_seconds, now=timestamp
+        ):
+            return cls(ReorgOutcome.UNRESOLVED, accepted, reason_code="OBSERVATION_STALE_OR_INVALID")
+        if accepted.chain_state.provider_ids != observed.chain_state.provider_ids:
+            return cls(ReorgOutcome.UNRESOLVED, accepted, reason_code="PROVIDER_PAIR_MISMATCH")
+        if not _same_transaction_body(accepted.transaction, observed.transaction):
+            return cls(ReorgOutcome.UNRESOLVED, accepted, reason_code="TRANSACTION_IDENTITY_MISMATCH")
+
+        same_inclusion = (
+            accepted.inclusion_block.number == observed.inclusion_block.number
+            and accepted.inclusion_block.block_hash == observed.inclusion_block.block_hash
+        )
+        if same_inclusion:
+            if accepted.receipt != observed.receipt:
+                return cls(ReorgOutcome.UNRESOLVED, accepted, reason_code="RECEIPT_CHANGED_AT_SAME_INCLUSION")
+            return cls(ReorgOutcome.ORIGINAL_STILL_CANONICAL, accepted, observed)
+        return cls(ReorgOutcome.SAME_TX_REINCLUDED, accepted, observed)
+
+    def to_dict(self) -> dict[str, str | None]:
+        """Return stable metadata without endpoint URLs or raw RPC payloads."""
+        return {
+            "outcome": self.outcome.value,
+            "reason_code": self.reason_code,
+            "accepted_transaction_hash": self.accepted.transaction.transaction_hash,
+            "accepted_block_number": str(self.accepted.inclusion_block.number),
+            "accepted_block_hash": self.accepted.inclusion_block.block_hash,
+            "observed_block_number": (
+                str(self.observed.inclusion_block.number) if self.observed else None
+            ),
+            "observed_block_hash": (
+                self.observed.inclusion_block.block_hash if self.observed else None
+            ),
+            "provider_primary": self.accepted.chain_state.provider_ids[0],
+            "provider_secondary": self.accepted.chain_state.provider_ids[1],
+        }
