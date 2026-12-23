@@ -366,6 +366,84 @@ def test_canonical_block_disagreement_pauses_chain_and_blocks_new_authorizations
 
 
 
+def test_finality_watcher_uses_latest_same_tx_reinclusion_revision(tmp_path):
+    store, policy_id = make_store(tmp_path / "watcher-latest-revision.db")
+    operation = submit_and_claim(store, policy_id, key="watcher-latest-revision")
+    accepted_verifier = _make_previous_day_verifier()
+    settlement = store.settle_evm_authorization(
+        operation["operation_id"], TX_HASH, accepted_verifier
+    )
+    assert settlement is not None
+    incident = store.record_evm_finality_incident(
+        settlement["settlement_id"],
+        "SETTLEMENT_INCLUSION_CHANGED",
+        {"error_code": "BLOCK_HASH_MISMATCH"},
+    )
+    candidate_timestamp = int(datetime.now(timezone.utc).timestamp()) - 20
+    candidate_verifier = _make_reincluded_verifier(block_timestamp=candidate_timestamp)
+    store.resolve_evm_same_tx_reinclusion(
+        settlement["settlement_id"],
+        incident["incident_id"],
+        candidate_verifier,
+        "owner-api",
+        "watcher-latest-revision-resolution",
+    )
+
+    rows = store.get_evm_settlements_for_watch()
+    assert len(rows) == 1
+    assert rows[0]["revision_number"] == 1
+    assert rows[0]["receipt_block_number"] == 95
+    assert rows[0]["receipt_block_hash"] == "0x" + "d" * 64
+
+    result = EVMFinalityWatcher(
+        store, _make_reincluded_verifier(block_timestamp=candidate_timestamp)
+    ).run_once()
+    assert result.checked_count == 1
+    assert result.incident_ids == ()
+    state = store.get_evm_finality_control_state()
+    assert state["incident_count"] == 1
+
+
+def test_finality_watcher_fails_closed_on_broken_revision_chain(tmp_path):
+    store, policy_id = make_store(tmp_path / "watcher-broken-revision.db")
+    operation = submit_and_claim(store, policy_id, key="watcher-broken-revision")
+    settlement = store.settle_evm_authorization(
+        operation["operation_id"], TX_HASH, _make_previous_day_verifier()
+    )
+    assert settlement is not None
+    incident = store.record_evm_finality_incident(
+        settlement["settlement_id"],
+        "SETTLEMENT_INCLUSION_CHANGED",
+        {"error_code": "BLOCK_HASH_MISMATCH"},
+    )
+    store.resolve_evm_same_tx_reinclusion(
+        settlement["settlement_id"],
+        incident["incident_id"],
+        _make_reincluded_verifier(),
+        "owner-api",
+        "watcher-broken-revision-resolution",
+    )
+
+    connection = store._connect()
+    try:
+        connection.execute("DROP TRIGGER trg_evm_settlement_revisions_no_delete")
+        connection.execute(
+            "DELETE FROM evm_settlement_revisions WHERE settlement_id = ? AND revision_number = 1",
+            (settlement["settlement_id"],),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    rows = store.get_evm_settlements_for_watch()
+    assert rows[0]["snapshot_error"] == "invalid_persisted_revision_chain"
+    assert rows[0]["receipt_block_number"] == 90
+    result = EVMFinalityWatcher(store, _make_reincluded_verifier()).run_once()
+    assert len(result.incident_ids) == 1
+    state = store.get_evm_finality_control_state()
+    assert state["incident_count"] == 2
+
+
 def test_finality_watcher_detects_changed_inclusion_and_pauses_chain(tmp_path):
     store, policy_id = make_store(tmp_path / "watcher-reorg.db")
     operation = submit_and_claim(store, policy_id, key="watcher-reorg")
