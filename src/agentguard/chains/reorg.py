@@ -117,6 +117,11 @@ class ReorgEvidenceResult:
             self.accepted.inclusion_block.number == self.observed.inclusion_block.number
             and self.accepted.inclusion_block.block_hash == self.observed.inclusion_block.block_hash
         )
+        if (
+            not same_inclusion
+            and self.accepted.inclusion_block.block_hash == self.observed.inclusion_block.block_hash
+        ):
+            raise ValueError("Different inclusion heights cannot reuse the same block hash.")
         if self.outcome is ReorgOutcome.ORIGINAL_STILL_CANONICAL:
             if not same_inclusion or self.accepted.receipt != self.observed.receipt:
                 raise ValueError("Original-canonical outcome must preserve the original inclusion and receipt.")
@@ -178,6 +183,11 @@ class ReorgEvidenceResult:
             accepted.inclusion_block.number == observed.inclusion_block.number
             and accepted.inclusion_block.block_hash == observed.inclusion_block.block_hash
         )
+        if (
+            not same_inclusion
+            and accepted.inclusion_block.block_hash == observed.inclusion_block.block_hash
+        ):
+            return cls(ReorgOutcome.UNRESOLVED, accepted, reason_code="INCLUSION_IDENTITY_INCONSISTENT")
         if same_inclusion:
             if accepted.receipt != observed.receipt:
                 return cls(ReorgOutcome.UNRESOLVED, accepted, reason_code="RECEIPT_CHANGED_AT_SAME_INCLUSION")
