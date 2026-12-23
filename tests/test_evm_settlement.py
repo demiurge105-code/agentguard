@@ -578,6 +578,79 @@ def _pause_settled_operation_for_reconciliation(store, operation):
     return settlement["settlement_id"], state["active_pause"]["incident_id"]
 
 
+
+def _append_test_incident_resolution(store, settlement_id, incident_id):
+    """Append a synthetic, structurally valid resolution link for snapshot tests."""
+    connection = store._connect()
+    try:
+        latest = connection.execute(
+            """SELECT * FROM evm_settlement_revisions
+            WHERE settlement_id = ? ORDER BY revision_number DESC LIMIT 1""",
+            (settlement_id,),
+        ).fetchone()
+        assert latest is not None
+        values = dict(latest)
+        resolution_id = str(uuid.uuid4())
+        timestamp = datetime.now(timezone.utc).isoformat()
+        values.update({
+            "revision_id": f"test-resolution-revision:{resolution_id}",
+            "revision_number": latest["revision_number"] + 1,
+            "previous_revision_id": latest["revision_id"],
+            "resolution_type": "ORIGINAL_STILL_CANONICAL",
+            "incident_id": incident_id,
+            "resolution_id": resolution_id,
+            "operator_principal": "owner-api",
+            "accepted_at": timestamp,
+            "created_at": timestamp,
+            "idempotency_key": f"test-resolution-revision:{resolution_id}",
+        })
+        columns = list(values)
+        connection.execute(
+            f"INSERT INTO evm_settlement_revisions ({', '.join(columns)}) "
+            f"VALUES ({', '.join('?' for _ in columns)})",
+            [values[column] for column in columns],
+        )
+        connection.execute(
+            """INSERT INTO evm_incident_resolutions (
+                resolution_id, incident_id, chain_id, settlement_id, revision_id,
+                resolution_type, evidence_digest, operator_principal,
+                idempotency_key, resolved_at
+            ) VALUES (?, ?, '11155111', ?, ?, 'ORIGINAL_STILL_CANONICAL',
+                      ?, 'owner-api', ?, ?)""",
+            (
+                resolution_id, incident_id, settlement_id, values["revision_id"],
+                "a" * 64, f"test-resolution-link:{resolution_id}", timestamp,
+            ),
+        )
+        connection.commit()
+        return resolution_id
+    except Exception:
+        if connection.in_transaction:
+            connection.rollback()
+        raise
+    finally:
+        connection.close()
+
+
+def test_incident_resolution_records_are_included_in_snapshot_digest(tmp_path):
+    store, policy_id = make_store(tmp_path / "resolution-snapshot.db")
+    operation = submit_and_claim(store, policy_id, key="resolution-snapshot")
+    store.settle_evm_authorization(operation["operation_id"], TX_HASH, make_verifier())
+    settlement_id, pause_incident_id = _pause_settled_operation_for_reconciliation(
+        store, operation
+    )
+
+    before = store.get_evm_finality_reconciliation_snapshot()
+    resolution_id = _append_test_incident_resolution(
+        store, settlement_id, pause_incident_id
+    )
+    after = store.get_evm_finality_reconciliation_snapshot()
+
+    assert before["snapshot_digest"] != after["snapshot_digest"]
+    assert resolution_id
+    assert store.get_evm_finality_control_state()["active_pause"]["incident_id"] == pause_incident_id
+
+
 def test_legacy_manual_finality_completion_is_disabled_and_keeps_pause(tmp_path):
     store, policy_id = make_store(tmp_path / "manual-reconciliation-disabled.db")
     operation = submit_and_claim(store, policy_id, key="manual-reconciliation-disabled")
