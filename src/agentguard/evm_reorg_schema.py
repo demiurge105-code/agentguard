@@ -222,6 +222,12 @@ def _create_incident_resolution_schema(connection: sqlite3.Connection) -> None:
             WHERE incident.incident_id = NEW.incident_id
               AND incident.chain_id = NEW.chain_id
               AND incident.settlement_id = NEW.settlement_id
+              AND incident.incident_type IN (
+                  'ACCEPTED_CHECKPOINT_CHANGED',
+                  'SETTLEMENT_INCLUSION_CHANGED',
+                  'FINALITY_RECHECK_FAILED',
+                  'PERSISTED_EVIDENCE_INVALID'
+              )
               AND revision.chain_id = NEW.chain_id
               AND revision.incident_id = NEW.incident_id
               AND revision.resolution_id = NEW.resolution_id
