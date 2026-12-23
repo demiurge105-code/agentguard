@@ -231,7 +231,7 @@ The implementation must add tests for:
 2. Add schema/version design for canonical evidence revisions and append-only accounting entries.
 3. Expand the reconciliation snapshot to cover linked reservations, nonce occupancy, policies, and accounting history.
 4. Add a verifier result model that distinguishes canonical original evidence, same-tx re-inclusion, proven competing nonce, and unresolved evidence. Keep provider lookup bounded and independently corroborated.
-5. Implement `ORIGINAL_STILL_CANONICAL` and `SAME_TX_REINCLUDED` first, with full accounting and watcher revision support.
+5. Implement runtime accounting for `SAME_TX_REINCLUDED` first. The initial slice appends a corrected settlement revision and accounting entries while keeping the chain paused; `ORIGINAL_STILL_CANONICAL` runtime resolution and safe incident/pause transitions remain future work.
 6. Implement `NONCE_CONSUMED_EXTERNALLY` only after exact competing-transaction discovery, supported external-debit accounting, and monitoring of the external canonical anchor are proven.
 7. Keep `UNRESOLVED` as a permanent fail-closed outcome until fresh evidence supports a later explicit attempt.
 
