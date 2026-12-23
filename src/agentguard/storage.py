@@ -4180,6 +4180,10 @@ class SQLitePolicyStore:
                     block_hash=block_data["hash"],
                     timestamp=block_data["timestamp"],
                 )
+                if datetime.fromtimestamp(
+                    block.timestamp, timezone.utc
+                ).date().isoformat() != latest["inclusion_utc_day"]:
+                    raise ValueError("Persisted inclusion timestamp does not match its UTC accounting day.")
                 state = VerifiedChainState(
                     chain_id=persisted_evidence["chain_id"],
                     checkpoint_number=persisted_evidence["checkpoint_number"],
