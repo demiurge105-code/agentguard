@@ -1191,7 +1191,7 @@ def test_schema_v1_upgrade_backfills_missing_runtime_settlement_baseline(tmp_pat
     finally:
         connection.close()
 
-    assert version == 2
+    assert version == 3
     assert baseline_count == 1
 
 
