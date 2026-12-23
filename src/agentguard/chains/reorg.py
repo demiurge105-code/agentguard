@@ -12,6 +12,8 @@ import re
 
 from .rpc import RPCProviderError, VerifiedSettlementEvidence
 
+_UINT256_MAX = (1 << 256) - 1
+
 
 class ReorgOutcome(str, Enum):
     ORIGINAL_STILL_CANONICAL = "ORIGINAL_STILL_CANONICAL"
@@ -54,7 +56,7 @@ def _within_transaction_fee_bounds(evidence: VerifiedSettlementEvidence) -> bool
     gas_fee = receipt.gas_used * receipt.effective_gas_price
     actual_debit = gas_fee + (transaction.value if receipt.status == 1 else 0)
     maximum_debit = transaction.value + transaction.gas_limit * transaction.max_fee_per_gas
-    return actual_debit <= maximum_debit
+    return maximum_debit <= _UINT256_MAX and actual_debit <= maximum_debit
 
 
 def _consistent_dual_provider_evidence(evidence: VerifiedSettlementEvidence) -> bool:
