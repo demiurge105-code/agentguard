@@ -426,7 +426,12 @@ def test_finality_watcher_fails_closed_on_broken_revision_chain(tmp_path):
 
     connection = store._connect()
     try:
+        connection.execute("DROP TRIGGER trg_evm_accounting_entries_no_delete")
         connection.execute("DROP TRIGGER trg_evm_settlement_revisions_no_delete")
+        connection.execute(
+            "DELETE FROM evm_accounting_entries WHERE settlement_id = ?",
+            (settlement["settlement_id"],),
+        )
         connection.execute(
             "DELETE FROM evm_settlement_revisions WHERE settlement_id = ? AND revision_number = 1",
             (settlement["settlement_id"],),
