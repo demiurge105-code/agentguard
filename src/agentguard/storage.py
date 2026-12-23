@@ -4397,6 +4397,9 @@ class SQLitePolicyStore:
                     WHERE resolution_id = ? ORDER BY entry_kind""",
                     (prior_resolution["resolution_id"],),
                 ).fetchall()
+                active_pause = connection.execute(
+                    "SELECT incident_id FROM evm_chain_pauses WHERE chain_id = '11155111'"
+                ).fetchone()
                 if (
                     prior_resolution["settlement_id"] != parsed_settlement_id
                     or prior_resolution["resolution_type"] != "SAME_TX_REINCLUDED"
@@ -4407,6 +4410,8 @@ class SQLitePolicyStore:
                     or any(entry["evidence_digest"] != evidence_digest for entry in prior_entries)
                     or {entry["entry_kind"] for entry in prior_entries}
                     != {"SETTLEMENT_REVERSAL", "REINCLUSION_DEBIT"}
+                    or active_pause is None
+                    or active_pause["incident_id"] != parsed_incident_id
                 ):
                     raise IdempotencyConflict(
                         "Reorganization idempotency key was already used for different evidence or context."
