@@ -10,7 +10,7 @@ This document defines the recovery contract required before AgentGuard adds a Si
 
 The current `evm_settlements` row is immutable and stores the first accepted finalized evidence: transaction hash, receipt outcome, actual debit, inclusion block, and accepted finalized checkpoint. The watcher rechecks those exact inclusion and checkpoint hashes. A mismatch correctly creates an incident and a durable chain pause.
 
-The current owner reconciliation path re-verifies every settlement against those original hashes. It can clear a transient provider incident when the original evidence is still canonical. It cannot accept a new canonical inclusion after a genuine reorganization. It also hashes settlement rows and authorization snapshots, but does not independently bind the related `daily_reservations`, `evm_nonce_occupancies`, or future accounting-correction state into the reconciliation snapshot.
+The legacy owner reconciliation path previously re-verified every settlement against those original hashes and could clear a transient provider incident. It has now been retired because it used immutable base anchors and a generic pause-release operation; it cannot safely handle later evidence revisions. It also hashes settlement rows and authorization snapshots, but does not independently bind the related `daily_reservations`, `evm_nonce_occupancies`, or future accounting-correction state into the reconciliation snapshot.
 
 **Do not weaken the existing verifier to make reorgs pass.** A changed hash must not be treated as a successful recheck. Recovery needs a separate, evidence-classifying workflow and append-only records.
 
