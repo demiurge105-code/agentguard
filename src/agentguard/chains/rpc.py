@@ -744,6 +744,131 @@ class ChainStateVerifier:
         except ValueError:
             raise RPCProviderError(RPCErrorCode.INVALID_RPC_RESPONSE, "verifier") from None
 
+    def verify_reorg_candidate_evidence(
+        self,
+        accepted: VerifiedSettlementEvidence,
+    ) -> VerifiedSettlementEvidence:
+        """Verify a fresh candidate inclusion without rechecking the old checkpoint.
+
+        The accepted evidence supplies the immutable transaction identity/body and
+        the minimum finalized height. A fresh checkpoint is independently obtained
+        from both configured providers. This path deliberately does not require the
+        previously accepted checkpoint hash to remain canonical.
+
+        Provider independence is an operational configuration assumption: distinct
+        provider IDs do not prove distinct upstream infrastructure. The result is
+        read-only corroborating evidence, not a consensus proof.
+        """
+        if not isinstance(accepted, VerifiedSettlementEvidence):
+            raise ValueError("accepted must be verified settlement evidence.")
+        provider_ids = tuple(provider.identity.provider_id for provider in self._providers)
+        if accepted.chain_state.provider_ids != provider_ids:
+            raise ValueError("accepted evidence must use this verifier's configured provider pair.")
+
+        accepted_tx = accepted.transaction
+        if accepted_tx.transaction_hash != accepted.receipt.transaction_hash:
+            raise ValueError("accepted transaction identity is inconsistent.")
+
+        deadline = time.monotonic() + self._config.overall_timeout_seconds
+        chain_state = self._verify_chain_state(deadline)
+        if chain_state.checkpoint_number < accepted.chain_state.checkpoint_number:
+            raise RPCProviderError(RPCErrorCode.BLOCK_HASH_MISMATCH, "verifier")
+
+        tx_hash = _hash(accepted_tx.transaction_hash, "transaction_hash")
+        transactions = tuple(
+            provider.get_transaction(tx_hash, self._timeout(deadline))
+            for provider in self._providers
+        )
+        if any(transaction is None for transaction in transactions):
+            raise RPCProviderError(RPCErrorCode.RECEIPT_NOT_FOUND, "verifier")
+        first_tx, second_tx = transactions
+        assert first_tx is not None and second_tx is not None
+        if first_tx != second_tx or first_tx.transaction_hash != tx_hash:
+            raise RPCProviderError(RPCErrorCode.RECEIPT_MISMATCH, "verifier")
+
+        expected_body = (
+            accepted_tx.transaction_hash,
+            accepted_tx.sender,
+            accepted_tx.recipient,
+            accepted_tx.nonce,
+            accepted_tx.value,
+            accepted_tx.transaction_type,
+            accepted_tx.gas_limit,
+            accepted_tx.max_fee_per_gas,
+            accepted_tx.max_priority_fee_per_gas,
+            accepted_tx.data,
+            accepted_tx.access_list,
+        )
+        observed_body = (
+            first_tx.transaction_hash,
+            first_tx.sender,
+            first_tx.recipient,
+            first_tx.nonce,
+            first_tx.value,
+            first_tx.transaction_type,
+            first_tx.gas_limit,
+            first_tx.max_fee_per_gas,
+            first_tx.max_priority_fee_per_gas,
+            first_tx.data,
+            first_tx.access_list,
+        )
+        if observed_body != expected_body:
+            raise RPCProviderError(
+                RPCErrorCode.TRANSACTION_AUTHORIZATION_MISMATCH, "verifier"
+            )
+        if (
+            first_tx.transaction_type != 2
+            or first_tx.recipient is None
+            or first_tx.block_number is None
+            or first_tx.block_hash is None
+            or first_tx.block_number > chain_state.checkpoint_number
+            or first_tx.gas_limit is None
+            or first_tx.max_fee_per_gas is None
+            or first_tx.max_priority_fee_per_gas is None
+            or first_tx.data != "0x"
+            or first_tx.access_list
+            or first_tx.max_priority_fee_per_gas > first_tx.max_fee_per_gas
+        ):
+            raise RPCProviderError(RPCErrorCode.INVALID_RPC_RESPONSE, "verifier")
+
+        receipts = tuple(
+            provider.get_transaction_receipt(tx_hash, self._timeout(deadline))
+            for provider in self._providers
+        )
+        if any(receipt is None for receipt in receipts):
+            raise RPCProviderError(RPCErrorCode.RECEIPT_NOT_FOUND, "verifier")
+        first_receipt, second_receipt = receipts
+        assert first_receipt is not None and second_receipt is not None
+        if (
+            first_receipt != second_receipt
+            or first_receipt.transaction_hash != tx_hash
+            or first_receipt.block_number != first_tx.block_number
+            or first_receipt.block_hash != first_tx.block_hash
+            or first_receipt.block_number > chain_state.checkpoint_number
+            or first_receipt.gas_used > first_tx.gas_limit
+            or first_receipt.effective_gas_price > first_tx.max_fee_per_gas
+        ):
+            raise RPCProviderError(RPCErrorCode.RECEIPT_MISMATCH, "verifier")
+
+        inclusion_blocks = tuple(
+            provider.get_block(first_receipt.block_number, self._timeout(deadline))
+            for provider in self._providers
+        )
+        first_block, second_block = inclusion_blocks
+        if (
+            first_block != second_block
+            or first_block.number != first_receipt.block_number
+            or first_block.block_hash != first_receipt.block_hash
+        ):
+            raise RPCProviderError(RPCErrorCode.BLOCK_HASH_MISMATCH, "verifier")
+
+        try:
+            return VerifiedSettlementEvidence(
+                chain_state, first_tx, first_receipt, first_block
+            )
+        except ValueError:
+            raise RPCProviderError(RPCErrorCode.INVALID_RPC_RESPONSE, "verifier") from None
+
     def verify_persisted_settlement(
         self,
         tx_hash: str,
