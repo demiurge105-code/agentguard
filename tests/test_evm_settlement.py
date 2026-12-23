@@ -1296,7 +1296,8 @@ def test_same_tx_reinclusion_appends_atomic_accounting_and_preserves_pause(tmp_p
     assert len(revisions) == 2
     assert revisions[1]["revision_number"] == 1
     assert revisions[1]["resolution_type"] == "SAME_TX_REINCLUDED"
-    assert revisions[1]["inclusion_utc_day"] == datetime.now(timezone.utc).date().isoformat()
+    candidate_day = datetime.fromtimestamp(candidate_timestamp, timezone.utc).date().isoformat()
+    assert revisions[1]["inclusion_utc_day"] == candidate_day
     assert revisions[1]["receipt_block_number"] == "95"
     assert len(entries) == 2
     by_kind = {entry["entry_kind"]: entry for entry in entries}
@@ -1327,6 +1328,7 @@ def test_same_tx_reinclusion_appends_atomic_accounting_and_preserves_pause(tmp_p
         make_transaction(nonce=8),
         AGENT_TOKEN,
         "daily-limit-after-reinclusion",
+        now=datetime.fromtimestamp(candidate_timestamp, timezone.utc),
     )
     assert next_operation is not None
     assert next_operation["allowed"] is False
