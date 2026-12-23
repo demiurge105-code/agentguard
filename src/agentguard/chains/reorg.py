@@ -35,9 +35,31 @@ def _same_transaction_body(left, right) -> bool:
     )
 
 
+def _within_transaction_fee_bounds(evidence: VerifiedSettlementEvidence) -> bool:
+    transaction = evidence.transaction
+    receipt = evidence.receipt
+    if (
+        transaction.transaction_type != 2
+        or transaction.recipient is None
+        or transaction.gas_limit is None
+        or transaction.max_fee_per_gas is None
+        or transaction.max_priority_fee_per_gas is None
+        or transaction.data != "0x"
+        or transaction.access_list
+        or receipt.gas_used > transaction.gas_limit
+        or receipt.effective_gas_price > transaction.max_fee_per_gas
+    ):
+        return False
+    gas_fee = receipt.gas_used * receipt.effective_gas_price
+    actual_debit = gas_fee + (transaction.value if receipt.status == 1 else 0)
+    maximum_debit = transaction.value + transaction.gas_limit * transaction.max_fee_per_gas
+    return actual_debit <= maximum_debit
+
+
 def _consistent_dual_provider_evidence(evidence: VerifiedSettlementEvidence) -> bool:
     state = evidence.chain_state
     return (
+        _within_transaction_fee_bounds(evidence)
         state.chain_id == 11155111
         and len(state.provider_ids) == 2
         and state.provider_ids[0] != state.provider_ids[1]
