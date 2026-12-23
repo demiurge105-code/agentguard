@@ -867,9 +867,43 @@ class ChainStateVerifier:
         ):
             raise RPCProviderError(RPCErrorCode.BLOCK_HASH_MISMATCH, "verifier")
 
+        # Re-observe the finalized view and candidate after the initial reads.
+        # This narrows the TOCTOU window and prevents returning evidence whose
+        # inclusion ceased to be canonical while the first observation was in flight.
+        final_state = self._verify_chain_state(deadline)
+        if final_state.checkpoint_number < chain_state.checkpoint_number:
+            raise RPCProviderError(RPCErrorCode.BLOCK_HASH_MISMATCH, "verifier")
+        final_transactions = tuple(
+            provider.get_transaction(tx_hash, self._timeout(deadline))
+            for provider in self._providers
+        )
+        final_receipts = tuple(
+            provider.get_transaction_receipt(tx_hash, self._timeout(deadline))
+            for provider in self._providers
+        )
+        if (
+            any(item is None for item in final_transactions)
+            or any(item is None for item in final_receipts)
+            or final_transactions[0] != first_tx
+            or final_transactions[1] != first_tx
+            or final_receipts[0] != first_receipt
+            or final_receipts[1] != first_receipt
+        ):
+            raise RPCProviderError(RPCErrorCode.RECEIPT_MISMATCH, "verifier")
+        final_blocks = tuple(
+            provider.get_block(first_receipt.block_number, self._timeout(deadline))
+            for provider in self._providers
+        )
+        if (
+            final_blocks[0] != final_blocks[1]
+            or final_blocks[0].number != first_receipt.block_number
+            or final_blocks[0].block_hash != first_receipt.block_hash
+        ):
+            raise RPCProviderError(RPCErrorCode.BLOCK_HASH_MISMATCH, "verifier")
+
         try:
             return VerifiedSettlementEvidence(
-                chain_state, first_tx, first_receipt, first_block
+                final_state, first_tx, first_receipt, final_blocks[0]
             )
         except ValueError:
             raise RPCProviderError(RPCErrorCode.INVALID_RPC_RESPONSE, "verifier") from None
