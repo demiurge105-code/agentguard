@@ -250,6 +250,14 @@ class ReorgEvidenceResult:
                 self.observed.chain_state.observed_at.astimezone(timezone.utc).isoformat()
                 if self.observed else None
             ),
-            "provider_primary": self.accepted.chain_state.provider_ids[0],
-            "provider_secondary": self.accepted.chain_state.provider_ids[1],
+            "provider_primary": (
+                self.accepted.chain_state.provider_ids[0]
+                if re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", self.accepted.chain_state.provider_ids[0])
+                else None
+            ),
+            "provider_secondary": (
+                self.accepted.chain_state.provider_ids[1]
+                if re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", self.accepted.chain_state.provider_ids[1])
+                else None
+            ),
         }
