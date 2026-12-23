@@ -20,7 +20,7 @@ from agentguard.chains.rpc import (
 )
 from agentguard.chains.transactions import EVMTransaction
 from agentguard.policy import Policy
-from agentguard.storage import SQLitePolicyStore
+from agentguard.storage import IdempotencyConflict, SQLitePolicyStore
 from agentguard.chains.watcher import EVMFinalityWatcher
 from agentguard.api import create_app
 
