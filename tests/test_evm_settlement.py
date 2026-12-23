@@ -649,7 +649,14 @@ def test_incident_resolution_records_are_included_in_snapshot_digest(tmp_path):
 
     assert before["snapshot_digest"] != after["snapshot_digest"]
     assert resolution_id
-    assert store.get_evm_finality_control_state()["active_pause"]["incident_id"] == pause_incident_id
+    state = store.get_evm_finality_control_state()
+    assert state["active_pause"]["incident_id"] == pause_incident_id
+    resolved_incident = next(
+        item for item in state["incidents"]
+        if item["incident_id"] == pause_incident_id
+    )
+    assert resolved_incident["resolved"] is True
+    assert resolved_incident["resolution"]["resolution_id"] == resolution_id
 
 
 def test_legacy_manual_finality_completion_is_disabled_and_keeps_pause(tmp_path):
