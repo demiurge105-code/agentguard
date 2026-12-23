@@ -178,7 +178,7 @@ def test_positive_result_is_immutable_and_serializes_stably():
     assert "endpoint" not in str(result.to_dict()).lower()
 
 
-@pytest.mark.parametrize("max_age", [True, 0, -1, 86401, 1.5])
+@pytest.mark.parametrize("max_age", [True, 0, -1, 1801, 1.5])
 def test_classification_rejects_invalid_max_age(max_age):
     with pytest.raises(ValueError):
         ReorgEvidenceResult.classify(_evidence(), _evidence(), max_age_seconds=max_age)
