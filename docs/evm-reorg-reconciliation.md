@@ -248,4 +248,25 @@ The current code now includes separate read-only evidence paths:
 
 The competing-nonce scan requires an explicit nonce_search_start_block and a bounded max_nonce_search_blocks setting. The configured start must be no later than the accepted inclusion height and must represent an operator-trusted lower boundary for the relevant wallet/nonce history. If the configured range is absent, invalid, exceeds the maximum, produces no candidate, or cannot be corroborated, the verifier fails closed. A no-match result is not proof of non-execution.
 
-These additions do not implement any section 5 accounting mutations, policy attribution for external spend, nonce occupancy transitions, incident resolution, audit writes, chain pause removal, signing, or broadcasting. The existing owner reconciliation path remains unchanged. Two provider IDs remain an operational independence assumption, not a consensus proof.
+The verifier additions above remain read-only by themselves. The first narrow runtime mutation slice for `SAME_TX_REINCLUDED` is documented below. External nonce accounting, automatic nonce transitions, general incident resolution, chain pause removal, signing, and broadcasting remain out of scope. The existing owner reconciliation path remains unchanged. Two provider IDs remain an operational independence assumption, not a consensus proof.
+
+
+## 12. First runtime mutation slice: same-transaction re-inclusion
+
+`SQLitePolicyStore.resolve_evm_same_tx_reinclusion(...)` is the first runtime accounting mutation for the narrow `SAME_TX_REINCLUDED` outcome.
+
+The operation:
+
+1. Reads a consistent persisted settlement/revision snapshot and reconstructs the accepted transaction evidence from the latest immutable revision and authorization snapshot.
+2. Uses the configured `ChainStateVerifier.verify_reorg_candidate_evidence(...)` path to obtain fresh dual-provider evidence for the already-accepted transaction hash. Callers do not provide transaction, receipt, or block evidence.
+3. Captures a digest of the linked settlement, authorization, policy, reservation, nonce occupancy, revisions, accounting entries, incidents, and pause state before the network read. Under `BEGIN IMMEDIATE`, it recomputes the digest and refuses to commit if local state changed while verification was in flight.
+4. Requires the supplied incident to belong to the settlement and to be the exact currently active Sepolia pause incident.
+5. Appends one immutable `SAME_TX_REINCLUDED` settlement revision, one `SETTLEMENT_REVERSAL` credit against the preceding revision's actual debit, and one `REINCLUSION_DEBIT` for the newly verified actual debit. All three writes and the audit event commit atomically.
+6. Preserves the existing `SETTLED` maximum-debit reservation and `CONSUMED` nonce occupancy. The same signed transaction is still the nonce-consuming transaction; this slice does not release or reserve a nonce again.
+7. Makes new EVM daily-limit evaluations use the latest immutable settlement revision as the current spend record. The append-only reversal/debit entries remain the historical accounting trail; the old inclusion day is no longer charged and the latest inclusion UTC day is charged exactly once.
+
+The method is idempotent for a validated key. Repeated calls return the prior resolution only when the stored revision and its two accounting entries remain internally consistent and the same settlement, incident, and operator attribution are supplied. The chain remains paused after successful accounting. No incident is deleted, no pause row is removed, and no chain-unpause behavior is implied.
+
+`operator_principal` is recorded as audit attribution only. It is not proof of a distinct human identity or an authorization mechanism; the existing shared owner API principal and lack of RBAC remain architectural limitations. The dual-provider result remains corroborating RPC evidence, not a consensus proof.
+
+This slice supports only same-transaction re-inclusion for the currently supported Type 2 native-transfer shape. `NONCE_CONSUMED_EXTERNALLY`, `ORIGINAL_STILL_CANONICAL` runtime resolution, arbitrary contract calls, external debit attribution, reservation/nonce transitions, incident closure, chain unpause, signing, and broadcasting remain unresolved or explicitly out of scope.
