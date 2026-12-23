@@ -12,6 +12,8 @@ from agentguard.chains.rpc import (
     JSONRPCProvider,
     JSONRPCConfig,
     RPCBlock,
+    RPCBlockTransaction,
+    RPCBlockTransactions,
     RPCErrorCode,
     RPCProviderError,
     RPCReceipt,
@@ -680,3 +682,67 @@ def test_authorized_transaction_verification_rejects_unvalidated_intent_object()
 
     with pytest.raises(ValueError):
         verifier.verify_authorized_transaction(TX_HASH, state, object())
+
+
+
+def test_jsonrpc_adapter_returns_full_block_transaction_identities(monkeypatch):
+    full_block = {
+        "number": "0x5",
+        "hash": HASH_A,
+        "timestamp": "0x1",
+        "transactions": [{
+            "hash": TX_HASH,
+            "from": "0x" + "1" * 40,
+            "nonce": "0x7",
+            "chainId": hex(SEPOLIA_CHAIN_ID),
+        }],
+    }
+
+    def fake_urlopen(request, timeout):
+        payload = {"jsonrpc": "2.0", "id": 1, "result": full_block}
+        return io.BytesIO(json.dumps(payload).encode())
+
+    patch_rpc_transport(monkeypatch, fake_urlopen)
+    provider = JSONRPCProvider(JSONRPCConfig("primary", "https://rpc.example"))
+    observed = provider.get_block_transactions(5)
+
+    assert observed == RPCBlockTransactions(
+        RPCBlock(5, HASH_A, 1),
+        (RPCBlockTransaction(TX_HASH, "0x" + "1" * 40, 7, SEPOLIA_CHAIN_ID),),
+    )
+
+
+def test_jsonrpc_adapter_rejects_malformed_full_block_transaction(monkeypatch):
+    full_block = {
+        "number": "0x5",
+        "hash": HASH_A,
+        "timestamp": "0x1",
+        "transactions": [{
+            "hash": TX_HASH,
+            "nonce": "0x7",
+            "chainId": hex(SEPOLIA_CHAIN_ID),
+        }],
+    }
+
+    def fake_urlopen(request, timeout):
+        payload = {"jsonrpc": "2.0", "id": 1, "result": full_block}
+        return io.BytesIO(json.dumps(payload).encode())
+
+    patch_rpc_transport(monkeypatch, fake_urlopen)
+    provider = JSONRPCProvider(JSONRPCConfig("primary", "https://rpc.example"))
+    with pytest.raises(RPCProviderError) as error:
+        provider.get_block_transactions(5)
+
+    assert error.value.code is RPCErrorCode.INVALID_RPC_RESPONSE
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"nonce_search_start_block": True},
+    {"nonce_search_start_block": -1},
+    {"max_nonce_search_blocks": True},
+    {"max_nonce_search_blocks": 0},
+    {"max_nonce_search_blocks": 10001},
+])
+def test_verifier_config_rejects_invalid_nonce_search_bounds(kwargs):
+    with pytest.raises(ValueError):
+        VerifierConfig(max_provider_lag_blocks=0, **kwargs)
