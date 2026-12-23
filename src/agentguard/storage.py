@@ -2048,6 +2048,7 @@ class SQLitePolicyStore:
                       incidents.rowid AS linked_incident_rowid,
                       incidents.chain_id AS linked_incident_chain_id,
                       incidents.settlement_id AS linked_incident_settlement_id,
+                      incidents.incident_type AS linked_incident_type,
                       revisions.chain_id AS linked_revision_chain_id,
                       revisions.incident_id AS linked_revision_incident_id,
                       revisions.resolution_id AS linked_revision_resolution_id,
@@ -2110,6 +2111,12 @@ class SQLitePolicyStore:
                 or resolution["chain_id"] != "11155111"
                 or resolution["linked_incident_chain_id"] != "11155111"
                 or resolution["linked_incident_settlement_id"] != resolution["settlement_id"]
+                or resolution["linked_incident_type"] not in (
+                    "ACCEPTED_CHECKPOINT_CHANGED",
+                    "SETTLEMENT_INCLUSION_CHANGED",
+                    "FINALITY_RECHECK_FAILED",
+                    "PERSISTED_EVIDENCE_INVALID",
+                )
                 or resolution["linked_revision_chain_id"] != "11155111"
                 or resolution["linked_revision_incident_id"] != resolution["incident_id"]
                 or resolution["linked_revision_resolution_id"] != resolution["resolution_id"]
