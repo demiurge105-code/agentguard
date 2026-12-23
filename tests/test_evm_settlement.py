@@ -1522,3 +1522,47 @@ def test_same_tx_reinclusion_rolls_back_revision_and_entries_on_audit_failure(
     finally:
         connection.close()
     assert pause["incident_id"] == incident["incident_id"]
+
+
+def test_same_tx_reinclusion_refuses_original_still_canonical_evidence(tmp_path):
+    store, policy_id = make_store(tmp_path / "same-tx-still-canonical.db")
+    operation = submit_and_claim(store, policy_id, key="same-tx-still-canonical")
+    verifier = _make_previous_day_verifier()
+    settlement = store.settle_evm_authorization(
+        operation["operation_id"], TX_HASH, verifier
+    )
+    assert settlement is not None
+    incident = store.record_evm_finality_incident(
+        settlement["settlement_id"],
+        "SETTLEMENT_INCLUSION_CHANGED",
+        {"error_code": "BLOCK_HASH_MISMATCH"},
+    )
+
+    with pytest.raises(
+        RuntimeError,
+        match="does not prove same-transaction re-inclusion",
+    ):
+        store.resolve_evm_same_tx_reinclusion(
+            settlement["settlement_id"],
+            incident["incident_id"],
+            verifier,
+            "owner-api",
+            "still-canonical-must-not-resolve",
+        )
+
+    connection = store._connect()
+    try:
+        assert connection.execute(
+            "SELECT COUNT(*) FROM evm_settlement_revisions WHERE settlement_id = ?",
+            (settlement["settlement_id"],),
+        ).fetchone()[0] == 1
+        assert connection.execute(
+            "SELECT COUNT(*) FROM evm_accounting_entries WHERE settlement_id = ?",
+            (settlement["settlement_id"],),
+        ).fetchone()[0] == 0
+        pause = connection.execute(
+            "SELECT incident_id FROM evm_chain_pauses WHERE chain_id = '11155111'"
+        ).fetchone()
+    finally:
+        connection.close()
+    assert pause["incident_id"] == incident["incident_id"]
