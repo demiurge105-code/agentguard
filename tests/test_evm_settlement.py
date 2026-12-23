@@ -642,6 +642,14 @@ def test_incident_resolution_records_are_included_in_snapshot_digest(tmp_path):
     )
 
     before = store.get_evm_finality_reconciliation_snapshot()
+    unresolved_state = store.get_evm_finality_control_state()
+    unresolved_incident = next(
+        item for item in unresolved_state["incidents"]
+        if item["incident_id"] == pause_incident_id
+    )
+    assert unresolved_incident["resolved"] is False
+    assert unresolved_incident["resolution"] is None
+
     resolution_id = _append_test_incident_resolution(
         store, settlement_id, pause_incident_id
     )
