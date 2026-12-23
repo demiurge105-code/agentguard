@@ -30,6 +30,7 @@ def _evidence(
     status=1,
     gas_used=21_000,
     effective_gas_price=2_000_000_000,
+    gas_limit=30_000,
     nonce=7,
     value=123,
     provider_ids=PROVIDERS,
@@ -45,7 +46,7 @@ def _evidence(
         nonce=nonce,
         value=value,
         transaction_type=2,
-        gas_limit=21_000,
+        gas_limit=gas_limit,
         max_fee_per_gas=3_000_000_000,
         max_priority_fee_per_gas=1_000_000_000,
         data="0x",
@@ -98,6 +99,27 @@ def test_classifies_same_transaction_reincluded_with_new_receipt():
     assert result.outcome is ReorgOutcome.SAME_TX_REINCLUDED
     assert result.observed.receipt.status == 0
     assert result.observed.receipt.gas_used == 22_000
+
+
+@pytest.mark.parametrize(
+    ("gas_used", "effective_gas_price"),
+    [(30_001, 2_000_000_000), (21_000, 3_000_000_001)],
+)
+def test_reincluded_receipt_outside_authorized_fee_bounds_is_unresolved(
+    gas_used, effective_gas_price
+):
+    accepted = _evidence()
+    observed = _evidence(
+        block_number=95,
+        block_hash=HASH_B,
+        gas_used=gas_used,
+        effective_gas_price=effective_gas_price,
+    )
+
+    result = ReorgEvidenceResult.classify(accepted, observed)
+
+    assert result.outcome is ReorgOutcome.UNRESOLVED
+    assert result.reason_code == "OBSERVATION_STALE_OR_INVALID"
 
 
 def test_transaction_body_mismatch_is_unresolved_not_external_nonce_proof():
