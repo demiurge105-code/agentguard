@@ -321,3 +321,26 @@ def test_reorg_candidate_verifier_propagates_rpc_failure_as_sanitized_error():
 
     assert error.value.code is RPCErrorCode.RPC_TIMEOUT
     assert "https://" not in str(error.value)
+
+def test_reorg_candidate_verifier_rechecks_inclusion_to_detect_toctou_reorg():
+    accepted, verifier, first, second = _accepted_evidence()
+    _move_to_reincluded_candidate(first, second)
+
+    original_get_block = first.get_block
+    inclusion_reads = 0
+
+    def reorg_during_verification(number, timeout=None):
+        nonlocal inclusion_reads
+        block = original_get_block(number, timeout)
+        if number == 95:
+            inclusion_reads += 1
+            if inclusion_reads >= 2:
+                return RPCBlock(number, HASH_OLD, first.timestamp)
+        return block
+
+    first.get_block = reorg_during_verification
+
+    with pytest.raises(RPCProviderError) as error:
+        verifier.verify_reorg_candidate_evidence(accepted)
+
+    assert error.value.code is RPCErrorCode.BLOCK_HASH_MISMATCH
