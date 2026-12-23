@@ -259,7 +259,7 @@ response or from the untrusted request after authorization.
 
 Unlike `verify_persisted_settlement`, this path does not require the previously accepted checkpoint hash to remain canonical. It uses the accepted evidence only as the immutable transaction identity/body and minimum previously finalized height, obtains a fresh dual-provider finalized checkpoint, and then independently corroborates the candidate transaction, receipt, and inclusion block against that checkpoint.
 
-The method fails closed on provider-pair mismatch, checkpoint rollback, stale/future finalized observations, missing or disagreeing transaction/receipt data, changed authorized transaction fields, unsupported transaction shapes, inclusion above finality, inconsistent canonical block hashes, and uint256 maximum-debit overflow. RPC failures remain typed and sanitized.
+The method fails closed on provider-pair mismatch, checkpoint rollback, stale/future finalized observations, missing or disagreeing transaction/receipt data, changed authorized transaction fields, unsupported transaction shapes, inclusion above finality, inconsistent canonical block hashes, and uint256 maximum-debit overflow. It then re-reads the finalized view, transaction, receipt, and inclusion block before returning, narrowing (but not eliminating) the RPC TOCTOU window. RPC failures remain typed and sanitized.
 
 The returned `VerifiedSettlementEvidence` can be passed to `ReorgEvidenceResult.classify(accepted, observed)` to classify only `ORIGINAL_STILL_CANONICAL`, `SAME_TX_REINCLUDED`, or `UNRESOLVED`. This path does not discover competing nonce-consuming transactions and does not mutate settlements, accounting, nonce occupancy, reservations, incidents, or pause state.
 
