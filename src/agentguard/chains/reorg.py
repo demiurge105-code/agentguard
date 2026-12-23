@@ -60,7 +60,7 @@ def _consistent_dual_provider_evidence(evidence: VerifiedSettlementEvidence) -> 
     state = evidence.chain_state
     return (
         _within_transaction_fee_bounds(evidence)
-        state.chain_id == 11155111
+        and state.chain_id == 11155111
         and len(state.provider_ids) == 2
         and state.provider_ids[0] != state.provider_ids[1]
         and state.checkpoint_number == min(state.finalized_heights)
