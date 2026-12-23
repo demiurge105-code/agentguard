@@ -46,6 +46,7 @@ def _within_transaction_fee_bounds(evidence: VerifiedSettlementEvidence) -> bool
         or transaction.max_priority_fee_per_gas is None
         or transaction.data != "0x"
         or transaction.access_list
+        or transaction.max_priority_fee_per_gas > transaction.max_fee_per_gas
         or receipt.gas_used > transaction.gas_limit
         or receipt.effective_gas_price > transaction.max_fee_per_gas
     ):
