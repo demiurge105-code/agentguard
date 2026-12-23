@@ -4041,6 +4041,7 @@ class SQLitePolicyStore:
         def reconstruct_accepted_evidence(
             revision: dict[str, object],
             authorization_row: sqlite3.Row,
+            settlement_row: dict[str, object],
         ):
             transaction = self._transaction_from_evm_authorization_snapshot(
                 authorization_row
@@ -4068,7 +4069,15 @@ class SQLitePolicyStore:
                 finalized_heights = tuple(persisted_evidence["finalized_heights"])
                 observed_at = datetime.fromisoformat(revision["accepted_at"])
                 if (
-                    persisted_evidence["chain_id"] != 11155111
+                    revision["settlement_id"] != settlement_row["settlement_id"]
+                    or revision["chain_id"] != settlement_row["chain_id"]
+                    or revision["sender"] != settlement_row["sender"]
+                    or revision["nonce"] != settlement_row["nonce"]
+                    or revision["tx_hash"] != settlement_row["tx_hash"]
+                    or revision["tx_digest"] != settlement_row["tx_digest"]
+                    or revision["reservation_utc_day"] != settlement_row["reservation_utc_day"]
+                    or revision["maximum_debit_wei"] != settlement_row["maximum_debit_wei"]
+                    or persisted_evidence["chain_id"] != 11155111
                     or persisted_evidence["checkpoint_number"] != int(revision["accepted_checkpoint_number"])
                     or persisted_evidence["checkpoint_hash"] != revision["accepted_checkpoint_hash"]
                     or persisted_evidence["verifier_version"] != revision["verifier_version"]
@@ -4214,7 +4223,7 @@ class SQLitePolicyStore:
                 accepted_revision = latest
 
             transaction, accepted = reconstruct_accepted_evidence(
-                accepted_revision, authorization_rows[0]
+                accepted_revision, authorization_rows[0], settlement
             )
             connection.commit()
         except Exception:
