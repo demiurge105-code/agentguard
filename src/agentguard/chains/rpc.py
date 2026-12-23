@@ -1134,6 +1134,7 @@ class ChainStateVerifier:
             any(item != first_tx for item in final_transactions)
             or any(item != first_receipt for item in final_receipts)
             or final_blocks[0] != final_blocks[1]
+            or final_blocks[0].number != first_receipt.block_number
             or final_blocks[0].block_hash != first_receipt.block_hash
             or final_full_blocks[0] != final_full_blocks[1]
             or final_full_blocks[0].block.number != first_receipt.block_number
