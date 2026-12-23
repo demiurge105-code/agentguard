@@ -243,3 +243,81 @@ def test_reorg_candidate_verifier_requires_original_provider_pair():
 
     with pytest.raises(ValueError):
         other.verify_reorg_candidate_evidence(accepted)
+
+def test_reorg_candidate_verifier_rejects_stale_finalized_observations():
+    accepted, verifier, first, second = _accepted_evidence()
+    _move_to_reincluded_candidate(first, second)
+    stale = int(datetime.now(timezone.utc).timestamp()) - 1801
+    first.timestamp = second.timestamp = stale
+
+    with pytest.raises(RPCProviderError) as error:
+        verifier.verify_reorg_candidate_evidence(accepted)
+
+    assert error.value.code is RPCErrorCode.RPC_STALE_DATA
+
+
+def test_reorg_candidate_verifier_rejects_future_finalized_observations():
+    accepted, verifier, first, second = _accepted_evidence()
+    _move_to_reincluded_candidate(first, second)
+    future = int(datetime.now(timezone.utc).timestamp()) + 61
+    first.timestamp = second.timestamp = future
+
+    with pytest.raises(RPCProviderError) as error:
+        verifier.verify_reorg_candidate_evidence(accepted)
+
+    assert error.value.code is RPCErrorCode.RPC_STALE_DATA
+
+
+def test_reorg_candidate_verifier_rejects_inclusion_block_disagreement():
+    accepted, verifier, first, second = _accepted_evidence()
+    _move_to_reincluded_candidate(first, second)
+    second.inclusion_blocks[95] = HASH_OLD
+
+    with pytest.raises(RPCProviderError) as error:
+        verifier.verify_reorg_candidate_evidence(accepted)
+
+    assert error.value.code is RPCErrorCode.BLOCK_HASH_MISMATCH
+
+
+def test_reorg_candidate_verifier_rejects_unsupported_transaction_type():
+    accepted, verifier, first, second = _accepted_evidence()
+    unsupported = _transaction(
+        block_number=95, block_hash=HASH_NEW, transaction_type=1
+    )
+    _move_to_reincluded_candidate(first, second, transaction=unsupported)
+
+    with pytest.raises(RPCProviderError) as error:
+        verifier.verify_reorg_candidate_evidence(accepted)
+
+    assert error.value.code is RPCErrorCode.TRANSACTION_AUTHORIZATION_MISMATCH
+
+
+def test_reorg_candidate_verifier_rejects_receipt_gas_above_authorized_limit():
+    accepted, verifier, first, second = _accepted_evidence()
+    excessive_receipt = _receipt(
+        block_number=95, block_hash=HASH_NEW, gas_used=21_001
+    )
+    _move_to_reincluded_candidate(
+        first, second, receipt=excessive_receipt
+    )
+
+    with pytest.raises(RPCProviderError) as error:
+        verifier.verify_reorg_candidate_evidence(accepted)
+
+    assert error.value.code is RPCErrorCode.RECEIPT_MISMATCH
+
+
+def test_reorg_candidate_verifier_propagates_rpc_failure_as_sanitized_error():
+    accepted, verifier, first, second = _accepted_evidence()
+    _move_to_reincluded_candidate(first, second)
+    first.get_transaction = lambda tx_hash, timeout=None: (
+        (_ for _ in ()).throw(
+            RPCProviderError(RPCErrorCode.RPC_TIMEOUT, "primary")
+        )
+    )
+
+    with pytest.raises(RPCProviderError) as error:
+        verifier.verify_reorg_candidate_evidence(accepted)
+
+    assert error.value.code is RPCErrorCode.RPC_TIMEOUT
+    assert "https://" not in str(error.value)
