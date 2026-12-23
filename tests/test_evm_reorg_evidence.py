@@ -223,6 +223,20 @@ def test_malformed_provider_identifier_is_unresolved():
     assert result.reason_code == "OBSERVATION_STALE_OR_INVALID"
 
 
+
+def test_invalid_accepted_provider_identifiers_are_redacted_from_serialization():
+    accepted = _evidence(provider_ids=("https://secret.example/key", "secondary"))
+    observed = _evidence()
+
+    result = ReorgEvidenceResult.classify(accepted, observed)
+    serialized = result.to_dict()
+
+    assert result.outcome is ReorgOutcome.UNRESOLVED
+    assert serialized["provider_primary"] is None
+    assert serialized["provider_secondary"] == "secondary"
+    assert "secret.example" not in str(serialized)
+
+
 def test_provider_pair_mismatch_is_unresolved():
     accepted = _evidence()
     observed = _evidence(block_number=95, block_hash=HASH_B, provider_ids=("other-a", "other-b"))
