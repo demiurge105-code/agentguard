@@ -2796,11 +2796,32 @@ class SQLitePolicyStore:
                 "SELECT COUNT(*) AS count FROM evm_settlements WHERE chain_id = '11155111'"
             ).fetchone()["count"]
             rows = connection.execute(
-                """SELECT incident_id, chain_id, settlement_id, incident_type,
-                          evidence_json, detected_at, created_at
-                FROM evm_chain_incidents
-                WHERE chain_id = '11155111'
-                ORDER BY created_at DESC, incident_id DESC
+                """SELECT incidents.incident_id, incidents.chain_id,
+                          incidents.settlement_id, incidents.incident_type,
+                          incidents.evidence_json, incidents.detected_at,
+                          incidents.created_at,
+                          resolutions.resolution_id,
+                          resolutions.chain_id AS resolution_chain_id,
+                          resolutions.settlement_id AS resolution_settlement_id,
+                          resolutions.revision_id,
+                          resolutions.resolution_type,
+                          resolutions.evidence_digest,
+                          resolutions.operator_principal,
+                          resolutions.idempotency_key,
+                          resolutions.resolved_at,
+                          revisions.chain_id AS revision_chain_id,
+                          revisions.incident_id AS revision_incident_id,
+                          revisions.resolution_id AS revision_resolution_id,
+                          revisions.resolution_type AS revision_resolution_type,
+                          revisions.evidence_json AS revision_evidence_json
+                FROM evm_chain_incidents AS incidents
+                LEFT JOIN evm_incident_resolutions AS resolutions
+                  ON resolutions.incident_id = incidents.incident_id
+                LEFT JOIN evm_settlement_revisions AS revisions
+                  ON revisions.settlement_id = resolutions.settlement_id
+                 AND revisions.revision_id = resolutions.revision_id
+                WHERE incidents.chain_id = '11155111'
+                ORDER BY incidents.created_at DESC, incidents.incident_id DESC
                 LIMIT ? OFFSET ?""",
                 (limit, offset),
             ).fetchall()
@@ -2814,6 +2835,53 @@ class SQLitePolicyStore:
                 except (TypeError, ValueError):
                     evidence = None
                     evidence_error = "invalid_persisted_incident_evidence"
+                resolution = None
+                if row["resolution_id"] is not None:
+                    try:
+                        resolved_at = datetime.fromisoformat(row["resolved_at"])
+                        revision_evidence = json.loads(row["revision_evidence_json"])
+                        resolution_valid = (
+                            row["resolution_chain_id"] == row["chain_id"] == "11155111"
+                            and row["resolution_settlement_id"] == row["settlement_id"]
+                            and row["revision_chain_id"] == "11155111"
+                            and row["revision_incident_id"] == row["incident_id"]
+                            and row["revision_resolution_id"] == row["resolution_id"]
+                            and row["revision_resolution_type"] == row["resolution_type"]
+                            and row["incident_type"] in (
+                                "ACCEPTED_CHECKPOINT_CHANGED",
+                                "SETTLEMENT_INCLUSION_CHANGED",
+                                "FINALITY_RECHECK_FAILED",
+                                "PERSISTED_EVIDENCE_INVALID",
+                            )
+                            and row["resolution_type"] in (
+                                "ORIGINAL_STILL_CANONICAL", "SAME_TX_REINCLUDED"
+                            )
+                            and isinstance(revision_evidence, dict)
+                            and hashlib.sha256(
+                                row["revision_evidence_json"].encode("utf-8")
+                            ).hexdigest() == row["evidence_digest"]
+                            and isinstance(row["operator_principal"], str)
+                            and 0 < len(row["operator_principal"]) <= 128
+                            and isinstance(row["idempotency_key"], str)
+                            and 0 < len(row["idempotency_key"]) <= 256
+                            and resolved_at.tzinfo is not None
+                            and resolved_at.utcoffset() is not None
+                        )
+                    except (TypeError, ValueError, AttributeError):
+                        resolution_valid = False
+                    if not resolution_valid:
+                        raise RuntimeError(
+                            "Persisted EVM incident resolution is malformed or inconsistently linked."
+                        )
+                    resolution = {
+                        "resolution_id": row["resolution_id"],
+                        "resolution_type": row["resolution_type"],
+                        "revision_id": row["revision_id"],
+                        "evidence_digest": row["evidence_digest"],
+                        "operator_principal": row["operator_principal"],
+                        "idempotency_key": row["idempotency_key"],
+                        "resolved_at": row["resolved_at"],
+                    }
                 incidents.append({
                     "incident_id": row["incident_id"],
                     "chain_id": row["chain_id"],
@@ -2821,6 +2889,8 @@ class SQLitePolicyStore:
                     "incident_type": row["incident_type"],
                     "evidence": evidence,
                     "evidence_error": evidence_error,
+                    "resolved": resolution is not None,
+                    "resolution": resolution,
                     "detected_at": row["detected_at"],
                     "created_at": row["created_at"],
                 })
