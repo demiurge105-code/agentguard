@@ -1167,6 +1167,7 @@ def test_schema_v1_upgrade_backfills_missing_runtime_settlement_baseline(tmp_pat
                 SELECT RAISE(ABORT, 'EVM settlement revisions are append-only');
             END"""
         )
+        connection.execute("DROP TABLE evm_incident_resolutions")
         connection.execute(
             """UPDATE evm_settlement_schema_versions SET version = 1
             WHERE component = 'evm_reorg_reconciliation'"""
