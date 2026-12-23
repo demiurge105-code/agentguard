@@ -264,3 +264,18 @@ The method fails closed on provider-pair mismatch, checkpoint rollback, stale/fu
 The returned `VerifiedSettlementEvidence` can be passed to `ReorgEvidenceResult.classify(accepted, observed)` to classify only `ORIGINAL_STILL_CANONICAL`, `SAME_TX_REINCLUDED`, or `UNRESOLVED`. This path does not discover competing nonce-consuming transactions and does not mutate settlements, accounting, nonce occupancy, reservations, incidents, or pause state.
 
 Two distinct provider IDs are required, but they do not prove independent upstream infrastructure. Provider independence remains an operational configuration assumption. Dual-provider agreement is corroborating observation, not cryptographic consensus proof.
+
+
+## Bounded competing-nonce evidence lookup
+
+The ChainStateVerifier.verify_competing_nonce_evidence(accepted) method is a separate read-only path. It derives the sender, nonce, transaction hash, and provider pair exclusively from an existing VerifiedSettlementEvidence. It does not accept caller-supplied transaction identity.
+
+The verifier requires VerifierConfig.nonce_search_start_block to be explicitly configured and no later than the accepted inclusion height. This is an operator-defined lower search boundary; deployments must choose it based on their trusted wallet/nonce history. The inclusive range from that block through the fresh common finalized checkpoint must fit within max_nonce_search_blocks (bounded to 1–10,000). If the start is missing, after the accepted inclusion, or the complete configured range exceeds the bound, verification fails closed. There is no unbounded default scan.
+
+For each block in the configured range, both providers must return full transaction objects and agree on the block identity and normalized transaction identities. A candidate must have the accepted sender and nonce, a different hash, and an explicit Sepolia chain ID. The candidate is then fetched independently by hash; its supported Type 2 native-transfer shape, exact integer fee/debit bounds, receipt, finalized inclusion, and canonical block are checked. The verifier re-reads finalized state and candidate transaction, receipt, inclusion block, and full block transaction list before returning.
+
+A missing candidate is returned as NONCE_SEARCH_NO_MATCH, which is an unresolved observation—not proof that the nonce was not consumed. Provider disagreement, multiple candidates, incomplete coverage, unsupported transaction shape, malformed data, or TOCTOU inconsistency also fail closed. A positive result is evidence of the exact candidate found in the current finalized canonical range; it is still corroborating RPC evidence, not a consensus proof.
+
+Pass the returned evidence to ReorgEvidenceResult.classify_external_nonce(accepted, competing) to obtain NONCE_CONSUMED_EXTERNALLY. That outcome requires a fresh internally consistent candidate with the same sender and nonce, a different transaction hash, the same provider pair, and a Sepolia chain ID. It cannot be constructed without the competing evidence.
+
+This capability remains read-only. It does not change settlements, revisions, accounting, reservations, nonce occupancy, incidents, audit state, or chain pause state. It does not sign, broadcast, release a nonce, or unpause a chain. Full block scanning is intentionally bounded and can be operationally expensive; provider indexing/batched lookup may be a future optimization, but must preserve the same completeness and corroboration contract.
