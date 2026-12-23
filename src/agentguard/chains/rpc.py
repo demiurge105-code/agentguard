@@ -999,6 +999,8 @@ class ChainStateVerifier:
         provider_ids = tuple(provider.identity.provider_id for provider in self._providers)
         if accepted.chain_state.provider_ids != provider_ids:
             raise ValueError("accepted evidence must use this verifier's configured provider pair.")
+        if accepted.transaction.chain_id not in (None, SEPOLIA_CHAIN_ID):
+            raise ValueError("accepted transaction must target Sepolia.")
         start = self._config.nonce_search_start_block
         if start is None or start > accepted.inclusion_block.number:
             raise RPCProviderError(RPCErrorCode.NONCE_SEARCH_RANGE_INVALID, "verifier")
@@ -1125,7 +1127,19 @@ class ChainStateVerifier:
                 and (
                     item.transaction_hash != accepted.transaction.transaction_hash
                     or item.sender != accepted.transaction.sender
+                    or item.recipient != accepted.transaction.recipient
                     or item.nonce != accepted.transaction.nonce
+                    or item.value != accepted.transaction.value
+                    or item.transaction_type != accepted.transaction.transaction_type
+                    or item.gas_limit != accepted.transaction.gas_limit
+                    or item.max_fee_per_gas != accepted.transaction.max_fee_per_gas
+                    or item.max_priority_fee_per_gas != accepted.transaction.max_priority_fee_per_gas
+                    or item.data != accepted.transaction.data
+                    or item.access_list != accepted.transaction.access_list
+                    or (
+                        accepted.transaction.chain_id is not None
+                        and item.chain_id != accepted.transaction.chain_id
+                    )
                     or item.block_number is not None
                 )
                 for item in final_accepted_transactions
