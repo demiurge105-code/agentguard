@@ -2051,7 +2051,8 @@ class SQLitePolicyStore:
                       revisions.chain_id AS linked_revision_chain_id,
                       revisions.incident_id AS linked_revision_incident_id,
                       revisions.resolution_id AS linked_revision_resolution_id,
-                      revisions.resolution_type AS linked_revision_type
+                      revisions.resolution_type AS linked_revision_type,
+                      revisions.evidence_json AS linked_revision_evidence_json
             FROM evm_incident_resolutions AS resolutions
             LEFT JOIN evm_chain_incidents AS incidents
               ON incidents.incident_id = resolutions.incident_id
@@ -2091,8 +2092,18 @@ class SQLitePolicyStore:
                 timestamp_valid = (
                     resolved_at.tzinfo is not None and resolved_at.utcoffset() is not None
                 )
-            except (TypeError, ValueError):
+                revision_evidence = json.loads(
+                    resolution["linked_revision_evidence_json"]
+                )
+                evidence_digest_valid = (
+                    isinstance(revision_evidence, dict)
+                    and hashlib.sha256(
+                        resolution["linked_revision_evidence_json"].encode("utf-8")
+                    ).hexdigest() == resolution["evidence_digest"]
+                )
+            except (TypeError, ValueError, AttributeError):
                 timestamp_valid = False
+                evidence_digest_valid = False
             if (
                 resolution["linked_incident_rowid"] is None
                 or resolution["linked_incident_rowid"] > incident_watermark
@@ -2108,6 +2119,7 @@ class SQLitePolicyStore:
                 )
                 or not isinstance(resolution["evidence_digest"], str)
                 or not re.fullmatch(r"[0-9a-f]{64}", resolution["evidence_digest"])
+                or not evidence_digest_valid
                 or not isinstance(resolution["operator_principal"], str)
                 or not resolution["operator_principal"]
                 or not isinstance(resolution["idempotency_key"], str)
