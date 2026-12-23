@@ -667,6 +667,34 @@ def test_incident_resolution_records_are_included_in_snapshot_digest(tmp_path):
     assert resolved_incident["resolution"]["resolution_id"] == resolution_id
 
 
+
+def test_snapshot_rejects_incident_resolution_evidence_digest_mismatch(tmp_path):
+    store, policy_id = make_store(tmp_path / "resolution-digest-mismatch.db")
+    operation = submit_and_claim(store, policy_id, key="resolution-digest-mismatch")
+    store.settle_evm_authorization(operation["operation_id"], TX_HASH, make_verifier())
+    settlement_id, pause_incident_id = _pause_settled_operation_for_reconciliation(
+        store, operation
+    )
+    resolution_id = _append_test_incident_resolution(
+        store, settlement_id, pause_incident_id
+    )
+
+    connection = store._connect()
+    try:
+        connection.execute("DROP TRIGGER trg_evm_incident_resolutions_no_update")
+        connection.execute(
+            "UPDATE evm_incident_resolutions SET evidence_digest = ? "
+            "WHERE resolution_id = ?",
+            ("b" * 64, resolution_id),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    with pytest.raises(RuntimeError, match="orphaned, malformed, or inconsistently linked"):
+        store.get_evm_finality_reconciliation_snapshot()
+
+
 def test_legacy_manual_finality_completion_is_disabled_and_keeps_pause(tmp_path):
     store, policy_id = make_store(tmp_path / "manual-reconciliation-disabled.db")
     operation = submit_and_claim(store, policy_id, key="manual-reconciliation-disabled")
