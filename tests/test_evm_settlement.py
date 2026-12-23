@@ -1161,13 +1161,16 @@ def _make_previous_day_verifier():
     return verifier
 
 
-def _make_reincluded_verifier():
+def _make_reincluded_verifier(*, block_timestamp=None):
     """Return fresh dual-provider evidence for the same tx in a different block."""
     from dataclasses import replace
     from agentguard.chains.rpc import RPCBlock
 
     base = make_verifier()
-    timestamp_now = int(datetime.now(timezone.utc).timestamp()) - 20
+    timestamp_now = (
+        int(datetime.now(timezone.utc).timestamp()) - 20
+        if block_timestamp is None else block_timestamp
+    )
     reincluded_hash = "0x" + "d" * 64
     original_transaction = base._providers[0].transaction
     original_receipt = base._providers[0].receipt
@@ -1227,10 +1230,11 @@ def test_same_tx_reinclusion_appends_atomic_accounting_and_preserves_pause(tmp_p
     )
     incident_id = incident["incident_id"]
 
+    candidate_timestamp = int(datetime.now(timezone.utc).timestamp()) - 20
     result = store.resolve_evm_same_tx_reinclusion(
         settlement["settlement_id"],
         incident_id,
-        _make_reincluded_verifier(),
+        _make_reincluded_verifier(block_timestamp=candidate_timestamp),
         "owner-api",
         "same-tx-reinclusion-resolution-1",
     )
@@ -1241,12 +1245,21 @@ def test_same_tx_reinclusion_appends_atomic_accounting_and_preserves_pause(tmp_p
     replay = store.resolve_evm_same_tx_reinclusion(
         settlement["settlement_id"],
         incident_id,
-        _make_reincluded_verifier(),
+        _make_reincluded_verifier(block_timestamp=candidate_timestamp),
         "owner-api",
         "same-tx-reinclusion-resolution-1",
     )
     assert replay["already_resolved"] is True
     assert replay["resolution_id"] == result["resolution_id"]
+
+    with pytest.raises(IdempotencyConflict, match="exact stored request and evidence digest"):
+        store.resolve_evm_same_tx_reinclusion(
+            settlement["settlement_id"],
+            incident_id,
+            _make_reincluded_verifier(block_timestamp=candidate_timestamp + 1),
+            "owner-api",
+            "same-tx-reinclusion-resolution-1",
+        )
 
     connection = store._connect()
     try:
