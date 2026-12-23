@@ -65,6 +65,7 @@ def _consistent_dual_provider_evidence(evidence: VerifiedSettlementEvidence) -> 
         _within_transaction_fee_bounds(evidence)
         and state.chain_id == 11155111
         and len(state.provider_ids) == 2
+        and all(re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", item) for item in state.provider_ids)
         and state.provider_ids[0] != state.provider_ids[1]
         and state.checkpoint_number == min(state.finalized_heights)
         and evidence.inclusion_block.number <= state.checkpoint_number
