@@ -619,7 +619,8 @@ def _append_test_incident_resolution(store, settlement_id, incident_id):
                       ?, 'owner-api', ?, ?)""",
             (
                 resolution_id, incident_id, settlement_id, values["revision_id"],
-                "a" * 64, f"test-resolution-link:{resolution_id}", timestamp,
+                hashlib.sha256(values["evidence_json"].encode("utf-8")).hexdigest(),
+                f"test-resolution-link:{resolution_id}", timestamp,
             ),
         )
         connection.commit()
