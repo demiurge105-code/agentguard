@@ -105,6 +105,7 @@ class ReorgEvidenceResult:
     accepted: VerifiedSettlementEvidence
     observed: VerifiedSettlementEvidence | None = None
     reason_code: str | None = None
+    competing_evidence: VerifiedSettlementEvidence | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.outcome, ReorgOutcome):
@@ -112,9 +113,30 @@ class ReorgEvidenceResult:
         if not isinstance(self.accepted, VerifiedSettlementEvidence):
             raise ValueError("accepted must be verified settlement evidence.")
         if self.outcome is ReorgOutcome.NONCE_CONSUMED_EXTERNALLY:
-            raise ValueError(
-                "External nonce consumption cannot be classified without verified competing-transaction evidence."
-            )
+            candidate = self.competing_evidence
+            now = datetime.now(timezone.utc)
+            if self.observed is not None or self.reason_code is not None:
+                raise ValueError("External nonce results cannot carry same-transaction observation fields.")
+            if not isinstance(candidate, VerifiedSettlementEvidence):
+                raise ValueError("External nonce results require verified competing-transaction evidence.")
+            if not _consistent_dual_provider_evidence(self.accepted):
+                raise ValueError("Accepted evidence must be internally consistent dual-provider evidence.")
+            if not _fresh_dual_provider_observation(candidate, max_age_seconds=1800, now=now):
+                raise ValueError("Competing evidence must be fresh and internally consistent.")
+            if self.accepted.chain_state.provider_ids != candidate.chain_state.provider_ids:
+                raise ValueError("Accepted and competing evidence must use the same provider pair.")
+            if candidate.chain_state.checkpoint_number < self.accepted.chain_state.checkpoint_number:
+                raise ValueError("Competing evidence checkpoint cannot roll back below accepted evidence.")
+            if (
+                candidate.transaction.transaction_hash == self.accepted.transaction.transaction_hash
+                or candidate.transaction.sender != self.accepted.transaction.sender
+                or candidate.transaction.nonce != self.accepted.transaction.nonce
+                or candidate.transaction.chain_id != 11155111
+            ):
+                raise ValueError("Competing evidence must prove a different transaction consumed the accepted sender nonce.")
+            return
+        if self.competing_evidence is not None:
+            raise ValueError("Only external nonce results may carry competing_evidence.")
         if self.outcome is ReorgOutcome.UNRESOLVED:
             if self.observed is not None:
                 raise ValueError("UNRESOLVED results must not carry unclassified observed evidence.")
@@ -224,6 +246,44 @@ class ReorgEvidenceResult:
             return cls(ReorgOutcome.ORIGINAL_STILL_CANONICAL, accepted, observed)
         return cls(ReorgOutcome.SAME_TX_REINCLUDED, accepted, observed)
 
+    @classmethod
+    def classify_external_nonce(
+        cls,
+        accepted: VerifiedSettlementEvidence,
+        competing: VerifiedSettlementEvidence | None = None,
+        *,
+        provider_error: RPCProviderError | None = None,
+    ) -> "ReorgEvidenceResult":
+        """Accept only a fresh, corroborated different transaction with the same sender nonce."""
+        if not isinstance(accepted, VerifiedSettlementEvidence):
+            raise ValueError("accepted must be verified settlement evidence.")
+        if provider_error is not None:
+            if not isinstance(provider_error, RPCProviderError):
+                raise ValueError("provider_error must be an RPCProviderError.")
+            return cls(ReorgOutcome.UNRESOLVED, accepted, reason_code=provider_error.code.value)
+        if competing is None:
+            return cls(ReorgOutcome.UNRESOLVED, accepted, reason_code="NO_COMPETING_TRANSACTION_EVIDENCE")
+        if not isinstance(competing, VerifiedSettlementEvidence):
+            raise ValueError("competing must be verified settlement evidence or None.")
+        if not _consistent_dual_provider_evidence(accepted):
+            return cls(ReorgOutcome.UNRESOLVED, accepted, reason_code="ACCEPTED_EVIDENCE_INVALID")
+        if not _fresh_dual_provider_observation(
+            competing, max_age_seconds=1800, now=datetime.now(timezone.utc)
+        ):
+            return cls(ReorgOutcome.UNRESOLVED, accepted, reason_code="COMPETING_EVIDENCE_INVALID")
+        if accepted.chain_state.provider_ids != competing.chain_state.provider_ids:
+            return cls(ReorgOutcome.UNRESOLVED, accepted, reason_code="PROVIDER_PAIR_MISMATCH")
+        if competing.chain_state.checkpoint_number < accepted.chain_state.checkpoint_number:
+            return cls(ReorgOutcome.UNRESOLVED, accepted, reason_code="FINALIZED_CHECKPOINT_ROLLBACK")
+        if (
+            competing.transaction.transaction_hash == accepted.transaction.transaction_hash
+            or competing.transaction.sender != accepted.transaction.sender
+            or competing.transaction.nonce != accepted.transaction.nonce
+            or competing.transaction.chain_id != 11155111
+        ):
+            return cls(ReorgOutcome.UNRESOLVED, accepted, reason_code="COMPETING_TRANSACTION_IDENTITY_MISMATCH")
+        return cls(ReorgOutcome.NONCE_CONSUMED_EXTERNALLY, accepted, competing_evidence=competing)
+
     def to_dict(self) -> dict[str, str | None]:
         """Return stable metadata without endpoint URLs or raw RPC payloads."""
         return {
@@ -248,7 +308,19 @@ class ReorgEvidenceResult:
             ),
             "observed_at": (
                 self.observed.chain_state.observed_at.astimezone(timezone.utc).isoformat()
-                if self.observed else None
+                if self.observed else (
+                    self.competing_evidence.chain_state.observed_at.astimezone(timezone.utc).isoformat()
+                    if self.competing_evidence else None
+                )
+            ),
+            "competing_transaction_hash": (
+                self.competing_evidence.transaction.transaction_hash if self.competing_evidence else None
+            ),
+            "competing_block_number": (
+                str(self.competing_evidence.inclusion_block.number) if self.competing_evidence else None
+            ),
+            "competing_block_hash": (
+                self.competing_evidence.inclusion_block.block_hash if self.competing_evidence else None
             ),
             "provider_primary": (
                 self.accepted.chain_state.provider_ids[0]
