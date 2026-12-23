@@ -4038,55 +4038,132 @@ class SQLitePolicyStore:
                 },
             }
 
+        def reconstruct_accepted_evidence(
+            revision: dict[str, object],
+            authorization_row: sqlite3.Row,
+        ):
+            transaction = self._transaction_from_evm_authorization_snapshot(
+                authorization_row
+            )
+            try:
+                persisted_evidence = json.loads(revision["evidence_json"])
+                if not isinstance(persisted_evidence, dict):
+                    raise ValueError("persisted evidence must be an object")
+                block_data = persisted_evidence["inclusion_block"]
+                receipt_data = persisted_evidence["receipt"]
+                transaction_data = persisted_evidence["transaction"]
+                expected_transaction_data = {
+                    "access_list": [],
+                    "chain_id": transaction.chain_id,
+                    "data": transaction.data,
+                    "from_address": transaction.from_address,
+                    "gas_limit": transaction.gas_limit,
+                    "max_fee_per_gas": transaction.max_fee_per_gas,
+                    "max_priority_fee_per_gas": transaction.max_priority_fee_per_gas,
+                    "nonce": transaction.nonce,
+                    "to": transaction.to,
+                    "value": transaction.value,
+                }
+                state_provider_ids = tuple(persisted_evidence["provider_ids"])
+                finalized_heights = tuple(persisted_evidence["finalized_heights"])
+                observed_at = datetime.fromisoformat(revision["accepted_at"])
+                if (
+                    persisted_evidence["chain_id"] != 11155111
+                    or persisted_evidence["checkpoint_number"] != int(revision["accepted_checkpoint_number"])
+                    or persisted_evidence["checkpoint_hash"] != revision["accepted_checkpoint_hash"]
+                    or transaction_data != expected_transaction_data
+                    or state_provider_ids != (
+                        revision["primary_provider_id"], revision["secondary_provider_id"]
+                    )
+                    or block_data["number"] != int(revision["receipt_block_number"])
+                    or block_data["hash"] != revision["receipt_block_hash"]
+                    or receipt_data["transaction_hash"] != revision["tx_hash"]
+                    or receipt_data["block_number"] != int(revision["receipt_block_number"])
+                    or receipt_data["block_hash"] != revision["receipt_block_hash"]
+                    or receipt_data["status"] != revision["receipt_status"]
+                    or str(receipt_data["gas_used"]) != revision["gas_used"]
+                    or str(receipt_data["effective_gas_price"]) != revision["effective_gas_price_wei"]
+                    or revision["value_wei"] != str(
+                        transaction.value if receipt_data["status"] == 1 else 0
+                    )
+                    or revision["gas_fee_wei"] != str(
+                        receipt_data["gas_used"] * receipt_data["effective_gas_price"]
+                    )
+                    or revision["actual_debit_wei"] != str(
+                        (transaction.value if receipt_data["status"] == 1 else 0)
+                        + receipt_data["gas_used"] * receipt_data["effective_gas_price"]
+                    )
+                    or not isinstance(observed_at, datetime)
+                    or observed_at.tzinfo is None
+                    or observed_at.utcoffset() is None
+                ):
+                    raise ValueError("Persisted evidence fields do not match the settlement revision.")
+                receipt = RPCReceipt(
+                    transaction_hash=receipt_data["transaction_hash"],
+                    block_number=receipt_data["block_number"],
+                    block_hash=receipt_data["block_hash"],
+                    status=receipt_data["status"],
+                    gas_used=receipt_data["gas_used"],
+                    effective_gas_price=receipt_data["effective_gas_price"],
+                )
+                block = RPCBlock(
+                    number=block_data["number"],
+                    block_hash=block_data["hash"],
+                    timestamp=block_data["timestamp"],
+                )
+                if datetime.fromtimestamp(
+                    block.timestamp, timezone.utc
+                ).date().isoformat() != revision["inclusion_utc_day"]:
+                    raise ValueError("Persisted inclusion timestamp does not match its UTC accounting day.")
+                state = VerifiedChainState(
+                    chain_id=persisted_evidence["chain_id"],
+                    checkpoint_number=persisted_evidence["checkpoint_number"],
+                    checkpoint_hash=persisted_evidence["checkpoint_hash"],
+                    provider_ids=state_provider_ids,
+                    finalized_heights=finalized_heights,
+                    observed_at=observed_at,
+                    verifier_version=persisted_evidence["verifier_version"],
+                )
+                accepted_transaction = RPCTransaction(
+                    transaction_hash=revision["tx_hash"],
+                    block_number=block.number,
+                    block_hash=block.block_hash,
+                    sender=transaction.from_address,
+                    recipient=transaction.to,
+                    nonce=transaction.nonce,
+                    value=transaction.value,
+                    transaction_type=2,
+                    gas_limit=transaction.gas_limit,
+                    max_fee_per_gas=transaction.max_fee_per_gas,
+                    max_priority_fee_per_gas=transaction.max_priority_fee_per_gas,
+                    data=transaction.data,
+                    access_list=(),
+                    chain_id=transaction.chain_id,
+                )
+                accepted = VerifiedSettlementEvidence(
+                    chain_state=state,
+                    transaction=accepted_transaction,
+                    receipt=receipt,
+                    inclusion_block=block,
+                )
+                return transaction, accepted
+            except (KeyError, TypeError, ValueError, OverflowError) as error:
+                raise RuntimeError(
+                    "Persisted EVM revision evidence cannot be reconstructed safely."
+                ) from error
+
         # Read a consistent persisted snapshot, then perform network reads
         # without holding SQLite locks.
+        prior_resolution = None
         connection = self._connect()
         try:
             connection.execute("BEGIN")
             _, initial_snapshot_digest = self._evm_finality_snapshot_digest(connection)
-            prior_resolution = connection.execute(
+            prior_row = connection.execute(
                 """SELECT * FROM evm_settlement_revisions
                 WHERE idempotency_key = ?""",
                 (revision_idempotency_key,),
             ).fetchone()
-            if prior_resolution is not None:
-                prior_entries = connection.execute(
-                    """SELECT * FROM evm_accounting_entries
-                    WHERE resolution_id = ? ORDER BY entry_kind""",
-                    (prior_resolution["resolution_id"],),
-                ).fetchall()
-                pause = connection.execute(
-                    "SELECT incident_id FROM evm_chain_pauses WHERE chain_id = '11155111'"
-                ).fetchone()
-                if (
-                    prior_resolution["settlement_id"] != parsed_settlement_id
-                    or prior_resolution["resolution_type"] != "SAME_TX_REINCLUDED"
-                    or prior_resolution["incident_id"] != parsed_incident_id
-                    or prior_resolution["operator_principal"] != operator_principal
-                    or len(prior_entries) != 2
-                    or any(
-                        entry["evidence_digest"] != prior_entries[0]["evidence_digest"]
-                        for entry in prior_entries
-                    )
-                    or {entry["entry_kind"] for entry in prior_entries}
-                    != {"SETTLEMENT_REVERSAL", "REINCLUSION_DEBIT"}
-                    or pause is None
-                    or pause["incident_id"] != parsed_incident_id
-                ):
-                    raise IdempotencyConflict(
-                        "Reorganization idempotency key was already used for different context or inconsistent state."
-                    )
-                connection.commit()
-                return {
-                    "settlement_id": parsed_settlement_id,
-                    "revision_id": prior_resolution["revision_id"],
-                    "resolution_id": prior_resolution["resolution_id"],
-                    "evidence_digest": prior_entries[0]["evidence_digest"],
-                    "actual_debit_wei": prior_resolution["actual_debit_wei"],
-                    "inclusion_utc_day": prior_resolution["inclusion_utc_day"],
-                    "already_resolved": True,
-                    "chain_paused": True,
-                }
             settlement_rows = connection.execute(
                 """SELECT * FROM evm_settlements
                 WHERE settlement_id = ? AND chain_id = '11155111'""",
@@ -4112,113 +4189,32 @@ class SQLitePolicyStore:
             if latest["revision_number"] != len(revision_rows) - 1:
                 raise RuntimeError("Settlement revision sequence is not contiguous.")
 
-            transaction = self._transaction_from_evm_authorization_snapshot(
-                authorization_rows[0]
-            )
-            try:
-                persisted_evidence = json.loads(latest["evidence_json"])
-                block_data = persisted_evidence["inclusion_block"]
-                receipt_data = persisted_evidence["receipt"]
-                transaction_data = persisted_evidence["transaction"]
-                expected_transaction_data = {
-                    "access_list": [],
-                    "chain_id": transaction.chain_id,
-                    "data": transaction.data,
-                    "from_address": transaction.from_address,
-                    "gas_limit": transaction.gas_limit,
-                    "max_fee_per_gas": transaction.max_fee_per_gas,
-                    "max_priority_fee_per_gas": transaction.max_priority_fee_per_gas,
-                    "nonce": transaction.nonce,
-                    "to": transaction.to,
-                    "value": transaction.value,
-                }
-                state_provider_ids = tuple(persisted_evidence["provider_ids"])
-                finalized_heights = tuple(persisted_evidence["finalized_heights"])
-                observed_at = datetime.fromisoformat(latest["accepted_at"])
+            if prior_row is not None:
+                prior_resolution = dict(prior_row)
                 if (
-                    not isinstance(persisted_evidence, dict)
-                    or persisted_evidence["chain_id"] != 11155111
-                    or persisted_evidence["checkpoint_number"] != int(latest["accepted_checkpoint_number"])
-                    or persisted_evidence["checkpoint_hash"] != latest["accepted_checkpoint_hash"]
-                    or transaction_data != expected_transaction_data
-                    or state_provider_ids != (
-                        latest["primary_provider_id"], latest["secondary_provider_id"]
-                    )
-                    or block_data["number"] != int(latest["receipt_block_number"])
-                    or block_data["hash"] != latest["receipt_block_hash"]
-                    or receipt_data["transaction_hash"] != latest["tx_hash"]
-                    or receipt_data["block_number"] != int(latest["receipt_block_number"])
-                    or receipt_data["block_hash"] != latest["receipt_block_hash"]
-                    or receipt_data["status"] != latest["receipt_status"]
-                    or str(receipt_data["gas_used"]) != latest["gas_used"]
-                    or str(receipt_data["effective_gas_price"]) != latest["effective_gas_price_wei"]
-                    or latest["value_wei"] != str(
-                        transaction.value if receipt_data["status"] == 1 else 0
-                    )
-                    or latest["gas_fee_wei"] != str(
-                        receipt_data["gas_used"] * receipt_data["effective_gas_price"]
-                    )
-                    or latest["actual_debit_wei"] != str(
-                        (transaction.value if receipt_data["status"] == 1 else 0)
-                        + receipt_data["gas_used"] * receipt_data["effective_gas_price"]
-                    )
-                    or not isinstance(observed_at, datetime)
-                    or observed_at.tzinfo is None
-                    or observed_at.utcoffset() is None
+                    prior_resolution["settlement_id"] != parsed_settlement_id
+                    or prior_resolution["resolution_type"] != "SAME_TX_REINCLUDED"
+                    or prior_resolution["incident_id"] != parsed_incident_id
+                    or prior_resolution["operator_principal"] != operator_principal
                 ):
-                    raise ValueError("Persisted evidence fields do not match the latest revision.")
-                receipt = RPCReceipt(
-                    transaction_hash=receipt_data["transaction_hash"],
-                    block_number=receipt_data["block_number"],
-                    block_hash=receipt_data["block_hash"],
-                    status=receipt_data["status"],
-                    gas_used=receipt_data["gas_used"],
-                    effective_gas_price=receipt_data["effective_gas_price"],
+                    raise IdempotencyConflict(
+                        "Reorganization idempotency key was already used for different context."
+                    )
+                accepted_revision = next(
+                    (
+                        dict(row) for row in revision_rows
+                        if row["revision_id"] == prior_resolution["previous_revision_id"]
+                    ),
+                    None,
                 )
-                block = RPCBlock(
-                    number=block_data["number"],
-                    block_hash=block_data["hash"],
-                    timestamp=block_data["timestamp"],
-                )
-                if datetime.fromtimestamp(
-                    block.timestamp, timezone.utc
-                ).date().isoformat() != latest["inclusion_utc_day"]:
-                    raise ValueError("Persisted inclusion timestamp does not match its UTC accounting day.")
-                state = VerifiedChainState(
-                    chain_id=persisted_evidence["chain_id"],
-                    checkpoint_number=persisted_evidence["checkpoint_number"],
-                    checkpoint_hash=persisted_evidence["checkpoint_hash"],
-                    provider_ids=state_provider_ids,
-                    finalized_heights=finalized_heights,
-                    observed_at=observed_at,
-                    verifier_version=persisted_evidence["verifier_version"],
-                )
-                accepted_transaction = RPCTransaction(
-                    transaction_hash=latest["tx_hash"],
-                    block_number=block.number,
-                    block_hash=block.block_hash,
-                    sender=transaction.from_address,
-                    recipient=transaction.to,
-                    nonce=transaction.nonce,
-                    value=transaction.value,
-                    transaction_type=2,
-                    gas_limit=transaction.gas_limit,
-                    max_fee_per_gas=transaction.max_fee_per_gas,
-                    max_priority_fee_per_gas=transaction.max_priority_fee_per_gas,
-                    data=transaction.data,
-                    access_list=(),
-                    chain_id=transaction.chain_id,
-                )
-                accepted = VerifiedSettlementEvidence(
-                    chain_state=state,
-                    transaction=accepted_transaction,
-                    receipt=receipt,
-                    inclusion_block=block,
-                )
-            except (KeyError, TypeError, ValueError, OverflowError) as error:
-                raise RuntimeError(
-                    "Persisted latest EVM revision evidence cannot be reconstructed safely."
-                ) from error
+                if accepted_revision is None:
+                    raise RuntimeError("Prior reorganization resolution has no accepted predecessor revision.")
+            else:
+                accepted_revision = latest
+
+            transaction, accepted = reconstruct_accepted_evidence(
+                accepted_revision, authorization_rows[0]
+            )
             connection.commit()
         except Exception:
             if connection.in_transaction:
