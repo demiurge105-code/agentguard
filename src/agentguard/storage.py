@@ -2043,6 +2043,66 @@ class SQLitePolicyStore:
         ).fetchall()
         material["incidents"] = [dict(row) for row in incidents]
 
+        resolution_rows = connection.execute(
+            """SELECT resolutions.*,
+                      incidents.rowid AS linked_incident_rowid,
+                      incidents.chain_id AS linked_incident_chain_id,
+                      incidents.settlement_id AS linked_incident_settlement_id,
+                      revisions.chain_id AS linked_revision_chain_id,
+                      revisions.incident_id AS linked_revision_incident_id,
+                      revisions.resolution_id AS linked_revision_resolution_id,
+                      revisions.resolution_type AS linked_revision_type
+            FROM evm_incident_resolutions AS resolutions
+            LEFT JOIN evm_chain_incidents AS incidents
+              ON incidents.incident_id = resolutions.incident_id
+            LEFT JOIN evm_settlement_revisions AS revisions
+              ON revisions.settlement_id = resolutions.settlement_id
+             AND revisions.revision_id = resolutions.revision_id
+            ORDER BY resolutions.resolution_id"""
+        ).fetchall()
+        duplicate_resolution_incidents = connection.execute(
+            """SELECT COUNT(*) AS row_count FROM (
+                SELECT incident_id FROM evm_incident_resolutions
+                GROUP BY incident_id HAVING COUNT(*) <> 1
+            )"""
+        ).fetchone()["row_count"]
+        duplicate_resolution_keys = connection.execute(
+            """SELECT COUNT(*) AS row_count FROM (
+                SELECT idempotency_key FROM evm_incident_resolutions
+                GROUP BY idempotency_key HAVING COUNT(*) <> 1
+            )"""
+        ).fetchone()["row_count"]
+        if duplicate_resolution_incidents or duplicate_resolution_keys:
+            raise RuntimeError("EVM incident-resolution uniqueness invariants are violated.")
+
+        for resolution in resolution_rows:
+            if (
+                resolution["linked_incident_rowid"] is None
+                or resolution["linked_incident_rowid"] > incident_watermark
+                or resolution["linked_incident_chain_id"] != "11155111"
+                or resolution["linked_incident_settlement_id"] != resolution["settlement_id"]
+                or resolution["linked_revision_chain_id"] != "11155111"
+                or resolution["linked_revision_incident_id"] != resolution["incident_id"]
+                or resolution["linked_revision_resolution_id"] != resolution["resolution_id"]
+                or resolution["linked_revision_type"] != resolution["resolution_type"]
+                or resolution["resolution_type"] not in (
+                    "ORIGINAL_STILL_CANONICAL", "SAME_TX_REINCLUDED"
+                )
+                or not isinstance(resolution["evidence_digest"], str)
+                or not re.fullmatch(r"[0-9a-f]{64}", resolution["evidence_digest"])
+                or not isinstance(resolution["operator_principal"], str)
+                or not resolution["operator_principal"]
+                or not isinstance(resolution["idempotency_key"], str)
+                or not resolution["idempotency_key"]
+                or not isinstance(resolution["resolved_at"], str)
+                or not resolution["resolved_at"]
+            ):
+                raise RuntimeError(
+                    "EVM incident-resolution record is orphaned, malformed, or inconsistently linked."
+                )
+
+        material["incident_resolutions"] = [dict(row) for row in resolution_rows]
+
         orphan_revisions = connection.execute(
             """SELECT COUNT(*) AS row_count
             FROM evm_settlement_revisions AS revisions
@@ -2064,7 +2124,9 @@ class SQLitePolicyStore:
                 "EVM revision or accounting records are orphaned from accepted Sepolia settlements."
             )
 
-        linked_row_count = len(settlements) + len(incidents) + len(pause)
+        linked_row_count = (
+            len(settlements) + len(incidents) + len(pause) + len(resolution_rows)
+        )
         incident_ids = {row["incident_id"] for row in incidents}
         for settlement in settlements:
             operation_id = settlement["operation_id"]
