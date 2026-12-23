@@ -139,8 +139,8 @@ class ReorgEvidenceResult:
         """Classify only the evidence outcomes currently provable by this verifier."""
         if not isinstance(accepted, VerifiedSettlementEvidence):
             raise ValueError("accepted must be verified settlement evidence.")
-        if type(max_age_seconds) is not int or not 1 <= max_age_seconds <= 86400:
-            raise ValueError("max_age_seconds must be an integer between 1 and 86400.")
+        if type(max_age_seconds) is not int or not 1 <= max_age_seconds <= 1800:
+            raise ValueError("max_age_seconds must be an integer between 1 and 1800.")
         if now is not None and (
             not isinstance(now, datetime) or now.tzinfo is None or now.utcoffset() is None
         ):
