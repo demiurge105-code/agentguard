@@ -110,6 +110,16 @@ def test_transaction_body_mismatch_is_unresolved_not_external_nonce_proof():
     assert result.reason_code == "TRANSACTION_IDENTITY_MISMATCH"
 
 
+def test_reused_block_hash_at_different_inclusion_height_is_unresolved():
+    accepted = _evidence(block_number=90, block_hash=HASH_A)
+    observed = _evidence(block_number=95, block_hash=HASH_A)
+
+    result = ReorgEvidenceResult.classify(accepted, observed)
+
+    assert result.outcome is ReorgOutcome.UNRESOLVED
+    assert result.reason_code == "INCLUSION_IDENTITY_INCONSISTENT"
+
+
 def test_changed_receipt_at_same_inclusion_is_unresolved():
     accepted = _evidence()
     observed = _evidence(status=0)
