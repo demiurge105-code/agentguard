@@ -4045,6 +4045,49 @@ class SQLitePolicyStore:
         try:
             connection.execute("BEGIN")
             _, initial_snapshot_digest = self._evm_finality_snapshot_digest(connection)
+            prior_resolution = connection.execute(
+                """SELECT * FROM evm_settlement_revisions
+                WHERE idempotency_key = ?""",
+                (revision_idempotency_key,),
+            ).fetchone()
+            if prior_resolution is not None:
+                prior_entries = connection.execute(
+                    """SELECT * FROM evm_accounting_entries
+                    WHERE resolution_id = ? ORDER BY entry_kind""",
+                    (prior_resolution["resolution_id"],),
+                ).fetchall()
+                pause = connection.execute(
+                    "SELECT incident_id FROM evm_chain_pauses WHERE chain_id = '11155111'"
+                ).fetchone()
+                if (
+                    prior_resolution["settlement_id"] != parsed_settlement_id
+                    or prior_resolution["resolution_type"] != "SAME_TX_REINCLUDED"
+                    or prior_resolution["incident_id"] != parsed_incident_id
+                    or prior_resolution["operator_principal"] != operator_principal
+                    or len(prior_entries) != 2
+                    or any(
+                        entry["evidence_digest"] != prior_entries[0]["evidence_digest"]
+                        for entry in prior_entries
+                    )
+                    or {entry["entry_kind"] for entry in prior_entries}
+                    != {"SETTLEMENT_REVERSAL", "REINCLUSION_DEBIT"}
+                    or pause is None
+                    or pause["incident_id"] != parsed_incident_id
+                ):
+                    raise IdempotencyConflict(
+                        "Reorganization idempotency key was already used for different context or inconsistent state."
+                    )
+                connection.commit()
+                return {
+                    "settlement_id": parsed_settlement_id,
+                    "revision_id": prior_resolution["revision_id"],
+                    "resolution_id": prior_resolution["resolution_id"],
+                    "evidence_digest": prior_entries[0]["evidence_digest"],
+                    "actual_debit_wei": prior_resolution["actual_debit_wei"],
+                    "inclusion_utc_day": prior_resolution["inclusion_utc_day"],
+                    "already_resolved": True,
+                    "chain_paused": True,
+                }
             settlement_rows = connection.execute(
                 """SELECT * FROM evm_settlements
                 WHERE settlement_id = ? AND chain_id = '11155111'""",
@@ -4077,6 +4120,19 @@ class SQLitePolicyStore:
                 persisted_evidence = json.loads(latest["evidence_json"])
                 block_data = persisted_evidence["inclusion_block"]
                 receipt_data = persisted_evidence["receipt"]
+                transaction_data = persisted_evidence["transaction"]
+                expected_transaction_data = {
+                    "access_list": [],
+                    "chain_id": transaction.chain_id,
+                    "data": transaction.data,
+                    "from_address": transaction.from_address,
+                    "gas_limit": transaction.gas_limit,
+                    "max_fee_per_gas": transaction.max_fee_per_gas,
+                    "max_priority_fee_per_gas": transaction.max_priority_fee_per_gas,
+                    "nonce": transaction.nonce,
+                    "to": transaction.to,
+                    "value": transaction.value,
+                }
                 state_provider_ids = tuple(persisted_evidence["provider_ids"])
                 finalized_heights = tuple(persisted_evidence["finalized_heights"])
                 observed_at = datetime.fromisoformat(latest["accepted_at"])
@@ -4085,6 +4141,7 @@ class SQLitePolicyStore:
                     or persisted_evidence["chain_id"] != 11155111
                     or persisted_evidence["checkpoint_number"] != int(latest["accepted_checkpoint_number"])
                     or persisted_evidence["checkpoint_hash"] != latest["accepted_checkpoint_hash"]
+                    or transaction_data != expected_transaction_data
                     or state_provider_ids != (
                         latest["primary_provider_id"], latest["secondary_provider_id"]
                     )
