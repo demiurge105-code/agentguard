@@ -180,11 +180,13 @@ def _create_incident_resolution_schema(connection: sqlite3.Connection) -> None:
     """Install append-only, outcome-specific incident-to-revision resolution links."""
     connection.execute(
         """CREATE TABLE evm_incident_resolutions (
-            resolution_id TEXT PRIMARY KEY CHECK (length(resolution_id) > 0),
-            incident_id TEXT NOT NULL UNIQUE,
+            resolution_id TEXT PRIMARY KEY CHECK (
+                length(resolution_id) BETWEEN 1 AND 128
+            ),
+            incident_id TEXT NOT NULL UNIQUE CHECK (length(incident_id) BETWEEN 1 AND 128),
             chain_id TEXT NOT NULL CHECK (chain_id = '11155111'),
-            settlement_id TEXT NOT NULL,
-            revision_id TEXT NOT NULL,
+            settlement_id TEXT NOT NULL CHECK (length(settlement_id) BETWEEN 1 AND 128),
+            revision_id TEXT NOT NULL CHECK (length(revision_id) BETWEEN 1 AND 160),
             resolution_type TEXT NOT NULL CHECK (
                 resolution_type IN ('ORIGINAL_STILL_CANONICAL', 'SAME_TX_REINCLUDED')
             ),
@@ -192,9 +194,13 @@ def _create_incident_resolution_schema(connection: sqlite3.Connection) -> None:
                 length(evidence_digest) = 64
                 AND evidence_digest NOT GLOB '*[^0-9a-f]*'
             ),
-            operator_principal TEXT NOT NULL CHECK (length(operator_principal) > 0),
-            idempotency_key TEXT NOT NULL UNIQUE CHECK (length(idempotency_key) > 0),
-            resolved_at TEXT NOT NULL CHECK (length(resolved_at) > 0),
+            operator_principal TEXT NOT NULL CHECK (
+                length(operator_principal) BETWEEN 1 AND 128
+            ),
+            idempotency_key TEXT NOT NULL UNIQUE CHECK (
+                length(idempotency_key) BETWEEN 1 AND 256
+            ),
+            resolved_at TEXT NOT NULL CHECK (length(resolved_at) BETWEEN 1 AND 64),
             FOREIGN KEY (incident_id) REFERENCES evm_chain_incidents(incident_id),
             FOREIGN KEY (settlement_id, revision_id)
                 REFERENCES evm_settlement_revisions(settlement_id, revision_id)
