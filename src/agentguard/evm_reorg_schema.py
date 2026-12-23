@@ -12,7 +12,7 @@ from datetime import date, datetime, timezone
 
 
 _COMPONENT = "evm_reorg_reconciliation"
-_SCHEMA_VERSION = 2
+_SCHEMA_VERSION = 3
 _UINT256_MAX = "115792089237316195423570985008687907853269984665640564039457584007913129639935"
 _UINT256_FIELDS = (
     "nonce",
@@ -175,6 +175,77 @@ def ensure_initial_settlement_revision(
     )
 
 
+
+def _create_incident_resolution_schema(connection: sqlite3.Connection) -> None:
+    """Install append-only, outcome-specific incident-to-revision resolution links."""
+    connection.execute(
+        """CREATE TABLE evm_incident_resolutions (
+            resolution_id TEXT PRIMARY KEY CHECK (length(resolution_id) > 0),
+            incident_id TEXT NOT NULL UNIQUE,
+            chain_id TEXT NOT NULL CHECK (chain_id = '11155111'),
+            settlement_id TEXT NOT NULL,
+            revision_id TEXT NOT NULL,
+            resolution_type TEXT NOT NULL CHECK (
+                resolution_type IN ('ORIGINAL_STILL_CANONICAL', 'SAME_TX_REINCLUDED')
+            ),
+            evidence_digest TEXT NOT NULL CHECK (
+                length(evidence_digest) = 64
+                AND evidence_digest NOT GLOB '*[^0-9a-f]*'
+            ),
+            operator_principal TEXT NOT NULL CHECK (length(operator_principal) > 0),
+            idempotency_key TEXT NOT NULL UNIQUE CHECK (length(idempotency_key) > 0),
+            resolved_at TEXT NOT NULL CHECK (length(resolved_at) > 0),
+            FOREIGN KEY (incident_id) REFERENCES evm_chain_incidents(incident_id),
+            FOREIGN KEY (settlement_id, revision_id)
+                REFERENCES evm_settlement_revisions(settlement_id, revision_id)
+        )"""
+    )
+    connection.execute(
+        """CREATE INDEX idx_evm_incident_resolutions_settlement
+        ON evm_incident_resolutions(settlement_id, resolved_at, resolution_id)"""
+    )
+    connection.execute(
+        """CREATE TRIGGER trg_evm_incident_resolutions_binding
+        BEFORE INSERT ON evm_incident_resolutions
+        WHEN NOT EXISTS (
+            SELECT 1
+            FROM evm_chain_incidents AS incident
+            JOIN evm_settlement_revisions AS revision
+              ON revision.settlement_id = NEW.settlement_id
+             AND revision.revision_id = NEW.revision_id
+            WHERE incident.incident_id = NEW.incident_id
+              AND incident.chain_id = NEW.chain_id
+              AND incident.settlement_id = NEW.settlement_id
+              AND revision.chain_id = NEW.chain_id
+              AND revision.incident_id = NEW.incident_id
+              AND revision.resolution_id = NEW.resolution_id
+              AND revision.resolution_type = NEW.resolution_type
+              AND NOT EXISTS (
+                  SELECT 1 FROM evm_settlement_revisions AS newer
+                  WHERE newer.settlement_id = revision.settlement_id
+                    AND newer.revision_number > revision.revision_number
+              )
+        )
+        BEGIN
+            SELECT RAISE(ABORT, 'EVM incident resolution must bind the incident to its latest matching outcome revision');
+        END"""
+    )
+    connection.execute(
+        """CREATE TRIGGER trg_evm_incident_resolutions_no_update
+        BEFORE UPDATE ON evm_incident_resolutions
+        BEGIN
+            SELECT RAISE(ABORT, 'EVM incident resolutions are append-only');
+        END"""
+    )
+    connection.execute(
+        """CREATE TRIGGER trg_evm_incident_resolutions_no_delete
+        BEFORE DELETE ON evm_incident_resolutions
+        BEGIN
+            SELECT RAISE(ABORT, 'EVM incident resolutions are append-only');
+        END"""
+    )
+
+
 def initialise_evm_reorg_schema(connection: sqlite3.Connection) -> None:
     """Install the revision/accounting schema and backfill immutable revision 0."""
     connection.execute("SAVEPOINT evm_reorg_schema_v1")
@@ -195,11 +266,11 @@ def initialise_evm_reorg_schema(connection: sqlite3.Connection) -> None:
             for row in connection.execute(
                 """SELECT name FROM sqlite_master
                 WHERE type = 'table'
-                  AND name IN ('evm_settlement_revisions', 'evm_accounting_entries')"""
+                  AND name IN ('evm_settlement_revisions', 'evm_accounting_entries', 'evm_incident_resolutions')"""
             ).fetchall()
         }
-        expected_tables = {"evm_settlement_revisions", "evm_accounting_entries"}
-        if version is not None and version["version"] not in (1, _SCHEMA_VERSION):
+        expected_tables = {"evm_settlement_revisions", "evm_accounting_entries", "evm_incident_resolutions"}
+        if version is not None and version["version"] not in (1, 2, _SCHEMA_VERSION):
             raise RuntimeError("Unsupported EVM reorg schema version; refusing startup.")
         if version is None and existing_tables:
             raise RuntimeError(
@@ -527,7 +598,7 @@ def initialise_evm_reorg_schema(connection: sqlite3.Connection) -> None:
             connection.execute(
                 """INSERT INTO evm_settlement_schema_versions
                 (component, version, installed_at) VALUES (?, ?, ?)""",
-                (_COMPONENT, _SCHEMA_VERSION, datetime.now(timezone.utc).isoformat()),
+                (_COMPONENT, 2, datetime.now(timezone.utc).isoformat()),
             )
         elif version["version"] == 1:
             # Version 1 could be installed before runtime settlement creation
@@ -544,8 +615,33 @@ def initialise_evm_reorg_schema(connection: sqlite3.Connection) -> None:
                 """UPDATE evm_settlement_schema_versions
                 SET version = ?, installed_at = ?
                 WHERE component = ? AND version = 1""",
+                (2, datetime.now(timezone.utc).isoformat(), _COMPONENT),
+            )
+
+        current_version = connection.execute(
+            "SELECT version FROM evm_settlement_schema_versions WHERE component = ?",
+            (_COMPONENT,),
+        ).fetchone()
+        if current_version is None:
+            raise RuntimeError("EVM reorg schema version metadata is missing; refusing startup.")
+        if current_version["version"] == 2:
+            existing_resolution_table = connection.execute(
+                """SELECT 1 FROM sqlite_master
+                WHERE type = 'table' AND name = 'evm_incident_resolutions'"""
+            ).fetchone()
+            if existing_resolution_table is not None:
+                raise RuntimeError(
+                    "EVM incident-resolution schema exists without version metadata; refusing startup."
+                )
+            _create_incident_resolution_schema(connection)
+            connection.execute(
+                """UPDATE evm_settlement_schema_versions
+                SET version = ?, installed_at = ?
+                WHERE component = ? AND version = 2""",
                 (_SCHEMA_VERSION, datetime.now(timezone.utc).isoformat(), _COMPONENT),
             )
+        elif current_version["version"] != _SCHEMA_VERSION:
+            raise RuntimeError("Unsupported EVM reorg schema version; refusing startup.")
 
         required = {
             "evm_settlement_revisions": {
@@ -566,6 +662,11 @@ def initialise_evm_reorg_schema(connection: sqlite3.Connection) -> None:
                 "budget_utc_day", "tx_hash", "block_number", "block_hash",
                 "evidence_digest", "reverses_revision_id", "idempotency_key", "created_at",
             },
+            "evm_incident_resolutions": {
+                "resolution_id", "incident_id", "chain_id", "settlement_id",
+                "revision_id", "resolution_type", "evidence_digest",
+                "operator_principal", "idempotency_key", "resolved_at",
+            },
         }
         for table, expected_columns in required.items():
             actual_columns = {
@@ -582,6 +683,9 @@ def initialise_evm_reorg_schema(connection: sqlite3.Connection) -> None:
             "trg_evm_accounting_entries_revision_kind",
             "trg_evm_accounting_entries_no_update",
             "trg_evm_accounting_entries_no_delete",
+            "trg_evm_incident_resolutions_binding",
+            "trg_evm_incident_resolutions_no_update",
+            "trg_evm_incident_resolutions_no_delete",
         }
         actual_triggers = {
             row["name"] for row in connection.execute(
@@ -593,7 +697,10 @@ def initialise_evm_reorg_schema(connection: sqlite3.Connection) -> None:
                     'trg_evm_accounting_entries_reversal',
                     'trg_evm_accounting_entries_revision_kind',
                     'trg_evm_accounting_entries_no_update',
-                    'trg_evm_accounting_entries_no_delete'
+                    'trg_evm_accounting_entries_no_delete',
+                    'trg_evm_incident_resolutions_binding',
+                    'trg_evm_incident_resolutions_no_update',
+                    'trg_evm_incident_resolutions_no_delete'
                 )"""
             ).fetchall()
         }
