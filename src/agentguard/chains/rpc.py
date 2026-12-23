@@ -1114,6 +1114,24 @@ class ChainStateVerifier:
         final_state = self._verify_chain_state(deadline)
         if final_state.checkpoint_number < state.checkpoint_number:
             raise RPCProviderError(RPCErrorCode.BLOCK_HASH_MISMATCH, "verifier")
+        final_accepted_transactions = tuple(
+            provider.get_transaction(accepted.transaction.transaction_hash, self._timeout(deadline))
+            for provider in self._providers
+        )
+        if (
+            final_accepted_transactions[0] != final_accepted_transactions[1]
+            or any(
+                item is not None
+                and (
+                    item.transaction_hash != accepted.transaction.transaction_hash
+                    or item.sender != accepted.transaction.sender
+                    or item.nonce != accepted.transaction.nonce
+                    or item.block_number is not None
+                )
+                for item in final_accepted_transactions
+            )
+        ):
+            raise RPCProviderError(RPCErrorCode.NONCE_SEARCH_AMBIGUOUS, "verifier")
         final_transactions = tuple(
             provider.get_transaction(candidate_hash, self._timeout(deadline))
             for provider in self._providers
@@ -1139,6 +1157,10 @@ class ChainStateVerifier:
             or final_full_blocks[0] != final_full_blocks[1]
             or final_full_blocks[0].block.number != first_receipt.block_number
             or final_full_blocks[0].block.block_hash != first_receipt.block_hash
+            or sum(
+                item.sender == first_tx.sender and item.nonce == first_tx.nonce
+                for item in final_full_blocks[0].transactions
+            ) != 1
             or not any(
                 item.transaction_hash == candidate_hash
                 and item.sender == first_tx.sender
