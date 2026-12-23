@@ -433,7 +433,8 @@ def test_finality_watcher_fails_closed_on_broken_revision_chain(tmp_path):
             (settlement["settlement_id"],),
         )
         connection.execute(
-            "DELETE FROM evm_settlement_revisions WHERE settlement_id = ? AND revision_number = 1",
+            "UPDATE evm_settlement_revisions SET revision_number = 2 "
+            "WHERE settlement_id = ? AND revision_number = 0",
             (settlement["settlement_id"],),
         )
         connection.commit()
