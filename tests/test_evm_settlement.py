@@ -717,6 +717,20 @@ def _create_settled_snapshot_fixture(tmp_path, key):
     return store, policy_id, operation
 
 
+def test_reconciliation_snapshot_accepts_consistent_reverted_settlement(tmp_path):
+    store, policy_id = make_store(tmp_path / "reverted-snapshot.db")
+    operation = submit_and_claim(store, policy_id, key="reverted-snapshot")
+    store.settle_evm_authorization(
+        operation["operation_id"],
+        TX_HASH,
+        make_verifier(status=0, gas_used=21_000, gas_price=2_000_000_000),
+    )
+
+    snapshot = store.get_evm_finality_reconciliation_snapshot()
+    assert snapshot["complete"] is True
+    assert snapshot["settlement_count"] == 1
+
+
 @pytest.mark.parametrize(
     ("table", "sql", "match"),
     [
@@ -732,21 +746,6 @@ def _create_settled_snapshot_fixture(tmp_path, key):
         ),
     ],
 )
-
-def test_reconciliation_snapshot_accepts_consistent_reverted_settlement(tmp_path):
-    store, policy_id = make_store(tmp_path / "reverted-snapshot.db")
-    operation = submit_and_claim(store, policy_id, key="reverted-snapshot")
-    store.settle_evm_authorization(
-        operation["operation_id"],
-        TX_HASH,
-        make_verifier(status=0, gas_used=21_000, gas_price=2_000_000_000),
-    )
-
-    snapshot = store.get_evm_finality_reconciliation_snapshot()
-    assert snapshot["complete"] is True
-    assert snapshot["settlement_count"] == 1
-
-
 def test_reconciliation_snapshot_fails_closed_when_required_link_is_missing(
     tmp_path, table, sql, match
 ):
