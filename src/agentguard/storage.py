@@ -2060,6 +2060,12 @@ class SQLitePolicyStore:
              AND revisions.revision_id = resolutions.revision_id
             ORDER BY resolutions.resolution_id"""
         ).fetchall()
+        duplicate_resolution_ids = connection.execute(
+            """SELECT COUNT(*) AS row_count FROM (
+                SELECT resolution_id FROM evm_incident_resolutions
+                GROUP BY resolution_id HAVING COUNT(*) <> 1
+            )"""
+        ).fetchone()["row_count"]
         duplicate_resolution_incidents = connection.execute(
             """SELECT COUNT(*) AS row_count FROM (
                 SELECT incident_id FROM evm_incident_resolutions
@@ -2072,13 +2078,25 @@ class SQLitePolicyStore:
                 GROUP BY idempotency_key HAVING COUNT(*) <> 1
             )"""
         ).fetchone()["row_count"]
-        if duplicate_resolution_incidents or duplicate_resolution_keys:
+        if (
+            duplicate_resolution_ids
+            or duplicate_resolution_incidents
+            or duplicate_resolution_keys
+        ):
             raise RuntimeError("EVM incident-resolution uniqueness invariants are violated.")
 
         for resolution in resolution_rows:
+            try:
+                resolved_at = datetime.fromisoformat(resolution["resolved_at"])
+                timestamp_valid = (
+                    resolved_at.tzinfo is not None and resolved_at.utcoffset() is not None
+                )
+            except (TypeError, ValueError):
+                timestamp_valid = False
             if (
                 resolution["linked_incident_rowid"] is None
                 or resolution["linked_incident_rowid"] > incident_watermark
+                or resolution["chain_id"] != "11155111"
                 or resolution["linked_incident_chain_id"] != "11155111"
                 or resolution["linked_incident_settlement_id"] != resolution["settlement_id"]
                 or resolution["linked_revision_chain_id"] != "11155111"
@@ -2096,6 +2114,9 @@ class SQLitePolicyStore:
                 or not resolution["idempotency_key"]
                 or not isinstance(resolution["resolved_at"], str)
                 or not resolution["resolved_at"]
+                or len(resolution["operator_principal"]) > 128
+                or len(resolution["idempotency_key"]) > 256
+                or not timestamp_valid
             ):
                 raise RuntimeError(
                     "EVM incident-resolution record is orphaned, malformed, or inconsistently linked."
