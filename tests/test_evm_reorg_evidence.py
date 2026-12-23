@@ -31,6 +31,7 @@ def _evidence(
     gas_used=21_000,
     effective_gas_price=2_000_000_000,
     gas_limit=30_000,
+    max_fee_per_gas=3_000_000_000,
     nonce=7,
     value=123,
     provider_ids=PROVIDERS,
@@ -47,7 +48,7 @@ def _evidence(
         value=value,
         transaction_type=2,
         gas_limit=gas_limit,
-        max_fee_per_gas=3_000_000_000,
+        max_fee_per_gas=max_fee_per_gas,
         max_priority_fee_per_gas=1_000_000_000,
         data="0x",
         access_list=(),
@@ -114,6 +115,21 @@ def test_reincluded_receipt_outside_authorized_fee_bounds_is_unresolved(
         block_hash=HASH_B,
         gas_used=gas_used,
         effective_gas_price=effective_gas_price,
+    )
+
+    result = ReorgEvidenceResult.classify(accepted, observed)
+
+    assert result.outcome is ReorgOutcome.UNRESOLVED
+    assert result.reason_code == "OBSERVATION_STALE_OR_INVALID"
+
+
+def test_uint256_overflowing_maximum_debit_is_unresolved():
+    accepted = _evidence()
+    observed = _evidence(
+        block_number=95,
+        block_hash=HASH_B,
+        gas_limit=(1 << 256) - 1,
+        max_fee_per_gas=(1 << 256) - 1,
     )
 
     result = ReorgEvidenceResult.classify(accepted, observed)
