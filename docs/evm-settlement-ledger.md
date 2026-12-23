@@ -30,15 +30,18 @@ The `evm_settlement` component version 1 contains:
 Settlement and incident evidence reject UPDATE and DELETE operations at the
 database level. A pause is a separate mutable control record.
 
-## Reorganization schema component version 1
+## Reorganization schema component version 2
 
 The separately versioned `evm_reorg_reconciliation` component adds:
 
 - `evm_settlement_revisions`: immutable canonical-evidence revisions. Migration
   backfills revision 0 from each existing `evm_settlements` row without modifying
-  the original settlement. Later revisions must extend the immediately preceding
-  revision for the same settlement and preserve its transaction hash, digest,
-  sender, and nonce.
+  the original settlement. Version 2 repairs the version-1 gap by backfilling
+  missing revision-zero baselines for settlements accepted before runtime
+  baseline creation was added. Every newly accepted settlement now creates
+  revision 0 in the same database transaction. Later revisions must extend the
+  immediately preceding revision for the same settlement and preserve its
+  transaction hash, digest, sender, and nonce.
 - `evm_accounting_entries`: append-only exact-wei correction entries. The
   initial schema supports `SETTLEMENT_REVERSAL` credits that reference the
   preceding evidence revision and `REINCLUSION_DEBIT` debits that exactly match
@@ -49,9 +52,33 @@ unique idempotency keys, revision/settlement relationships, exact reversal
 references, and UPDATE/DELETE rejection. Revision 0 is a baseline of the
 immutable original settlement, not an accounting correction entry.
 
+## Complete finality reconciliation snapshot
+
+The current operator reconciliation snapshot is bound to the complete linked
+Sepolia persistence state, not only the settlement and authorization rows. Its
+canonical SHA-256 material includes each settlement, authorization, gateway
+operation, policy row, budget reservation, nonce occupancy, all settlement
+revisions, all accounting entries, the active pause, and the incident records
+through the snapshot's initial incident watermark.
+
+The snapshot requires exactly one linked authorization, operation, policy,
+reservation, and nonce occupancy for each accepted settlement, and at least
+one immutable settlement revision (revision 0). It checks the linked chain,
+sender, nonce, transaction digest, policy version/hash, reservation amount/day
+and settled status, and consumed nonce status. Missing, ambiguous, or
+inconsistent linked records fail closed.
+
+A snapshot is bounded to 100 accepted settlements and 1,000 linked rows.
+Exceeding the linked-row bound refuses reconciliation rather than accepting a
+partial digest. The initial incident watermark is retained throughout a
+reconciliation session. New incidents after that watermark are accepted only
+when they are successful settlement checks belonging to that exact session;
+all other new incidents invalidate the attempt. This permits multiple
+settlement checks without weakening detection of concurrent incidents.
+
 ## Explicitly not implemented
 
-This migration only installs schema and backfills revision 0. It does not:
+This migration installs the schema and maintains revision-zero baselines. It does not:
 
 - verify a re-included transaction or classify reorganization outcomes;
 - insert later evidence revisions or accounting entries at runtime;
