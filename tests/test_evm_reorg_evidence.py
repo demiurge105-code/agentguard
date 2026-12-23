@@ -179,6 +179,20 @@ def test_stale_observation_is_unresolved():
     assert result.reason_code == "OBSERVATION_STALE_OR_INVALID"
 
 
+def test_finalized_checkpoint_rollback_is_unresolved():
+    accepted = _evidence(checkpoint_number=100)
+    observed = _evidence(
+        block_number=95,
+        block_hash=HASH_B,
+        checkpoint_number=99,
+    )
+
+    result = ReorgEvidenceResult.classify(accepted, observed)
+
+    assert result.outcome is ReorgOutcome.UNRESOLVED
+    assert result.reason_code == "FINALIZED_CHECKPOINT_ROLLBACK"
+
+
 def test_provider_pair_mismatch_is_unresolved():
     accepted = _evidence()
     observed = _evidence(block_number=95, block_hash=HASH_B, provider_ids=("other-a", "other-b"))
