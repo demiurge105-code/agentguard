@@ -4005,7 +4005,6 @@ class SQLitePolicyStore:
                     "checkpoint_hash": state.checkpoint_hash,
                     "provider_ids": list(state.provider_ids),
                     "finalized_heights": list(state.finalized_heights),
-                    "observed_at": state.observed_at.astimezone(timezone.utc).isoformat(),
                     "verifier_version": state.verifier_version,
                 },
                 "transaction": {
@@ -4153,6 +4152,16 @@ class SQLitePolicyStore:
                     or receipt_data["status"] != latest["receipt_status"]
                     or str(receipt_data["gas_used"]) != latest["gas_used"]
                     or str(receipt_data["effective_gas_price"]) != latest["effective_gas_price_wei"]
+                    or latest["value_wei"] != str(
+                        transaction.value if receipt_data["status"] == 1 else 0
+                    )
+                    or latest["gas_fee_wei"] != str(
+                        receipt_data["gas_used"] * receipt_data["effective_gas_price"]
+                    )
+                    or latest["actual_debit_wei"] != str(
+                        (transaction.value if receipt_data["status"] == 1 else 0)
+                        + receipt_data["gas_used"] * receipt_data["effective_gas_price"]
+                    )
                     or not isinstance(observed_at, datetime)
                     or observed_at.tzinfo is None
                     or observed_at.utcoffset() is None
