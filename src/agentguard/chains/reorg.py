@@ -161,6 +161,8 @@ class ReorgEvidenceResult:
                 accepted,
                 reason_code="NO_VERIFIED_OBSERVATION",
             )
+        if not isinstance(observed, VerifiedSettlementEvidence):
+            raise ValueError("observed must be verified settlement evidence or None.")
         if not _consistent_dual_provider_evidence(accepted):
             return cls(ReorgOutcome.UNRESOLVED, accepted, reason_code="ACCEPTED_EVIDENCE_INVALID")
         if not _fresh_dual_provider_observation(
@@ -195,6 +197,18 @@ class ReorgEvidenceResult:
             ),
             "observed_block_hash": (
                 self.observed.inclusion_block.block_hash if self.observed else None
+            ),
+            "accepted_checkpoint_number": str(self.accepted.chain_state.checkpoint_number),
+            "accepted_checkpoint_hash": self.accepted.chain_state.checkpoint_hash,
+            "observed_checkpoint_number": (
+                str(self.observed.chain_state.checkpoint_number) if self.observed else None
+            ),
+            "observed_checkpoint_hash": (
+                self.observed.chain_state.checkpoint_hash if self.observed else None
+            ),
+            "observed_at": (
+                self.observed.chain_state.observed_at.astimezone(timezone.utc).isoformat()
+                if self.observed else None
             ),
             "provider_primary": self.accepted.chain_state.provider_ids[0],
             "provider_secondary": self.accepted.chain_state.provider_ids[1],
