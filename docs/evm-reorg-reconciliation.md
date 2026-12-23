@@ -1,6 +1,6 @@
 # EVM post-finality reorganization recovery design
 
-**Status:** Read-only evidence models and candidate verifiers implemented; same-transaction re-inclusion accounting is implemented; safe pause release remains unavailable.  
+**Status:** Read-only evidence models, candidate verifiers, same-transaction re-inclusion accounting, and append-only incident-resolution linkage are implemented; safe pause release remains unavailable.  
 **Scope:** Sepolia, chain ID `11155111`, current native-ETH Type 2 transaction model.  
 **Related:** Issue #118; settlement/finality control plane in PRs #114 and #115.
 
@@ -279,3 +279,14 @@ The legacy `POST /gateway/evm/finality/reconcile` endpoint and its direct storag
 The endpoint now returns HTTP 409 after owner authentication. The storage completion method also fails closed when called directly. Existing inspection and incident-history APIs remain read-only. This intentionally means the current MVP has no supported path to unpause Sepolia until a dedicated resolution operation proves a specific outcome against the latest accepted revision, binds the exact active incident/pause, checks that no other unresolved incident remains, and commits the revision/incident/audit/pause transition atomically.
 
 Do not restore generic pause deletion as a workaround. Dual-provider RPC agreement remains corroborating evidence, not cryptographic consensus proof.
+
+
+## 14. Append-only incident-resolution linkage
+
+Schema version 3 adds `evm_incident_resolutions`. A resolution row links exactly one existing Sepolia incident to the settlement revision that records the matching outcome-specific resolution. The row stores the resolution ID, incident and settlement identities, revision identity, outcome, verifier-evidence digest, operator attribution, idempotency key, and resolution timestamp.
+
+The database enforces one resolution per incident, unique resolution and idempotency identities, matching incident/settlement/revision/outcome linkage, and append-only behavior. A resolution can be inserted only when its referenced revision is the latest revision for that settlement at insertion time. Historical links remain valid if a later incident produces a newer revision.
+
+The finality reconciliation snapshot now includes every resolution row and validates its references and uniqueness invariants. Missing, orphaned, malformed, mismatched, or out-of-watermark links make the snapshot fail closed. A revision that records a candidate outcome is not, by itself, proof that its incident has been resolved: the explicit linkage row is required. In particular, the existing same-transaction re-inclusion accounting path intentionally leaves its incident and pause active and does not create a resolution link.
+
+This schema change does not add a pause-release operation. The retired generic path remains disabled, and Sepolia remains paused until Issue #133 adds an atomic outcome-specific operation that creates the revision and incident-resolution link, confirms that no other incident remains unresolved, and releases only the matching pause in the same transaction.
