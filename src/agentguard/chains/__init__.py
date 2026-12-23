@@ -7,6 +7,7 @@ from .identifiers import normalize_chain_id
 from .evm import normalize_evm_address
 from .recipients import normalize_recipient
 from .transactions import EVMTransaction
+from .reorg import ReorgEvidenceResult, ReorgOutcome
 from .rpc import (
     ChainStateVerifier,
     JSONRPCConfig,
@@ -26,6 +27,8 @@ from .rpc import (
 
 __all__ = [
     "EVMTransaction",
+    "ReorgEvidenceResult",
+    "ReorgOutcome",
     "ChainStateVerifier",
     "JSONRPCConfig",
     "JSONRPCProvider",
