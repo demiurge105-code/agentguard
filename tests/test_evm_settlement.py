@@ -1360,3 +1360,150 @@ def test_same_tx_reinclusion_refuses_wrong_active_incident_without_writes(tmp_pa
     assert revisions == 1
     assert entries == 0
     assert pause["incident_id"] == incident["incident_id"]
+
+
+def test_same_tx_reinclusion_concurrent_same_key_commits_once(tmp_path):
+    store, policy_id = make_store(tmp_path / "same-tx-concurrent.db")
+    operation = submit_and_claim(store, policy_id, key="same-tx-concurrent")
+    settlement = store.settle_evm_authorization(
+        operation["operation_id"], TX_HASH, _make_previous_day_verifier()
+    )
+    assert settlement is not None
+    incident = store.record_evm_finality_incident(
+        settlement["settlement_id"],
+        "SETTLEMENT_INCLUSION_CHANGED",
+        {"error_code": "BLOCK_HASH_MISMATCH"},
+    )
+    verifier = _make_reincluded_verifier()
+
+    def resolve():
+        return store.resolve_evm_same_tx_reinclusion(
+            settlement["settlement_id"],
+            incident["incident_id"],
+            verifier,
+            "owner-api",
+            "concurrent-same-key",
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        results = list(executor.map(lambda _: resolve(), range(2)))
+
+    assert sorted(result["already_resolved"] for result in results) == [False, True]
+    connection = store._connect()
+    try:
+        assert connection.execute(
+            "SELECT COUNT(*) FROM evm_settlement_revisions WHERE settlement_id = ?",
+            (settlement["settlement_id"],),
+        ).fetchone()[0] == 2
+        assert connection.execute(
+            "SELECT COUNT(*) FROM evm_accounting_entries WHERE settlement_id = ?",
+            (settlement["settlement_id"],),
+        ).fetchone()[0] == 2
+    finally:
+        connection.close()
+
+
+def test_same_tx_reinclusion_rejects_changed_snapshot_after_rpc_verification(tmp_path):
+    store, policy_id = make_store(tmp_path / "same-tx-changed-snapshot.db")
+    operation = submit_and_claim(store, policy_id, key="same-tx-changed-snapshot")
+    settlement = store.settle_evm_authorization(
+        operation["operation_id"], TX_HASH, _make_previous_day_verifier()
+    )
+    assert settlement is not None
+    incident = store.record_evm_finality_incident(
+        settlement["settlement_id"],
+        "SETTLEMENT_INCLUSION_CHANGED",
+        {"error_code": "BLOCK_HASH_MISMATCH"},
+    )
+    verifier = _make_reincluded_verifier()
+    provider = verifier._providers[0]
+    original_get_transaction = provider.get_transaction
+    mutation_done = False
+
+    def mutate_snapshot_during_rpc(tx_hash, timeout=None):
+        nonlocal mutation_done
+        if not mutation_done:
+            mutation_done = True
+            store.record_evm_finality_incident(
+                settlement["settlement_id"],
+                "SETTLEMENT_INCLUSION_CHANGED",
+                {
+                    "error_code": "RPC_UNAVAILABLE",
+                    "provider_observations": "concurrent-incident",
+                },
+            )
+        return original_get_transaction(tx_hash, timeout)
+
+    provider.get_transaction = mutate_snapshot_during_rpc
+
+    with pytest.raises(RuntimeError, match="state changed during external re-inclusion verification"):
+        store.resolve_evm_same_tx_reinclusion(
+            settlement["settlement_id"],
+            incident["incident_id"],
+            verifier,
+            "owner-api",
+            "changed-snapshot",
+        )
+
+    connection = store._connect()
+    try:
+        assert connection.execute(
+            "SELECT COUNT(*) FROM evm_settlement_revisions WHERE settlement_id = ?",
+            (settlement["settlement_id"],),
+        ).fetchone()[0] == 1
+        assert connection.execute(
+            "SELECT COUNT(*) FROM evm_accounting_entries WHERE settlement_id = ?",
+            (settlement["settlement_id"],),
+        ).fetchone()[0] == 0
+        pause = connection.execute(
+            "SELECT incident_id FROM evm_chain_pauses WHERE chain_id = '11155111'"
+        ).fetchone()
+    finally:
+        connection.close()
+    assert pause["incident_id"] == incident["incident_id"]
+
+
+def test_same_tx_reinclusion_rolls_back_revision_and_entries_on_audit_failure(
+    tmp_path, monkeypatch
+):
+    store, policy_id = make_store(tmp_path / "same-tx-rollback.db")
+    operation = submit_and_claim(store, policy_id, key="same-tx-rollback")
+    settlement = store.settle_evm_authorization(
+        operation["operation_id"], TX_HASH, _make_previous_day_verifier()
+    )
+    assert settlement is not None
+    incident = store.record_evm_finality_incident(
+        settlement["settlement_id"],
+        "SETTLEMENT_INCLUSION_CHANGED",
+        {"error_code": "BLOCK_HASH_MISMATCH"},
+    )
+
+    def fail_audit(*args, **kwargs):
+        raise RuntimeError("simulated audit append failure")
+
+    monkeypatch.setattr(store, "_insert_gateway_event", fail_audit)
+    with pytest.raises(RuntimeError, match="simulated audit append failure"):
+        store.resolve_evm_same_tx_reinclusion(
+            settlement["settlement_id"],
+            incident["incident_id"],
+            _make_reincluded_verifier(),
+            "owner-api",
+            "audit-rollback",
+        )
+
+    connection = store._connect()
+    try:
+        assert connection.execute(
+            "SELECT COUNT(*) FROM evm_settlement_revisions WHERE settlement_id = ?",
+            (settlement["settlement_id"],),
+        ).fetchone()[0] == 1
+        assert connection.execute(
+            "SELECT COUNT(*) FROM evm_accounting_entries WHERE settlement_id = ?",
+            (settlement["settlement_id"],),
+        ).fetchone()[0] == 0
+        pause = connection.execute(
+            "SELECT incident_id FROM evm_chain_pauses WHERE chain_id = '11155111'"
+        ).fetchone()
+    finally:
+        connection.close()
+    assert pause["incident_id"] == incident["incident_id"]
