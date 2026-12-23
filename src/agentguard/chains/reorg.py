@@ -115,10 +115,10 @@ class ReorgEvidenceResult:
         if self.outcome is ReorgOutcome.NONCE_CONSUMED_EXTERNALLY:
             candidate = self.competing_evidence
             now = datetime.now(timezone.utc)
-            if self.observed is not None or self.reason_code is not None:
-                raise ValueError("External nonce results cannot carry same-transaction observation fields.")
             if not isinstance(candidate, VerifiedSettlementEvidence):
                 raise ValueError("External nonce results require verified competing-transaction evidence.")
+            if self.observed is not None or self.reason_code is not None:
+                raise ValueError("External nonce results cannot carry same-transaction observation fields.")
             if not _consistent_dual_provider_evidence(self.accepted):
                 raise ValueError("Accepted evidence must be internally consistent dual-provider evidence.")
             if not _fresh_dual_provider_observation(candidate, max_age_seconds=1800, now=now):
