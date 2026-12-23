@@ -2507,25 +2507,6 @@ class SQLitePolicyStore:
             ).fetchone()
             if settlement is None:
                 raise ValueError("Accepted EVM settlement was not found.")
-            expected_revision_id = evidence.get("revision_id")
-            expected_revision_number = evidence.get("revision_number")
-            if (expected_revision_id is None) != (expected_revision_number is None):
-                raise ValueError("Incident revision identity is incomplete.")
-            if expected_revision_id is not None:
-                latest_revision = connection.execute(
-                    """SELECT revision_id, revision_number
-                    FROM evm_settlement_revisions
-                    WHERE settlement_id = ? ORDER BY revision_number DESC LIMIT 1""",
-                    (settlement_id,),
-                ).fetchone()
-                if (
-                    latest_revision is None
-                    or latest_revision["revision_id"] != expected_revision_id
-                    or str(latest_revision["revision_number"]) != expected_revision_number
-                ):
-                    raise RuntimeError(
-                        "Settlement revision changed during finality observation; refusing stale incident."
-                    )
             inserted = connection.execute(
                 """INSERT OR IGNORE INTO evm_chain_incidents (
                     incident_id, chain_id, settlement_id, incident_type,
@@ -2749,6 +2730,25 @@ class SQLitePolicyStore:
             ).fetchone()
             if settlement is None:
                 raise ValueError("Accepted EVM settlement was not found.")
+            expected_revision_id = evidence.get("revision_id")
+            expected_revision_number = evidence.get("revision_number")
+            if (expected_revision_id is None) != (expected_revision_number is None):
+                raise ValueError("Incident revision identity is incomplete.")
+            if expected_revision_id is not None:
+                latest_revision = connection.execute(
+                    """SELECT revision_id, revision_number
+                    FROM evm_settlement_revisions
+                    WHERE settlement_id = ? ORDER BY revision_number DESC LIMIT 1""",
+                    (settlement_id,),
+                ).fetchone()
+                if (
+                    latest_revision is None
+                    or latest_revision["revision_id"] != expected_revision_id
+                    or str(latest_revision["revision_number"]) != expected_revision_number
+                ):
+                    raise RuntimeError(
+                        "Settlement revision changed during finality observation; refusing stale incident."
+                    )
             inserted = connection.execute(
                 """INSERT OR IGNORE INTO evm_chain_incidents (
                     incident_id, chain_id, settlement_id, incident_type,
