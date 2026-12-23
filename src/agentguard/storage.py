@@ -3931,19 +3931,27 @@ class SQLitePolicyStore:
         self,
         settlement_id: str,
         incident_id: str,
-        result: object,
+        verifier: ChainStateVerifier,
         operator_principal: str,
         idempotency_key: str,
         now: datetime | None = None,
     ) -> dict[str, object]:
         """Atomically append a verified same-transaction re-inclusion revision.
 
-        This path is deliberately limited to the same signed transaction being
-        re-included. It preserves the already-settled reservation and consumed
-        nonce, appends immutable accounting corrections, and never unpauses the
-        chain. The caller must supply a fresh ReorgEvidenceResult.
+        The verifier reconstructs and rechecks the accepted transaction from
+        persisted evidence before the write transaction. A snapshot digest then
+        prevents local state changes between RPC verification and accounting.
+        This operation preserves the settled reservation and consumed nonce;
+        it never unpauses the chain.
         """
         from agentguard.chains.reorg import ReorgEvidenceResult, ReorgOutcome
+        from agentguard.chains.rpc import (
+            RPCBlock,
+            RPCReceipt,
+            RPCTransaction,
+            VerifiedChainState,
+            VerifiedSettlementEvidence,
+        )
 
         def canonical_uuid(value: object, field: str) -> str:
             if not isinstance(value, str):
@@ -3958,6 +3966,8 @@ class SQLitePolicyStore:
 
         parsed_settlement_id = canonical_uuid(settlement_id, "settlement_id")
         parsed_incident_id = canonical_uuid(incident_id, "incident_id")
+        if not isinstance(verifier, ChainStateVerifier):
+            raise ValueError("verifier must be a configured ChainStateVerifier.")
         if (
             not isinstance(operator_principal, str)
             or not operator_principal
@@ -3978,24 +3988,10 @@ class SQLitePolicyStore:
             not isinstance(now, datetime) or now.tzinfo is None or now.utcoffset() is None
         ):
             raise ValueError("now must be a timezone-aware datetime.")
-        if not isinstance(result, ReorgEvidenceResult):
-            raise ValueError("result must be a validated ReorgEvidenceResult.")
-        if result.outcome is not ReorgOutcome.SAME_TX_REINCLUDED:
-            raise ValueError("Only SAME_TX_REINCLUDED evidence can use this operation.")
 
-        # Reconstructing the immutable result re-runs freshness and evidence
-        # consistency checks at mutation time, not only when the object was made.
-        validated = ReorgEvidenceResult(
-            outcome=result.outcome,
-            accepted=result.accepted,
-            observed=result.observed,
-            reason_code=result.reason_code,
-            competing_evidence=result.competing_evidence,
-        )
-        accepted = validated.accepted
-        observed = validated.observed
-        if observed is None:
-            raise ValueError("Same-transaction re-inclusion requires observed evidence.")
+        revision_idempotency_key = f"reorg:{parsed_settlement_id}:{idempotency_key}"
+        reversal_idempotency_key = revision_idempotency_key + ":reversal"
+        debit_idempotency_key = revision_idempotency_key + ":debit"
 
         def evidence_payload(evidence) -> dict[str, object]:
             transaction = evidence.transaction
@@ -4043,20 +4039,207 @@ class SQLitePolicyStore:
                 },
             }
 
+        # Read a consistent persisted snapshot, then perform network reads
+        # without holding SQLite locks.
+        connection = self._connect()
+        try:
+            connection.execute("BEGIN")
+            _, initial_snapshot_digest = self._evm_finality_snapshot_digest(connection)
+            settlement_rows = connection.execute(
+                """SELECT * FROM evm_settlements
+                WHERE settlement_id = ? AND chain_id = '11155111'""",
+                (parsed_settlement_id,),
+            ).fetchall()
+            if len(settlement_rows) != 1:
+                raise RuntimeError("Accepted Sepolia settlement is missing or ambiguous.")
+            settlement = dict(settlement_rows[0])
+            operation_id = settlement["operation_id"]
+            authorization_rows = connection.execute(
+                "SELECT * FROM evm_authorizations WHERE operation_id = ?",
+                (operation_id,),
+            ).fetchall()
+            revision_rows = connection.execute(
+                """SELECT * FROM evm_settlement_revisions
+                WHERE settlement_id = ? ORDER BY revision_number""",
+                (parsed_settlement_id,),
+            ).fetchall()
+            if len(authorization_rows) != 1 or not revision_rows:
+                raise RuntimeError("Settlement authorization or revision history is missing or ambiguous.")
+            authorization = dict(authorization_rows[0])
+            latest = dict(revision_rows[-1])
+            if latest["revision_number"] != len(revision_rows) - 1:
+                raise RuntimeError("Settlement revision sequence is not contiguous.")
+
+            transaction = self._transaction_from_evm_authorization_snapshot(
+                authorization_rows[0]
+            )
+            try:
+                persisted_evidence = json.loads(latest["evidence_json"])
+                block_data = persisted_evidence["inclusion_block"]
+                receipt_data = persisted_evidence["receipt"]
+                state_provider_ids = tuple(persisted_evidence["provider_ids"])
+                finalized_heights = tuple(persisted_evidence["finalized_heights"])
+                observed_at = datetime.fromisoformat(latest["accepted_at"])
+                if (
+                    not isinstance(persisted_evidence, dict)
+                    or persisted_evidence["chain_id"] != 11155111
+                    or persisted_evidence["checkpoint_number"] != int(latest["accepted_checkpoint_number"])
+                    or persisted_evidence["checkpoint_hash"] != latest["accepted_checkpoint_hash"]
+                    or state_provider_ids != (
+                        latest["primary_provider_id"], latest["secondary_provider_id"]
+                    )
+                    or block_data["number"] != int(latest["receipt_block_number"])
+                    or block_data["hash"] != latest["receipt_block_hash"]
+                    or receipt_data["transaction_hash"] != latest["tx_hash"]
+                    or receipt_data["block_number"] != int(latest["receipt_block_number"])
+                    or receipt_data["block_hash"] != latest["receipt_block_hash"]
+                    or receipt_data["status"] != latest["receipt_status"]
+                    or str(receipt_data["gas_used"]) != latest["gas_used"]
+                    or str(receipt_data["effective_gas_price"]) != latest["effective_gas_price_wei"]
+                    or not isinstance(observed_at, datetime)
+                    or observed_at.tzinfo is None
+                    or observed_at.utcoffset() is None
+                ):
+                    raise ValueError("Persisted evidence fields do not match the latest revision.")
+                receipt = RPCReceipt(
+                    transaction_hash=receipt_data["transaction_hash"],
+                    block_number=receipt_data["block_number"],
+                    block_hash=receipt_data["block_hash"],
+                    status=receipt_data["status"],
+                    gas_used=receipt_data["gas_used"],
+                    effective_gas_price=receipt_data["effective_gas_price"],
+                )
+                block = RPCBlock(
+                    number=block_data["number"],
+                    block_hash=block_data["hash"],
+                    timestamp=block_data["timestamp"],
+                )
+                state = VerifiedChainState(
+                    chain_id=persisted_evidence["chain_id"],
+                    checkpoint_number=persisted_evidence["checkpoint_number"],
+                    checkpoint_hash=persisted_evidence["checkpoint_hash"],
+                    provider_ids=state_provider_ids,
+                    finalized_heights=finalized_heights,
+                    observed_at=observed_at,
+                    verifier_version=persisted_evidence["verifier_version"],
+                )
+                accepted_transaction = RPCTransaction(
+                    transaction_hash=latest["tx_hash"],
+                    block_number=block.number,
+                    block_hash=block.block_hash,
+                    sender=transaction.from_address,
+                    recipient=transaction.to,
+                    nonce=transaction.nonce,
+                    value=transaction.value,
+                    transaction_type=2,
+                    gas_limit=transaction.gas_limit,
+                    max_fee_per_gas=transaction.max_fee_per_gas,
+                    max_priority_fee_per_gas=transaction.max_priority_fee_per_gas,
+                    data=transaction.data,
+                    access_list=(),
+                    chain_id=transaction.chain_id,
+                )
+                accepted = VerifiedSettlementEvidence(
+                    chain_state=state,
+                    transaction=accepted_transaction,
+                    receipt=receipt,
+                    inclusion_block=block,
+                )
+            except (KeyError, TypeError, ValueError, OverflowError) as error:
+                raise RuntimeError(
+                    "Persisted latest EVM revision evidence cannot be reconstructed safely."
+                ) from error
+            connection.commit()
+        except Exception:
+            if connection.in_transaction:
+                connection.rollback()
+            raise
+        finally:
+            connection.close()
+
+        # The verifier obtains fresh dual-provider evidence for the same
+        # transaction hash. No caller-supplied evidence object is trusted.
+        observed = verifier.verify_reorg_candidate_evidence(accepted)
+        result = ReorgEvidenceResult.classify(accepted, observed)
+        if result.outcome is not ReorgOutcome.SAME_TX_REINCLUDED:
+            raise RuntimeError(
+                "Fresh dual-provider evidence does not prove same-transaction re-inclusion."
+            )
+
         evidence_material = {
-            "outcome": validated.outcome.value,
+            "outcome": result.outcome.value,
             "accepted": evidence_payload(accepted),
             "observed": evidence_payload(observed),
         }
-        evidence_json = json.dumps(
-            evidence_material, ensure_ascii=True, separators=(",", ":"), sort_keys=True
+        evidence_digest = hashlib.sha256(
+            json.dumps(
+                evidence_material, ensure_ascii=True,
+                separators=(",", ":"), sort_keys=True,
+            ).encode("utf-8")
+        ).hexdigest()
+        observed_day = observed.inclusion_utc_day
+        observed_receipt = observed.receipt
+        observed_tx = observed.transaction
+        gas_fee_wei = observed_receipt.gas_used * observed_receipt.effective_gas_price
+        value_wei = transaction.value if observed_receipt.status == 1 else 0
+        actual_debit_wei = value_wei + gas_fee_wei
+        if (
+            observed_receipt.gas_used <= 0
+            or observed_receipt.gas_used > transaction.gas_limit
+            or observed_receipt.effective_gas_price > transaction.max_fee_per_gas
+            or gas_fee_wei > transaction.maximum_gas_cost
+            or actual_debit_wei > transaction.maximum_debit
+            or actual_debit_wei > (1 << 256) - 1
+            or observed_tx.chain_id not in (None, 11155111)
+            or observed_tx.sender != transaction.from_address
+            or observed_tx.recipient != transaction.to
+            or observed_tx.nonce != transaction.nonce
+            or observed_tx.value != transaction.value
+            or observed_tx.transaction_type != 2
+            or observed_tx.gas_limit != transaction.gas_limit
+            or observed_tx.max_fee_per_gas != transaction.max_fee_per_gas
+            or observed_tx.max_priority_fee_per_gas != transaction.max_priority_fee_per_gas
+            or observed_tx.data != transaction.data
+            or observed_tx.access_list != ()
+        ):
+            raise RuntimeError("Observed re-inclusion debit or transaction identity is invalid.")
+
+        observed_evidence_json = json.dumps(
+            {
+                "chain_id": observed.chain_state.chain_id,
+                "checkpoint_hash": observed.chain_state.checkpoint_hash,
+                "checkpoint_number": observed.chain_state.checkpoint_number,
+                "finalized_heights": list(observed.chain_state.finalized_heights),
+                "inclusion_block": {
+                    "hash": observed.inclusion_block.block_hash,
+                    "number": observed.inclusion_block.number,
+                    "timestamp": observed.inclusion_block.timestamp,
+                },
+                "provider_ids": list(observed.chain_state.provider_ids),
+                "receipt": {
+                    "block_hash": observed_receipt.block_hash,
+                    "block_number": observed_receipt.block_number,
+                    "effective_gas_price": observed_receipt.effective_gas_price,
+                    "gas_used": observed_receipt.gas_used,
+                    "status": observed_receipt.status,
+                    "transaction_hash": observed_receipt.transaction_hash,
+                },
+                "transaction": {
+                    "access_list": [],
+                    "chain_id": transaction.chain_id,
+                    "data": transaction.data,
+                    "from_address": transaction.from_address,
+                    "gas_limit": transaction.gas_limit,
+                    "max_fee_per_gas": transaction.max_fee_per_gas,
+                    "max_priority_fee_per_gas": transaction.max_priority_fee_per_gas,
+                    "nonce": transaction.nonce,
+                    "to": transaction.to,
+                    "value": transaction.value,
+                },
+                "verifier_version": observed.chain_state.verifier_version,
+            },
+            ensure_ascii=True, separators=(",", ":"), sort_keys=True,
         )
-        evidence_digest = hashlib.sha256(evidence_json.encode("utf-8")).hexdigest()
-        revision_idempotency_key = (
-            f"reorg:{parsed_settlement_id}:{idempotency_key}"
-        )
-        reversal_idempotency_key = revision_idempotency_key + ":reversal"
-        debit_idempotency_key = revision_idempotency_key + ":debit"
         timestamp = (
             now or datetime.now(timezone.utc)
         ).astimezone(timezone.utc).isoformat()
@@ -4064,12 +4247,10 @@ class SQLitePolicyStore:
         connection = self._connect()
         try:
             connection.execute("BEGIN IMMEDIATE")
+            _, current_snapshot_digest = self._evm_finality_snapshot_digest(connection)
 
-            # Validate the full linked state before considering any write. This
-            # catches broken revision chains, accounting entries, reservations,
-            # nonce occupancy, policy bindings, and ambiguous linked records.
-            self._evm_finality_snapshot_digest(connection)
-
+            # Concurrent retries with the same key are successful only when
+            # the exact verified evidence and both accounting entries match.
             prior_resolution = connection.execute(
                 """SELECT * FROM evm_settlement_revisions
                 WHERE idempotency_key = ?""",
@@ -4086,7 +4267,7 @@ class SQLitePolicyStore:
                     or prior_resolution["resolution_type"] != "SAME_TX_REINCLUDED"
                     or prior_resolution["incident_id"] != parsed_incident_id
                     or prior_resolution["operator_principal"] != operator_principal
-                    or prior_resolution["evidence_json"] != evidence_json
+                    or prior_resolution["evidence_json"] != observed_evidence_json
                     or len(prior_entries) != 2
                     or any(entry["evidence_digest"] != evidence_digest for entry in prior_entries)
                     or {entry["entry_kind"] for entry in prior_entries}
@@ -4104,17 +4285,16 @@ class SQLitePolicyStore:
                     "already_resolved": True,
                     "chain_paused": True,
                 }
+            if current_snapshot_digest != initial_snapshot_digest:
+                raise RuntimeError(
+                    "EVM settlement state changed during external re-inclusion verification; retry required."
+                )
 
             settlement_rows = connection.execute(
                 """SELECT * FROM evm_settlements
                 WHERE settlement_id = ? AND chain_id = '11155111'""",
                 (parsed_settlement_id,),
             ).fetchall()
-            if len(settlement_rows) != 1:
-                raise RuntimeError("Accepted Sepolia settlement is missing or ambiguous.")
-            settlement = settlement_rows[0]
-            operation_id = settlement["operation_id"]
-
             incident_rows = connection.execute(
                 """SELECT * FROM evm_chain_incidents
                 WHERE incident_id = ? AND chain_id = '11155111'
@@ -4122,14 +4302,13 @@ class SQLitePolicyStore:
                 (parsed_incident_id, parsed_settlement_id),
             ).fetchall()
             pause_rows = connection.execute(
-                """SELECT * FROM evm_chain_pauses
-                WHERE chain_id = '11155111'""",
+                "SELECT * FROM evm_chain_pauses WHERE chain_id = '11155111'"
             ).fetchall()
             if (
-                len(incident_rows) != 1
+                len(settlement_rows) != 1
+                or len(incident_rows) != 1
                 or incident_rows[0]["incident_type"] not in {
-                    "ACCEPTED_CHECKPOINT_CHANGED",
-                    "SETTLEMENT_INCLUSION_CHANGED",
+                    "ACCEPTED_CHECKPOINT_CHANGED", "SETTLEMENT_INCLUSION_CHANGED"
                 }
                 or len(pause_rows) != 1
                 or pause_rows[0]["incident_id"] != parsed_incident_id
@@ -4137,37 +4316,31 @@ class SQLitePolicyStore:
                 raise RuntimeError(
                     "The supplied settlement incident must be the exact active Sepolia pause."
                 )
-
+            settlement = settlement_rows[0]
+            operation_id = settlement["operation_id"]
             authorization_rows = connection.execute(
-                """SELECT * FROM evm_authorizations
-                WHERE operation_id = ?""",
+                "SELECT * FROM evm_authorizations WHERE operation_id = ?",
                 (operation_id,),
             ).fetchall()
             operation_rows = connection.execute(
-                """SELECT * FROM gateway_operations
-                WHERE operation_id = ?""",
+                "SELECT * FROM gateway_operations WHERE operation_id = ?",
                 (operation_id,),
             ).fetchall()
+            if len(authorization_rows) != 1 or len(operation_rows) != 1:
+                raise RuntimeError("Settlement authorization or gateway operation is ambiguous.")
+            authorization = authorization_rows[0]
+            operation = operation_rows[0]
             reservation_rows = connection.execute(
                 """SELECT * FROM daily_reservations
                 WHERE policy_id = ? AND request_id = ?""",
-                (settlement["operation_id"] and authorization_rows[0]["policy_id"]
-                 if len(authorization_rows) == 1 else "", f"gateway:{operation_id}"),
+                (authorization["policy_id"], f"gateway:{operation_id}"),
             ).fetchall()
             occupancy_rows = connection.execute(
-                """SELECT * FROM evm_nonce_occupancies
-                WHERE operation_id = ?""",
+                "SELECT * FROM evm_nonce_occupancies WHERE operation_id = ?",
                 (operation_id,),
             ).fetchall()
-            if (
-                len(authorization_rows) != 1
-                or len(operation_rows) != 1
-                or len(reservation_rows) != 1
-                or len(occupancy_rows) != 1
-            ):
-                raise RuntimeError("Settlement authorization, operation, reservation, or nonce occupancy is ambiguous.")
-            authorization = authorization_rows[0]
-            operation = operation_rows[0]
+            if len(reservation_rows) != 1 or len(occupancy_rows) != 1:
+                raise RuntimeError("Settlement reservation or nonce occupancy is missing or ambiguous.")
             reservation = reservation_rows[0]
             occupancy = occupancy_rows[0]
             self._assert_evm_nonce_occupancy_consistent(connection, operation_id)
@@ -4183,26 +4356,12 @@ class SQLitePolicyStore:
                 or authorization["claimed_at"] is None
                 or authorization["revoked_at"] is not None
                 or authorization["expired_at"] is not None
-                or authorization["chain_id"] != settlement["chain_id"]
-                or authorization["sender"] != settlement["sender"]
-                or authorization["tx_digest"] != settlement["tx_digest"]
             ):
-                raise RuntimeError("Settlement authorization, settled reservation, or consumed nonce is inconsistent.")
-
-            transaction = self._transaction_from_evm_authorization_snapshot(authorization)
-            if (
-                transaction.chain_id != 11155111
-                or transaction.from_address != settlement["sender"]
-                or str(transaction.nonce) != settlement["nonce"]
-                or transaction.tx_digest != settlement["tx_digest"]
-                or transaction.maximum_debit != int(settlement["maximum_debit_wei"])
-            ):
-                raise RuntimeError("Persisted authorization does not match the accepted settlement.")
+                raise RuntimeError("Settlement authorization, reservation, or consumed nonce is inconsistent.")
 
             revisions = connection.execute(
                 """SELECT * FROM evm_settlement_revisions
-                WHERE settlement_id = ?
-                ORDER BY revision_number""",
+                WHERE settlement_id = ? ORDER BY revision_number""",
                 (parsed_settlement_id,),
             ).fetchall()
             if not revisions:
@@ -4210,9 +4369,6 @@ class SQLitePolicyStore:
             latest = revisions[-1]
             if (
                 latest["revision_number"] != len(revisions) - 1
-                or latest["resolution_type"] not in {
-                    "INITIAL_SETTLEMENT", "ORIGINAL_STILL_CANONICAL", "SAME_TX_REINCLUDED"
-                }
                 or latest["tx_hash"] != settlement["tx_hash"]
                 or latest["tx_digest"] != settlement["tx_digest"]
                 or latest["sender"] != settlement["sender"]
@@ -4223,66 +4379,9 @@ class SQLitePolicyStore:
                 or latest["accepted_checkpoint_hash"] != accepted.chain_state.checkpoint_hash
                 or (latest["primary_provider_id"], latest["secondary_provider_id"])
                     != accepted.chain_state.provider_ids
-                or accepted.transaction.transaction_hash != latest["tx_hash"]
-                or accepted.transaction.sender != transaction.from_address
-                or accepted.transaction.recipient != transaction.to
-                or accepted.transaction.nonce != transaction.nonce
-                or accepted.transaction.value != transaction.value
-                or accepted.transaction.transaction_type != 2
-                or accepted.transaction.gas_limit != transaction.gas_limit
-                or accepted.transaction.max_fee_per_gas != transaction.max_fee_per_gas
-                or accepted.transaction.max_priority_fee_per_gas != transaction.max_priority_fee_per_gas
-                or accepted.transaction.data != transaction.data
-                or accepted.transaction.access_list != ()
-                or accepted.transaction.chain_id not in (None, 11155111)
-                or accepted.receipt.status != latest["receipt_status"]
-                or str(accepted.receipt.gas_used) != latest["gas_used"]
-                or str(accepted.receipt.effective_gas_price) != latest["effective_gas_price_wei"]
-                or str(accepted.receipt.block_number) != latest["receipt_block_number"]
-                or accepted.receipt.block_hash != latest["receipt_block_hash"]
             ):
-                raise RuntimeError("Accepted evidence does not match the latest persisted settlement revision.")
+                raise RuntimeError("Latest settlement revision changed after evidence verification.")
 
-            observed_tx = observed.transaction
-            observed_receipt = observed.receipt
-            if (
-                observed_tx.transaction_hash != transaction.tx_digest and False
-            ):
-                raise RuntimeError("Unreachable transaction identity guard.")
-            if (
-                observed_tx.chain_id not in (None, 11155111)
-                or observed_tx.sender != transaction.from_address
-                or observed_tx.recipient != transaction.to
-                or observed_tx.nonce != transaction.nonce
-                or observed_tx.value != transaction.value
-                or observed_tx.transaction_type != 2
-                or observed_tx.gas_limit != transaction.gas_limit
-                or observed_tx.max_fee_per_gas != transaction.max_fee_per_gas
-                or observed_tx.max_priority_fee_per_gas != transaction.max_priority_fee_per_gas
-                or observed_tx.data != transaction.data
-                or observed_tx.access_list != ()
-                or observed_receipt.status not in (0, 1)
-                or observed_receipt.gas_used <= 0
-                or observed_receipt.gas_used > transaction.gas_limit
-                or observed_receipt.effective_gas_price > transaction.max_fee_per_gas
-            ):
-                raise RuntimeError("Observed re-inclusion evidence does not match the authorized transaction.")
-            gas_fee_wei = observed_receipt.gas_used * observed_receipt.effective_gas_price
-            value_wei = transaction.value if observed_receipt.status == 1 else 0
-            actual_debit_wei = value_wei + gas_fee_wei
-            if (
-                gas_fee_wei > transaction.maximum_gas_cost
-                or actual_debit_wei > transaction.maximum_debit
-                or actual_debit_wei > (1 << 256) - 1
-                or observed_tx.block_number != observed_receipt.block_number
-                or observed_tx.block_hash != observed_receipt.block_hash
-                or observed_receipt.block_number != observed.inclusion_block.number
-                or observed_receipt.block_hash != observed.inclusion_block.block_hash
-                or observed_receipt.block_number > observed.chain_state.checkpoint_number
-            ):
-                raise RuntimeError("Observed re-inclusion debit or inclusion metadata is invalid.")
-
-            observed_day = observed.inclusion_utc_day
             resolution_id = str(uuid.uuid5(
                 uuid.NAMESPACE_URL,
                 f"agentguard:evm-reorg:{parsed_settlement_id}:{idempotency_key}:{evidence_digest}",
@@ -4296,45 +4395,6 @@ class SQLitePolicyStore:
             if previous_actual_debit < 0 or previous_actual_debit > (1 << 256) - 1:
                 raise RuntimeError("Previous settlement debit is outside uint256.")
 
-            observed_evidence_json = json.dumps(
-                {
-                    "chain_id": observed.chain_state.chain_id,
-                    "checkpoint_hash": observed.chain_state.checkpoint_hash,
-                    "checkpoint_number": observed.chain_state.checkpoint_number,
-                    "finalized_heights": list(observed.chain_state.finalized_heights),
-                    "inclusion_block": {
-                        "hash": observed.inclusion_block.block_hash,
-                        "number": observed.inclusion_block.number,
-                        "timestamp": observed.inclusion_block.timestamp,
-                    },
-                    "provider_ids": list(observed.chain_state.provider_ids),
-                    "receipt": {
-                        "block_hash": observed_receipt.block_hash,
-                        "block_number": observed_receipt.block_number,
-                        "effective_gas_price": observed_receipt.effective_gas_price,
-                        "gas_used": observed_receipt.gas_used,
-                        "status": observed_receipt.status,
-                        "transaction_hash": observed_receipt.transaction_hash,
-                    },
-                    "transaction": {
-                        "access_list": list(observed_tx.access_list),
-                        "block_hash": observed_tx.block_hash,
-                        "block_number": observed_tx.block_number,
-                        "chain_id": observed_tx.chain_id,
-                        "data": observed_tx.data,
-                        "from": observed_tx.sender,
-                        "gas": observed_tx.gas_limit,
-                        "hash": observed_tx.transaction_hash,
-                        "max_fee_per_gas": observed_tx.max_fee_per_gas,
-                        "max_priority_fee_per_gas": observed_tx.max_priority_fee_per_gas,
-                        "nonce": observed_tx.nonce,
-                        "to": observed_tx.recipient,
-                        "type": observed_tx.transaction_type,
-                        "value": observed_tx.value,
-                    },
-                },
-                ensure_ascii=True, separators=(",", ":"), sort_keys=True,
-            )
             revision_values = {
                 "revision_id": revision_id,
                 "settlement_id": parsed_settlement_id,
@@ -4362,7 +4422,7 @@ class SQLitePolicyStore:
                 "secondary_provider_id": observed.chain_state.provider_ids[1],
                 "verifier_version": observed.chain_state.verifier_version,
                 "spec_version": latest["spec_version"],
-                "evidence_json": evidence_json,
+                "evidence_json": observed_evidence_json,
                 "resolution_type": "SAME_TX_REINCLUDED",
                 "incident_id": parsed_incident_id,
                 "resolution_id": resolution_id,
@@ -4434,8 +4494,8 @@ class SQLitePolicyStore:
                 "Verified same-transaction re-inclusion appended; accounting corrected and Sepolia remains paused.",
                 timestamp,
             )
-            # Run the complete linked-state validator again over the new
-            # revision and both append-only accounting entries before commit.
+            # Validate the resulting append-only chain and accounting before
+            # commit. No reservation, nonce, or pause transition is performed.
             self._evm_finality_snapshot_digest(connection)
             connection.commit()
             return {
