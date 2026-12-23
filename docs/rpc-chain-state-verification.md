@@ -252,3 +252,15 @@ This check is deliberately separate from persistence and settlement. It does not
 the authorization row itself, mutate storage, consume the nonce, or release a budget
 reservation. Callers MUST NOT build the expected transaction from the incoming RPC
 response or from the untrusted request after authorization.
+
+## Post-finality reorganization candidate observations
+
+`ChainStateVerifier.verify_reorg_candidate_evidence(accepted)` is a separate read-only path for obtaining fresh evidence after a possible post-finality reorganization.
+
+Unlike `verify_persisted_settlement`, this path does not require the previously accepted checkpoint hash to remain canonical. It uses the accepted evidence only as the immutable transaction identity/body and minimum previously finalized height, obtains a fresh dual-provider finalized checkpoint, and then independently corroborates the candidate transaction, receipt, and inclusion block against that checkpoint.
+
+The method fails closed on provider-pair mismatch, checkpoint rollback, stale/future finalized observations, missing or disagreeing transaction/receipt data, changed authorized transaction fields, unsupported transaction shapes, inclusion above finality, inconsistent canonical block hashes, and uint256 maximum-debit overflow. RPC failures remain typed and sanitized.
+
+The returned `VerifiedSettlementEvidence` can be passed to `ReorgEvidenceResult.classify(accepted, observed)` to classify only `ORIGINAL_STILL_CANONICAL`, `SAME_TX_REINCLUDED`, or `UNRESOLVED`. This path does not discover competing nonce-consuming transactions and does not mutate settlements, accounting, nonce occupancy, reservations, incidents, or pause state.
+
+Two distinct provider IDs are required, but they do not prove independent upstream infrastructure. Provider independence remains an operational configuration assumption. Dual-provider agreement is corroborating observation, not cryptographic consensus proof.
