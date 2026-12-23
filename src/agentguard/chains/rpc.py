@@ -1012,6 +1012,7 @@ class ChainStateVerifier:
             raise RPCProviderError(RPCErrorCode.NONCE_SEARCH_RANGE_INCOMPLETE, "verifier")
 
         matches: list[tuple[str, int, str, int]] = []
+        accepted_transaction_seen = False
         for height in range(start, state.checkpoint_number + 1):
             observations = tuple(
                 provider.get_block_transactions(height, self._timeout(deadline))
@@ -1021,6 +1022,13 @@ class ChainStateVerifier:
             if left != right or left.block.number != height or right.block.number != height:
                 raise RPCProviderError(RPCErrorCode.BLOCK_HASH_MISMATCH, "verifier")
             for transaction in left.transactions:
+                if transaction.transaction_hash == accepted.transaction.transaction_hash:
+                    if (
+                        transaction.sender != accepted.transaction.sender
+                        or transaction.nonce != accepted.transaction.nonce
+                    ):
+                        raise RPCProviderError(RPCErrorCode.INVALID_RPC_RESPONSE, "verifier")
+                    accepted_transaction_seen = True
                 if (
                     transaction.sender == accepted.transaction.sender
                     and transaction.nonce == accepted.transaction.nonce
@@ -1032,6 +1040,8 @@ class ChainStateVerifier:
                     if len(matches) > 1:
                         raise RPCProviderError(RPCErrorCode.NONCE_SEARCH_AMBIGUOUS, "verifier")
 
+        if accepted_transaction_seen and matches:
+            raise RPCProviderError(RPCErrorCode.NONCE_SEARCH_AMBIGUOUS, "verifier")
         if not matches:
             raise RPCProviderError(RPCErrorCode.NONCE_SEARCH_NO_MATCH, "verifier")
         candidate_hash, discovered_height, discovered_block_hash, discovered_chain_id = matches[0]
