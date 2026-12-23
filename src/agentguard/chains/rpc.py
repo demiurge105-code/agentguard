@@ -1011,7 +1011,7 @@ class ChainStateVerifier:
         if span <= 0 or span > self._config.max_nonce_search_blocks:
             raise RPCProviderError(RPCErrorCode.NONCE_SEARCH_RANGE_INCOMPLETE, "verifier")
 
-        matches: list[str] = []
+        matches: list[tuple[str, int, str]] = []
         for height in range(start, state.checkpoint_number + 1):
             observations = tuple(
                 provider.get_block_transactions(height, self._timeout(deadline))
@@ -1026,13 +1026,13 @@ class ChainStateVerifier:
                     and transaction.nonce == accepted.transaction.nonce
                     and transaction.transaction_hash != accepted.transaction.transaction_hash
                 ):
-                    matches.append(transaction.transaction_hash)
+                    matches.append((transaction.transaction_hash, height, left.block.block_hash))
                     if len(matches) > 1:
                         raise RPCProviderError(RPCErrorCode.NONCE_SEARCH_AMBIGUOUS, "verifier")
 
         if not matches:
             raise RPCProviderError(RPCErrorCode.NONCE_SEARCH_NO_MATCH, "verifier")
-        candidate_hash = matches[0]
+        candidate_hash, discovered_height, discovered_block_hash = matches[0]
         transactions = tuple(
             provider.get_transaction(candidate_hash, self._timeout(deadline))
             for provider in self._providers
@@ -1056,6 +1056,8 @@ class ChainStateVerifier:
             or first_tx.block_hash is None
             or first_tx.block_number < start
             or first_tx.block_number > state.checkpoint_number
+            or first_tx.block_number != discovered_height
+            or first_tx.block_hash != discovered_block_hash
             or first_tx.gas_limit is None
             or first_tx.max_fee_per_gas is None
             or first_tx.max_priority_fee_per_gas is None
