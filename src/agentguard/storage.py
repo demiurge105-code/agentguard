@@ -2043,6 +2043,106 @@ class SQLitePolicyStore:
         ).fetchall()
         material["incidents"] = [dict(row) for row in incidents]
 
+        resolution_rows = connection.execute(
+            """SELECT resolutions.*,
+                      incidents.rowid AS linked_incident_rowid,
+                      incidents.chain_id AS linked_incident_chain_id,
+                      incidents.settlement_id AS linked_incident_settlement_id,
+                      incidents.incident_type AS linked_incident_type,
+                      revisions.chain_id AS linked_revision_chain_id,
+                      revisions.incident_id AS linked_revision_incident_id,
+                      revisions.resolution_id AS linked_revision_resolution_id,
+                      revisions.resolution_type AS linked_revision_type,
+                      revisions.evidence_json AS linked_revision_evidence_json
+            FROM evm_incident_resolutions AS resolutions
+            LEFT JOIN evm_chain_incidents AS incidents
+              ON incidents.incident_id = resolutions.incident_id
+            LEFT JOIN evm_settlement_revisions AS revisions
+              ON revisions.settlement_id = resolutions.settlement_id
+             AND revisions.revision_id = resolutions.revision_id
+            ORDER BY resolutions.resolution_id"""
+        ).fetchall()
+        duplicate_resolution_ids = connection.execute(
+            """SELECT COUNT(*) AS row_count FROM (
+                SELECT resolution_id FROM evm_incident_resolutions
+                GROUP BY resolution_id HAVING COUNT(*) <> 1
+            )"""
+        ).fetchone()["row_count"]
+        duplicate_resolution_incidents = connection.execute(
+            """SELECT COUNT(*) AS row_count FROM (
+                SELECT incident_id FROM evm_incident_resolutions
+                GROUP BY incident_id HAVING COUNT(*) <> 1
+            )"""
+        ).fetchone()["row_count"]
+        duplicate_resolution_keys = connection.execute(
+            """SELECT COUNT(*) AS row_count FROM (
+                SELECT idempotency_key FROM evm_incident_resolutions
+                GROUP BY idempotency_key HAVING COUNT(*) <> 1
+            )"""
+        ).fetchone()["row_count"]
+        if (
+            duplicate_resolution_ids
+            or duplicate_resolution_incidents
+            or duplicate_resolution_keys
+        ):
+            raise RuntimeError("EVM incident-resolution uniqueness invariants are violated.")
+
+        for resolution in resolution_rows:
+            try:
+                resolved_at = datetime.fromisoformat(resolution["resolved_at"])
+                timestamp_valid = (
+                    resolved_at.tzinfo is not None and resolved_at.utcoffset() is not None
+                )
+                revision_evidence = json.loads(
+                    resolution["linked_revision_evidence_json"]
+                )
+                evidence_digest_valid = (
+                    isinstance(revision_evidence, dict)
+                    and hashlib.sha256(
+                        resolution["linked_revision_evidence_json"].encode("utf-8")
+                    ).hexdigest() == resolution["evidence_digest"]
+                )
+            except (TypeError, ValueError, AttributeError):
+                timestamp_valid = False
+                evidence_digest_valid = False
+            if (
+                resolution["linked_incident_rowid"] is None
+                or resolution["linked_incident_rowid"] > incident_watermark
+                or resolution["chain_id"] != "11155111"
+                or resolution["linked_incident_chain_id"] != "11155111"
+                or resolution["linked_incident_settlement_id"] != resolution["settlement_id"]
+                or resolution["linked_incident_type"] not in (
+                    "ACCEPTED_CHECKPOINT_CHANGED",
+                    "SETTLEMENT_INCLUSION_CHANGED",
+                    "FINALITY_RECHECK_FAILED",
+                    "PERSISTED_EVIDENCE_INVALID",
+                )
+                or resolution["linked_revision_chain_id"] != "11155111"
+                or resolution["linked_revision_incident_id"] != resolution["incident_id"]
+                or resolution["linked_revision_resolution_id"] != resolution["resolution_id"]
+                or resolution["linked_revision_type"] != resolution["resolution_type"]
+                or resolution["resolution_type"] not in (
+                    "ORIGINAL_STILL_CANONICAL", "SAME_TX_REINCLUDED"
+                )
+                or not isinstance(resolution["evidence_digest"], str)
+                or not re.fullmatch(r"[0-9a-f]{64}", resolution["evidence_digest"])
+                or not evidence_digest_valid
+                or not isinstance(resolution["operator_principal"], str)
+                or not resolution["operator_principal"]
+                or not isinstance(resolution["idempotency_key"], str)
+                or not resolution["idempotency_key"]
+                or not isinstance(resolution["resolved_at"], str)
+                or not resolution["resolved_at"]
+                or len(resolution["operator_principal"]) > 128
+                or len(resolution["idempotency_key"]) > 256
+                or not timestamp_valid
+            ):
+                raise RuntimeError(
+                    "EVM incident-resolution record is orphaned, malformed, or inconsistently linked."
+                )
+
+        material["incident_resolutions"] = [dict(row) for row in resolution_rows]
+
         orphan_revisions = connection.execute(
             """SELECT COUNT(*) AS row_count
             FROM evm_settlement_revisions AS revisions
@@ -2064,7 +2164,9 @@ class SQLitePolicyStore:
                 "EVM revision or accounting records are orphaned from accepted Sepolia settlements."
             )
 
-        linked_row_count = len(settlements) + len(incidents) + len(pause)
+        linked_row_count = (
+            len(settlements) + len(incidents) + len(pause) + len(resolution_rows)
+        )
         incident_ids = {row["incident_id"] for row in incidents}
         for settlement in settlements:
             operation_id = settlement["operation_id"]
@@ -2556,130 +2658,6 @@ class SQLitePolicyStore:
         raise RuntimeError(
             "Generic EVM finality pause release is disabled; use the outcome-specific fail-closed recovery path."
         )
-        if not isinstance(expected_pause_incident_id, str) or not expected_pause_incident_id:
-            raise ValueError("expected_pause_incident_id must be non-empty.")
-        if not isinstance(expected_snapshot_digest, str) or not re.fullmatch(
-            r"[0-9a-f]{64}", expected_snapshot_digest
-        ):
-            raise ValueError("expected_snapshot_digest must be a lowercase SHA-256 digest.")
-        if not isinstance(reconciliation_id, str) or not re.fullmatch(
-            r"[0-9a-f]{32}", reconciliation_id
-        ):
-            raise ValueError("reconciliation_id must be a 32-character lowercase hex value.")
-        if type(verified_settlement_count) is not int or not 0 <= verified_settlement_count <= 100:
-            raise ValueError("verified_settlement_count must be between 0 and 100.")
-        if actor_id != "owner-api":
-            raise ValueError("actor_id must be the authenticated owner principal.")
-        if not isinstance(reason, str) or not reason.strip() or len(reason.strip()) > 500:
-            raise ValueError("reason must contain 1-500 non-whitespace characters.")
-        if now is not None and (
-            not isinstance(now, datetime) or now.tzinfo is None or now.utcoffset() is None
-        ):
-            raise ValueError("now must be a timezone-aware datetime.")
-        timestamp = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat()
-        resolution_id = str(uuid.uuid4())
-        evidence = {
-            "actor_id": actor_id,
-            "reconciliation_id": reconciliation_id,
-            "reason": reason.strip(),
-            "previous_pause_incident_id": expected_pause_incident_id,
-            "verified_settlement_count": str(verified_settlement_count),
-            "snapshot_digest": expected_snapshot_digest,
-            "resolved_at": timestamp,
-        }
-        evidence_json = json.dumps(
-            evidence, ensure_ascii=True, separators=(",", ":"), sort_keys=True
-        )
-        connection = self._connect()
-        try:
-            connection.execute("BEGIN IMMEDIATE")
-            pause = connection.execute(
-                "SELECT incident_id FROM evm_chain_pauses WHERE chain_id = '11155111'"
-            ).fetchone()
-            if pause is None or pause["incident_id"] != expected_pause_incident_id:
-                raise RuntimeError("The active Sepolia pause changed; reconciliation was not applied.")
-            if type(expected_incident_watermark) is not int or expected_incident_watermark < 0:
-                raise ValueError("expected_incident_watermark must be a non-negative integer.")
-            settlement_count, current_digest = self._evm_finality_snapshot_digest(
-                connection, expected_incident_watermark
-            )
-            if (
-                settlement_count != verified_settlement_count
-                or current_digest != expected_snapshot_digest
-            ):
-                raise RuntimeError("The persisted settlement snapshot changed during reconciliation.")
-            new_incidents = connection.execute(
-                """SELECT incident_type, evidence_json FROM evm_chain_incidents
-                WHERE chain_id = '11155111' AND rowid > ?""",
-                (expected_incident_watermark,),
-            ).fetchall()
-            for new_incident in new_incidents:
-                try:
-                    new_evidence = json.loads(new_incident["evidence_json"])
-                except (TypeError, ValueError):
-                    raise RuntimeError("A new malformed incident prevents reconciliation.")
-                if (
-                    new_incident["incident_type"] != "MANUAL_RECONCILIATION_SETTLEMENT_VERIFIED"
-                    or new_evidence.get("reconciliation_id") != reconciliation_id
-                    or new_evidence.get("pause_incident_id") != expected_pause_incident_id
-                    or new_evidence.get("snapshot_digest") != expected_snapshot_digest
-                ):
-                    raise RuntimeError("A new chain incident occurred during reconciliation.")
-            settlement_ids = {
-                row["settlement_id"]
-                for row in connection.execute(
-                    "SELECT settlement_id FROM evm_settlements WHERE chain_id = '11155111'"
-                ).fetchall()
-            }
-            verified_ids: set[str] = set()
-            check_rows = connection.execute(
-                """SELECT settlement_id, evidence_json FROM evm_chain_incidents
-                WHERE chain_id = '11155111'
-                  AND incident_type = 'MANUAL_RECONCILIATION_SETTLEMENT_VERIFIED'"""
-            ).fetchall()
-            for check_row in check_rows:
-                try:
-                    check_evidence = json.loads(check_row["evidence_json"])
-                except (TypeError, ValueError):
-                    continue
-                if (
-                    check_evidence.get("reconciliation_id") == reconciliation_id
-                    and check_evidence.get("pause_incident_id") == expected_pause_incident_id
-                    and check_evidence.get("snapshot_digest") == expected_snapshot_digest
-                ):
-                    verified_ids.add(check_row["settlement_id"])
-            if verified_ids != settlement_ids:
-                raise RuntimeError("Every accepted settlement must have a successful recheck in this reconciliation.")
-            connection.execute(
-                """INSERT INTO evm_chain_incidents (
-                    incident_id, chain_id, settlement_id, incident_type,
-                    evidence_json, detected_at, created_at
-                ) VALUES (?, '11155111', NULL, 'MANUAL_RECONCILIATION_RESOLVED', ?, ?, ?)""",
-                (resolution_id, evidence_json, timestamp, timestamp),
-            )
-            deleted = connection.execute(
-                """DELETE FROM evm_chain_pauses
-                WHERE chain_id = '11155111' AND incident_id = ?""",
-                (expected_pause_incident_id,),
-            ).rowcount
-            if deleted != 1:
-                raise RuntimeError("The active Sepolia pause changed during reconciliation.")
-            connection.commit()
-            return {
-                "resolution_id": resolution_id,
-                "resumed": True,
-                "verified_settlement_count": settlement_count,
-                "snapshot_digest": current_digest,
-                "actor_id": actor_id,
-                "resolved_at": timestamp,
-            }
-        except Exception:
-            if connection.in_transaction:
-                connection.rollback()
-            raise
-        finally:
-            connection.close()
-
     def record_evm_finality_incident(
         self,
         settlement_id: str,
@@ -2818,11 +2796,32 @@ class SQLitePolicyStore:
                 "SELECT COUNT(*) AS count FROM evm_settlements WHERE chain_id = '11155111'"
             ).fetchone()["count"]
             rows = connection.execute(
-                """SELECT incident_id, chain_id, settlement_id, incident_type,
-                          evidence_json, detected_at, created_at
-                FROM evm_chain_incidents
-                WHERE chain_id = '11155111'
-                ORDER BY created_at DESC, incident_id DESC
+                """SELECT incidents.incident_id, incidents.chain_id,
+                          incidents.settlement_id, incidents.incident_type,
+                          incidents.evidence_json, incidents.detected_at,
+                          incidents.created_at,
+                          resolutions.resolution_id,
+                          resolutions.chain_id AS resolution_chain_id,
+                          resolutions.settlement_id AS resolution_settlement_id,
+                          resolutions.revision_id,
+                          resolutions.resolution_type,
+                          resolutions.evidence_digest,
+                          resolutions.operator_principal,
+                          resolutions.idempotency_key,
+                          resolutions.resolved_at,
+                          revisions.chain_id AS revision_chain_id,
+                          revisions.incident_id AS revision_incident_id,
+                          revisions.resolution_id AS revision_resolution_id,
+                          revisions.resolution_type AS revision_resolution_type,
+                          revisions.evidence_json AS revision_evidence_json
+                FROM evm_chain_incidents AS incidents
+                LEFT JOIN evm_incident_resolutions AS resolutions
+                  ON resolutions.incident_id = incidents.incident_id
+                LEFT JOIN evm_settlement_revisions AS revisions
+                  ON revisions.settlement_id = resolutions.settlement_id
+                 AND revisions.revision_id = resolutions.revision_id
+                WHERE incidents.chain_id = '11155111'
+                ORDER BY incidents.created_at DESC, incidents.incident_id DESC
                 LIMIT ? OFFSET ?""",
                 (limit, offset),
             ).fetchall()
@@ -2836,6 +2835,53 @@ class SQLitePolicyStore:
                 except (TypeError, ValueError):
                     evidence = None
                     evidence_error = "invalid_persisted_incident_evidence"
+                resolution = None
+                if row["resolution_id"] is not None:
+                    try:
+                        resolved_at = datetime.fromisoformat(row["resolved_at"])
+                        revision_evidence = json.loads(row["revision_evidence_json"])
+                        resolution_valid = (
+                            row["resolution_chain_id"] == row["chain_id"] == "11155111"
+                            and row["resolution_settlement_id"] == row["settlement_id"]
+                            and row["revision_chain_id"] == "11155111"
+                            and row["revision_incident_id"] == row["incident_id"]
+                            and row["revision_resolution_id"] == row["resolution_id"]
+                            and row["revision_resolution_type"] == row["resolution_type"]
+                            and row["incident_type"] in (
+                                "ACCEPTED_CHECKPOINT_CHANGED",
+                                "SETTLEMENT_INCLUSION_CHANGED",
+                                "FINALITY_RECHECK_FAILED",
+                                "PERSISTED_EVIDENCE_INVALID",
+                            )
+                            and row["resolution_type"] in (
+                                "ORIGINAL_STILL_CANONICAL", "SAME_TX_REINCLUDED"
+                            )
+                            and isinstance(revision_evidence, dict)
+                            and hashlib.sha256(
+                                row["revision_evidence_json"].encode("utf-8")
+                            ).hexdigest() == row["evidence_digest"]
+                            and isinstance(row["operator_principal"], str)
+                            and 0 < len(row["operator_principal"]) <= 128
+                            and isinstance(row["idempotency_key"], str)
+                            and 0 < len(row["idempotency_key"]) <= 256
+                            and resolved_at.tzinfo is not None
+                            and resolved_at.utcoffset() is not None
+                        )
+                    except (TypeError, ValueError, AttributeError):
+                        resolution_valid = False
+                    if not resolution_valid:
+                        raise RuntimeError(
+                            "Persisted EVM incident resolution is malformed or inconsistently linked."
+                        )
+                    resolution = {
+                        "resolution_id": row["resolution_id"],
+                        "resolution_type": row["resolution_type"],
+                        "revision_id": row["revision_id"],
+                        "evidence_digest": row["evidence_digest"],
+                        "operator_principal": row["operator_principal"],
+                        "idempotency_key": row["idempotency_key"],
+                        "resolved_at": row["resolved_at"],
+                    }
                 incidents.append({
                     "incident_id": row["incident_id"],
                     "chain_id": row["chain_id"],
@@ -2843,6 +2889,8 @@ class SQLitePolicyStore:
                     "incident_type": row["incident_type"],
                     "evidence": evidence,
                     "evidence_error": evidence_error,
+                    "resolved": resolution is not None,
+                    "resolution": resolution,
                     "detected_at": row["detected_at"],
                     "created_at": row["created_at"],
                 })
