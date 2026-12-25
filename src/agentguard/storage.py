@@ -5195,10 +5195,33 @@ class SQLitePolicyStore:
                     "DELETE FROM evm_chain_pauses WHERE chain_id = '11155111' AND incident_id = ?",
                     (incident_id,),
                 )
-                if connection.execute(
-                    "SELECT changes() AS count"
-                ).fetchone()["count"] != 1:
+                if connection.execute("SELECT changes() AS count").fetchone()["count"] != 1:
                     raise RuntimeError("Exact active pause could not be released.")
+            else:
+                next_unresolved = connection.execute(
+                    """SELECT incidents.incident_id, incidents.incident_type
+                    FROM evm_chain_incidents AS incidents
+                    LEFT JOIN evm_incident_resolutions AS resolutions
+                      ON resolutions.incident_id = incidents.incident_id
+                    WHERE incidents.chain_id = '11155111'
+                      AND resolutions.incident_id IS NULL
+                    ORDER BY incidents.created_at, incidents.incident_id
+                    LIMIT 1"""
+                ).fetchone()
+                if next_unresolved is None:
+                    raise RuntimeError("Unresolved incident count changed unexpectedly.")
+                connection.execute(
+                    """UPDATE evm_chain_pauses
+                    SET incident_id = ?, pause_reason = ?
+                    WHERE chain_id = '11155111' AND incident_id = ?""",
+                    (
+                        next_unresolved["incident_id"],
+                        f"Unresolved finality incident: {next_unresolved['incident_type']}",
+                        incident_id,
+                    ),
+                )
+                if connection.execute("SELECT changes() AS count").fetchone()["count"] != 1:
+                    raise RuntimeError("Active pause could not be rebound to the remaining incident.")
             self._insert_gateway_event(
                 connection, operation_id, operation["status"], operation["status"],
                 "EVM_ORIGINAL_STILL_CANONICAL_RESOLVED", "system", operator_principal,
