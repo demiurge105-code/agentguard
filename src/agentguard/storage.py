@@ -5019,8 +5019,13 @@ class SQLitePolicyStore:
         if (
             observed.inclusion_block.number != accepted.inclusion_block.number
             or observed.inclusion_block.block_hash != accepted.inclusion_block.block_hash
+            or observed.inclusion_block.timestamp != accepted.inclusion_block.timestamp
             or observed.receipt != accepted.receipt
             or observed.transaction.transaction_hash != accepted.transaction.transaction_hash
+            or observed.transaction.block_number != accepted.inclusion_block.number
+            or observed.transaction.block_hash != accepted.inclusion_block.block_hash
+            or observed.transaction.chain_id not in (None, 11155111)
+            or observed.transaction.transaction_type != 2
             or observed.transaction.sender != transaction.from_address
             or observed.transaction.recipient != transaction.to
             or observed.transaction.nonce != transaction.nonce
