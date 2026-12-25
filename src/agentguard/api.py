@@ -331,6 +331,21 @@ class EVMFinalityReconciliationInput(BaseModel):
         return value.strip()
 
 
+class EVMOriginalCanonicalResolutionInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    settlement_id: str = Field(min_length=1, max_length=64)
+    incident_id: str = Field(min_length=1, max_length=64)
+    idempotency_key: str = Field(min_length=1, max_length=160)
+
+    @field_validator("settlement_id", "incident_id", "idempotency_key")
+    @classmethod
+    def validate_resolution_identifiers(cls, value: str) -> str:
+        if not isinstance(value, str) or not value.strip() or value.strip() != value:
+            raise ValueError("Resolution identifiers must be non-empty canonical strings.")
+        return value
+
+
 class EVMAuthorizationRevocationInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -919,6 +934,41 @@ def create_app(
             return get_store().get_evm_finality_control_state(limit=limit, offset=offset)
         except ValueError as error:
             raise HTTPException(status_code=422, detail=str(error)) from error
+        except sqlite3.Error as error:
+            raise HTTPException(
+                status_code=503,
+                detail="EVM finality state is temporarily unavailable.",
+            ) from error
+
+    @application.post("/gateway/evm/finality/resolve-original-canonical")
+    def resolve_evm_original_still_canonical(
+        data: EVMOriginalCanonicalResolutionInput,
+        credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+    ) -> dict[str, object]:
+        """Resolve one exact incident only with fresh verifier-proven canonical evidence."""
+        require_admin(credentials)
+        if finality_verifier is None:
+            raise HTTPException(
+                status_code=503,
+                detail="Dual-provider Sepolia finality verification is not configured.",
+            )
+        try:
+            return get_store().resolve_evm_original_still_canonical(
+                data.settlement_id,
+                data.incident_id,
+                finality_verifier,
+                "owner-api",
+                data.idempotency_key,
+            )
+        except (ValueError, IdempotencyConflict) as error:
+            raise HTTPException(status_code=422 if isinstance(error, ValueError) else 409, detail=str(error)) from error
+        except RPCProviderError as error:
+            raise HTTPException(
+                status_code=503,
+                detail="Fresh dual-provider finality verification is unavailable or inconclusive.",
+            ) from error
+        except RuntimeError as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
         except sqlite3.Error as error:
             raise HTTPException(
                 status_code=503,

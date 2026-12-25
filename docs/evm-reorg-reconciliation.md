@@ -289,4 +289,17 @@ The database enforces one resolution per incident, unique resolution and idempot
 
 The finality reconciliation snapshot now includes every resolution row and validates its references and uniqueness invariants. Missing, orphaned, malformed, mismatched, or out-of-watermark links make the snapshot fail closed. Read-only incident inspection exposes each incident's `resolved` state and the matching resolution metadata; incidents without a ledger row remain unresolved. A revision that records a candidate outcome is not, by itself, proof that its incident has been resolved: the explicit linkage row is required. In particular, the existing same-transaction re-inclusion accounting path intentionally leaves its incident and pause active and does not create a resolution link.
 
-This schema change does not add a pause-release operation. The retired generic path remains disabled, and Sepolia remains paused until Issue #133 adds an atomic outcome-specific operation that creates the revision and incident-resolution link, confirms that no other incident remains unresolved, and releases only the matching pause in the same transaction.
+This schema change introduced the append-only linkage but did not itself add pause release. The dedicated outcome-specific operation is described in Section 15 below.
+
+
+## 15. Outcome-specific original-canonical resolution
+
+The owner control plane now has a dedicated `POST /gateway/evm/finality/resolve-original-canonical` operation. Its request contains only the settlement ID, exact incident ID, and idempotency key. Transaction, receipt, block, checkpoint, provider, and evidence fields are reconstructed from persisted settlement authorization/revision data and fetched again by the configured dual-provider verifier. The authenticated API boundary supplies the shared `owner-api` audit principal; the caller cannot choose an actor identity.
+
+The storage operation captures the complete finality snapshot and incident watermark before external RPC reads. It then requires the classifier's exact `ORIGINAL_STILL_CANONICAL` outcome, including unchanged inclusion identity and receipt, and starts `BEGIN IMMEDIATE` to compare the complete snapshot again. It validates the exact active pause/incident, latest revision, approved gateway operation, settled reservation, consumed nonce, and the existing append-only accounting state before writing.
+
+A successful operation appends one immutable canonical-evidence revision and one incident-resolution ledger row, plus the gateway audit event, in the same SQLite transaction. It does not create accounting reversal/debit entries and does not alter the immutable base settlement, `SETTLED` reservation, or `CONSUMED` nonce. The active pause is deleted only when no unresolved Sepolia incident remains. If another incident remains unresolved, the pause is retained and rebound to that remaining incident so that it cannot become an orphaned pause with no resolvable target.
+
+Retries re-run fresh dual-provider verification and return the stored result only when the same incident, settlement, operator principal, idempotency key, and canonical evidence digest match. A changed checkpoint or evidence conflicts. Any verifier failure, unsupported outcome, changed local snapshot, ambiguous state, or failed write aborts the transaction.
+
+The API's `owner-api` principal is still a shared bearer-token attribution value, not a strong human identity or RBAC system. Distinct provider IDs are an operational independence assumption; dual-provider agreement remains corroborating evidence, not cryptographic consensus proof. This operation is Sepolia-only and does not add external-nonce accounting, automatic resolution, signing, broadcasting, or mainnet support.
