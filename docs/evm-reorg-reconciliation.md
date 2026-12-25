@@ -289,7 +289,7 @@ The database enforces one resolution per incident, unique resolution and idempot
 
 The finality reconciliation snapshot now includes every resolution row and validates its references and uniqueness invariants. Missing, orphaned, malformed, mismatched, or out-of-watermark links make the snapshot fail closed. Read-only incident inspection exposes each incident's `resolved` state and the matching resolution metadata; incidents without a ledger row remain unresolved. A revision that records a candidate outcome is not, by itself, proof that its incident has been resolved: the explicit linkage row is required. In particular, the existing same-transaction re-inclusion accounting path intentionally leaves its incident and pause active and does not create a resolution link.
 
-This schema change does not add a pause-release operation. The retired generic path remains disabled, and Sepolia remains paused until Issue #133 adds an atomic outcome-specific operation that creates the revision and incident-resolution link, confirms that no other incident remains unresolved, and releases only the matching pause in the same transaction.
+This schema change introduced the append-only linkage but did not itself add pause release. The dedicated outcome-specific operation is described in Section 15 below.
 
 
 ## 15. Outcome-specific original-canonical resolution
