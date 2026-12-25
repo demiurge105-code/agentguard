@@ -88,7 +88,7 @@ The evidence must identify the exact competing transaction, not merely show that
 
 For this release's native-ETH accounting scope, the competing transaction must be measurable as a supported native-ETH transaction. If it invokes unsupported contract/token behavior, has an unsupported transaction type, or has fee components the verifier cannot account for, do not resume under this resolution. A later broader asset-accounting design is required.
 
-The competing transaction's native-ETH debit is classified as unapproved external spend. The current data model does not yet define a canonical wallet-to-policy ownership relation, so implementation must not guess which policy owns the sender. Before this outcome can unpause the chain, either introduce a wallet-level budget ledger or prove and enforce an unambiguous policy attribution rule. If the same sender is used by multiple policies and the system cannot account for all of them conservatively, remain `UNRESOLVED`. This is conservative: otherwise a wallet transaction that bypassed AgentGuard could free policy budget and permit further spend. It is not re-labelled as agent-approved activity.
+The competing transaction's native-ETH debit is unapproved external wallet activity, not a debit authorized by the original policy. The current data model does not define a wallet-to-policy ownership relation or shared-wallet budget semantics. Section 16 records the decision: a wallet-level ledger and explicit policy-to-wallet bindings are prerequisites; until then, this outcome cannot unpause the chain and must remain unresolved. Do not guess a policy owner or free policy budget.
 
 ### 4.4 No evidence of re-inclusion or nonce consumption
 
@@ -116,7 +116,7 @@ For `NONCE_CONSUMED_EXTERNALLY`, append a terminal nonce-consumption evidence re
 
 ### 5.2 Append-only accounting entries
 
-Add an `evm_accounting_entries` (name provisional) ledger. Suggested fields:
+Add an append-only accounting ledger. For settlement corrections, `evm_accounting_entries` is policy-linked under the current schema. External wallet activity requires a separate wallet-scoped record model and must not be forced into this settlement-linked table; see Section 16. Suggested settlement-entry fields:
 - entry ID, policy ID, sender, settlement ID (nullable only for non-settlement evidence), incident ID, resolution ID;
 - entry kind: `SETTLEMENT_REVERSAL`, `REINCLUSION_DEBIT`, or `EXTERNAL_NONCE_DEBIT`;
 - direction: `DEBIT` or `CREDIT`;
