@@ -4800,6 +4800,428 @@ class SQLitePolicyStore:
         finally:
             connection.close()
 
+    def resolve_evm_original_still_canonical(
+        self,
+        settlement_id: str,
+        incident_id: str,
+        verifier: ChainStateVerifier,
+        operator_principal: str,
+        idempotency_key: str,
+        now: datetime | None = None,
+    ) -> dict[str, object]:
+        """Resolve one exact finality incident only after fresh canonical evidence."""
+        from agentguard.chains.reorg import ReorgEvidenceResult, ReorgOutcome
+        from agentguard.chains.rpc import (
+            RPCBlock, RPCReceipt, RPCTransaction,
+            VerifiedChainState, VerifiedSettlementEvidence,
+        )
+
+        def canonical_uuid(value: object, field: str) -> str:
+            if not isinstance(value, str):
+                raise ValueError(f"{field} must be a canonical UUID.")
+            try:
+                parsed = str(uuid.UUID(value))
+            except (ValueError, TypeError, AttributeError) as error:
+                raise ValueError(f"{field} must be a canonical UUID.") from error
+            if parsed != value:
+                raise ValueError(f"{field} must be a canonical lowercase UUID.")
+            return parsed
+
+        settlement_id = canonical_uuid(settlement_id, "settlement_id")
+        incident_id = canonical_uuid(incident_id, "incident_id")
+        if not isinstance(verifier, ChainStateVerifier):
+            raise ValueError("verifier must be a configured ChainStateVerifier.")
+        if (
+            not isinstance(operator_principal, str) or not operator_principal
+            or operator_principal.strip() != operator_principal
+            or len(operator_principal) > 128
+            or any(not character.isprintable() for character in operator_principal)
+        ):
+            raise ValueError("operator_principal must contain 1-128 printable characters.")
+        if (
+            not isinstance(idempotency_key, str) or not idempotency_key
+            or idempotency_key.strip() != idempotency_key
+            or len(idempotency_key) > 160
+            or any(not character.isprintable() for character in idempotency_key)
+        ):
+            raise ValueError("idempotency_key must contain 1-160 printable characters.")
+        if now is not None and (
+            not isinstance(now, datetime) or now.tzinfo is None or now.utcoffset() is None
+        ):
+            raise ValueError("now must be a timezone-aware datetime.")
+
+        revision_key = f"canonical:{settlement_id}:{idempotency_key}"
+        resolution_key = f"canonical-resolution:{settlement_id}:{idempotency_key}"
+
+        connection = self._connect()
+        try:
+            connection.execute("BEGIN")
+            incident_watermark, initial_digest = self._evm_finality_snapshot_digest(connection)
+            settlement_rows = connection.execute(
+                "SELECT * FROM evm_settlements WHERE settlement_id = ? AND chain_id = '11155111'",
+                (settlement_id,),
+            ).fetchall()
+            incident_rows = connection.execute(
+                """SELECT * FROM evm_chain_incidents
+                WHERE incident_id = ? AND settlement_id = ? AND chain_id = '11155111'""",
+                (incident_id, settlement_id),
+            ).fetchall()
+            resolution_rows = connection.execute(
+                "SELECT * FROM evm_incident_resolutions WHERE idempotency_key = ?",
+                (resolution_key,),
+            ).fetchall()
+            if len(settlement_rows) != 1 or len(incident_rows) != 1 or len(resolution_rows) > 1:
+                raise RuntimeError("Settlement, incident, or idempotency record is missing or ambiguous.")
+            settlement = dict(settlement_rows[0])
+            incident = dict(incident_rows[0])
+            prior = dict(resolution_rows[0]) if resolution_rows else None
+            if prior is not None and (
+                prior["settlement_id"] != settlement_id
+                or prior["incident_id"] != incident_id
+                or prior["resolution_type"] != "ORIGINAL_STILL_CANONICAL"
+                or prior["operator_principal"] != operator_principal
+            ):
+                raise IdempotencyConflict("Canonical-resolution key was used for different context.")
+
+            operation_id = settlement["operation_id"]
+            authorization_rows = connection.execute(
+                "SELECT * FROM evm_authorizations WHERE operation_id = ?", (operation_id,)
+            ).fetchall()
+            revision_rows = connection.execute(
+                "SELECT * FROM evm_settlement_revisions WHERE settlement_id = ? ORDER BY revision_number",
+                (settlement_id,),
+            ).fetchall()
+            if len(authorization_rows) != 1 or not revision_rows:
+                raise RuntimeError("Settlement authorization or revision history is missing or ambiguous.")
+            authorization = authorization_rows[0]
+            revisions = [dict(row) for row in revision_rows]
+            latest = revisions[-1]
+            if latest["revision_number"] != len(revisions) - 1:
+                raise RuntimeError("Settlement revision sequence is not contiguous.")
+            if prior is not None:
+                accepted_revision = next(
+                    (row for row in revisions if row["revision_id"] == latest["previous_revision_id"]),
+                    None,
+                )
+                if (
+                    latest["revision_id"] != prior["revision_id"]
+                    or latest["resolution_type"] != "ORIGINAL_STILL_CANONICAL"
+                    or latest["incident_id"] != incident_id
+                    or latest["resolution_id"] != prior["resolution_id"]
+                ):
+                    raise IdempotencyConflict("Stored canonical resolution is not the latest matching revision.")
+            else:
+                accepted_revision = latest
+            if accepted_revision is None:
+                raise RuntimeError("Accepted predecessor revision is missing.")
+
+            transaction = self._transaction_from_evm_authorization_snapshot(authorization)
+            try:
+                persisted = json.loads(accepted_revision["evidence_json"])
+                block_data, receipt_data = persisted["inclusion_block"], persisted["receipt"]
+                tx_data = persisted["transaction"]
+                providers = tuple(persisted["provider_ids"])
+                heights = tuple(persisted["finalized_heights"])
+                accepted_at = datetime.fromisoformat(accepted_revision["accepted_at"])
+                if (
+                    accepted_revision["settlement_id"] != settlement_id
+                    or accepted_revision["tx_hash"] != settlement["tx_hash"]
+                    or accepted_revision["tx_digest"] != settlement["tx_digest"]
+                    or tx_data != {
+                        "access_list": [], "chain_id": transaction.chain_id,
+                        "data": transaction.data, "from_address": transaction.from_address,
+                        "gas_limit": transaction.gas_limit,
+                        "max_fee_per_gas": transaction.max_fee_per_gas,
+                        "max_priority_fee_per_gas": transaction.max_priority_fee_per_gas,
+                        "nonce": transaction.nonce, "to": transaction.to,
+                        "value": transaction.value,
+                    }
+                    or providers != (
+                        accepted_revision["primary_provider_id"],
+                        accepted_revision["secondary_provider_id"],
+                    )
+                    or block_data["number"] != int(accepted_revision["receipt_block_number"])
+                    or block_data["hash"] != accepted_revision["receipt_block_hash"]
+                    or receipt_data["transaction_hash"] != accepted_revision["tx_hash"]
+                    or receipt_data["block_number"] != int(accepted_revision["receipt_block_number"])
+                    or receipt_data["block_hash"] != accepted_revision["receipt_block_hash"]
+                    or receipt_data["status"] != accepted_revision["receipt_status"]
+                    or str(receipt_data["gas_used"]) != accepted_revision["gas_used"]
+                    or str(receipt_data["effective_gas_price"]) != accepted_revision["effective_gas_price_wei"]
+                    or accepted_at.tzinfo is None or accepted_at.utcoffset() is None
+                ):
+                    raise ValueError("Persisted accepted evidence does not match its revision.")
+                accepted = VerifiedSettlementEvidence(
+                    chain_state=VerifiedChainState(
+                        chain_id=persisted["chain_id"],
+                        checkpoint_number=persisted["checkpoint_number"],
+                        checkpoint_hash=persisted["checkpoint_hash"],
+                        provider_ids=providers,
+                        finalized_heights=heights,
+                        observed_at=accepted_at,
+                        verifier_version=persisted["verifier_version"],
+                    ),
+                    transaction=RPCTransaction(
+                        transaction_hash=accepted_revision["tx_hash"],
+                        block_number=block_data["number"], block_hash=block_data["hash"],
+                        sender=transaction.from_address, recipient=transaction.to,
+                        nonce=transaction.nonce, value=transaction.value,
+                        transaction_type=2, gas_limit=transaction.gas_limit,
+                        max_fee_per_gas=transaction.max_fee_per_gas,
+                        max_priority_fee_per_gas=transaction.max_priority_fee_per_gas,
+                        data=transaction.data, access_list=(), chain_id=transaction.chain_id,
+                    ),
+                    receipt=RPCReceipt(
+                        transaction_hash=receipt_data["transaction_hash"],
+                        block_number=receipt_data["block_number"], block_hash=receipt_data["block_hash"],
+                        status=receipt_data["status"], gas_used=receipt_data["gas_used"],
+                        effective_gas_price=receipt_data["effective_gas_price"],
+                    ),
+                    inclusion_block=RPCBlock(
+                        number=block_data["number"], block_hash=block_data["hash"],
+                        timestamp=block_data["timestamp"],
+                    ),
+                )
+            except (KeyError, TypeError, ValueError, OverflowError) as error:
+                raise RuntimeError("Persisted accepted evidence cannot be reconstructed safely.") from error
+            if prior is None:
+                pause_rows = connection.execute(
+                    "SELECT * FROM evm_chain_pauses WHERE chain_id = '11155111'"
+                ).fetchall()
+                if (
+                    len(pause_rows) != 1 or pause_rows[0]["incident_id"] != incident_id
+                    or incident["incident_type"] not in {
+                        "ACCEPTED_CHECKPOINT_CHANGED", "SETTLEMENT_INCLUSION_CHANGED",
+                        "FINALITY_RECHECK_FAILED", "PERSISTED_EVIDENCE_INVALID",
+                    }
+                ):
+                    raise RuntimeError("The incident must be the exact active Sepolia pause.")
+            connection.commit()
+        except Exception:
+            if connection.in_transaction:
+                connection.rollback()
+            raise
+        finally:
+            connection.close()
+
+        observed = verifier.verify_reorg_candidate_evidence(accepted)
+        result = ReorgEvidenceResult.classify(accepted, observed)
+        if result.outcome is not ReorgOutcome.ORIGINAL_STILL_CANONICAL:
+            raise RuntimeError("Fresh dual-provider evidence does not prove ORIGINAL_STILL_CANONICAL.")
+        if (
+            observed.inclusion_block.number != accepted.inclusion_block.number
+            or observed.inclusion_block.block_hash != accepted.inclusion_block.block_hash
+            or observed.receipt != accepted.receipt
+            or observed.transaction.transaction_hash != accepted.transaction.transaction_hash
+            or observed.transaction.sender != transaction.from_address
+            or observed.transaction.recipient != transaction.to
+            or observed.transaction.nonce != transaction.nonce
+            or observed.transaction.value != transaction.value
+            or observed.transaction.gas_limit != transaction.gas_limit
+            or observed.transaction.max_fee_per_gas != transaction.max_fee_per_gas
+            or observed.transaction.max_priority_fee_per_gas != transaction.max_priority_fee_per_gas
+            or observed.transaction.data != transaction.data
+            or observed.transaction.access_list != ()
+        ):
+            raise RuntimeError("Observed canonical transaction identity or receipt is inconsistent.")
+
+        evidence_json = json.dumps({
+            "chain_id": observed.chain_state.chain_id,
+            "checkpoint_hash": observed.chain_state.checkpoint_hash,
+            "checkpoint_number": observed.chain_state.checkpoint_number,
+            "finalized_heights": list(observed.chain_state.finalized_heights),
+            "inclusion_block": {
+                "hash": observed.inclusion_block.block_hash,
+                "number": observed.inclusion_block.number,
+                "timestamp": observed.inclusion_block.timestamp,
+            },
+            "provider_ids": list(observed.chain_state.provider_ids),
+            "receipt": {
+                "block_hash": observed.receipt.block_hash,
+                "block_number": observed.receipt.block_number,
+                "effective_gas_price": observed.receipt.effective_gas_price,
+                "gas_used": observed.receipt.gas_used,
+                "status": observed.receipt.status,
+                "transaction_hash": observed.receipt.transaction_hash,
+            },
+            "transaction": {
+                "access_list": [], "chain_id": transaction.chain_id,
+                "data": transaction.data, "from_address": transaction.from_address,
+                "gas_limit": transaction.gas_limit,
+                "max_fee_per_gas": transaction.max_fee_per_gas,
+                "max_priority_fee_per_gas": transaction.max_priority_fee_per_gas,
+                "nonce": transaction.nonce, "to": transaction.to, "value": transaction.value,
+            },
+            "verifier_version": observed.chain_state.verifier_version,
+        }, ensure_ascii=True, separators=(",", ":"), sort_keys=True)
+        evidence_digest = hashlib.sha256(evidence_json.encode("utf-8")).hexdigest()
+        timestamp = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat()
+        resolution_id = str(uuid.uuid5(
+            uuid.NAMESPACE_URL, f"agentguard:evm-canonical:{settlement_id}:{idempotency_key}:{evidence_digest}"
+        ))
+        revision_id = str(uuid.uuid5(
+            uuid.NAMESPACE_URL, f"agentguard:evm-canonical-revision:{settlement_id}:{idempotency_key}:{evidence_digest}"
+        ))
+
+        connection = self._connect()
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            current_watermark, current_digest = self._evm_finality_snapshot_digest(connection)
+            if current_digest != initial_digest or current_watermark != incident_watermark:
+                raise RuntimeError("EVM finality state changed during canonical verification; retry required.")
+            if prior is not None:
+                stored_revision = connection.execute(
+                    "SELECT * FROM evm_settlement_revisions WHERE revision_id = ?", (revision_id,)
+                ).fetchone()
+                stored_resolution = connection.execute(
+                    "SELECT * FROM evm_incident_resolutions WHERE idempotency_key = ?",
+                    (resolution_key,),
+                ).fetchone()
+                if (
+                    stored_revision is None or stored_resolution is None
+                    or stored_revision["evidence_json"] != evidence_json
+                    or stored_resolution["evidence_digest"] != evidence_digest
+                    or stored_resolution["operator_principal"] != operator_principal
+                    or stored_resolution["incident_id"] != incident_id
+                ):
+                    raise IdempotencyConflict("Canonical retry evidence differs from the stored resolution.")
+                connection.commit()
+                return {
+                    "settlement_id": settlement_id, "revision_id": revision_id,
+                    "resolution_id": resolution_id, "evidence_digest": evidence_digest,
+                    "already_resolved": True,
+                    "chain_paused": connection.execute(
+                        "SELECT 1 FROM evm_chain_pauses WHERE chain_id = '11155111'"
+                    ).fetchone() is not None,
+                }
+
+            settlement_rows = connection.execute(
+                "SELECT * FROM evm_settlements WHERE settlement_id = ? AND chain_id = '11155111'",
+                (settlement_id,),
+            ).fetchall()
+            incident_rows = connection.execute(
+                """SELECT * FROM evm_chain_incidents
+                WHERE incident_id = ? AND settlement_id = ? AND chain_id = '11155111'""",
+                (incident_id, settlement_id),
+            ).fetchall()
+            pause_rows = connection.execute(
+                "SELECT * FROM evm_chain_pauses WHERE chain_id = '11155111'"
+            ).fetchall()
+            if len(settlement_rows) != 1 or len(incident_rows) != 1 or len(pause_rows) != 1:
+                raise RuntimeError("Settlement, incident, or active pause changed during verification.")
+            if pause_rows[0]["incident_id"] != incident_id:
+                raise RuntimeError("The active pause no longer belongs to the requested incident.")
+            settlement = settlement_rows[0]
+            operation_id = settlement["operation_id"]
+            authorization_rows = connection.execute(
+                "SELECT * FROM evm_authorizations WHERE operation_id = ?", (operation_id,)
+            ).fetchall()
+            operation_rows = connection.execute(
+                "SELECT * FROM gateway_operations WHERE operation_id = ?", (operation_id,)
+            ).fetchall()
+            if len(authorization_rows) != 1 or len(operation_rows) != 1:
+                raise RuntimeError("Settlement authorization or gateway operation is ambiguous.")
+            authorization, operation = authorization_rows[0], operation_rows[0]
+            reservation_rows = connection.execute(
+                "SELECT * FROM daily_reservations WHERE policy_id = ? AND request_id = ?",
+                (authorization["policy_id"], f"gateway:{operation_id}"),
+            ).fetchall()
+            occupancy_rows = connection.execute(
+                "SELECT * FROM evm_nonce_occupancies WHERE operation_id = ?", (operation_id,)
+            ).fetchall()
+            if len(reservation_rows) != 1 or len(occupancy_rows) != 1:
+                raise RuntimeError("Settlement reservation or nonce occupancy is missing or ambiguous.")
+            reservation, occupancy = reservation_rows[0], occupancy_rows[0]
+            self._assert_evm_nonce_occupancy_consistent(connection, operation_id)
+            if (
+                operation["status"] != "APPROVED"
+                or reservation["reservation_status"] != "SETTLED"
+                or reservation["amount"] != settlement["maximum_debit_wei"]
+                or reservation["utc_day"] != settlement["reservation_utc_day"]
+                or occupancy["status"] != "CONSUMED"
+                or occupancy["chain_id"] != settlement["chain_id"]
+                or occupancy["sender"] != settlement["sender"]
+                or occupancy["nonce"] != settlement["nonce"]
+            ):
+                raise RuntimeError("Settled reservation or consumed nonce invariant is violated.")
+
+            latest_rows = connection.execute(
+                "SELECT * FROM evm_settlement_revisions WHERE settlement_id = ? ORDER BY revision_number",
+                (settlement_id,),
+            ).fetchall()
+            if not latest_rows or latest_rows[-1]["revision_id"] != accepted_revision["revision_id"]:
+                raise RuntimeError("Latest settlement revision changed during canonical verification.")
+            latest = dict(latest_rows[-1])
+            revision_values = dict(latest)
+            revision_values.update({
+                "revision_id": revision_id,
+                "revision_number": latest["revision_number"] + 1,
+                "previous_revision_id": latest["revision_id"],
+                "accepted_checkpoint_number": str(observed.chain_state.checkpoint_number),
+                "accepted_checkpoint_hash": observed.chain_state.checkpoint_hash,
+                "primary_provider_id": observed.chain_state.provider_ids[0],
+                "secondary_provider_id": observed.chain_state.provider_ids[1],
+                "verifier_version": observed.chain_state.verifier_version,
+                "evidence_json": evidence_json,
+                "resolution_type": "ORIGINAL_STILL_CANONICAL",
+                "incident_id": incident_id,
+                "resolution_id": resolution_id,
+                "operator_principal": operator_principal,
+                "accepted_at": timestamp,
+                "created_at": timestamp,
+                "idempotency_key": revision_key,
+            })
+            columns = list(revision_values)
+            connection.execute(
+                f"INSERT INTO evm_settlement_revisions ({', '.join(columns)}) VALUES ({', '.join('?' for _ in columns)})",
+                [revision_values[column] for column in columns],
+            )
+            connection.execute(
+                """INSERT INTO evm_incident_resolutions (
+                    resolution_id, incident_id, chain_id, settlement_id, revision_id,
+                    resolution_type, evidence_digest, operator_principal, idempotency_key, resolved_at
+                ) VALUES (?, ?, '11155111', ?, ?, 'ORIGINAL_STILL_CANONICAL', ?, ?, ?, ?)""",
+                (resolution_id, incident_id, settlement_id, revision_id,
+                 evidence_digest, operator_principal, resolution_key, timestamp),
+            )
+            unresolved = connection.execute(
+                """SELECT COUNT(*) AS count FROM evm_chain_incidents AS incidents
+                LEFT JOIN evm_incident_resolutions AS resolutions
+                  ON resolutions.incident_id = incidents.incident_id
+                WHERE incidents.chain_id = '11155111' AND resolutions.incident_id IS NULL"""
+            ).fetchone()["count"]
+            if unresolved == 0:
+                connection.execute(
+                    "DELETE FROM evm_chain_pauses WHERE chain_id = '11155111' AND incident_id = ?",
+                    (incident_id,),
+                )
+                if connection.execute(
+                    "SELECT changes() AS count"
+                ).fetchone()["count"] != 1:
+                    raise RuntimeError("Exact active pause could not be released.")
+            self._insert_gateway_event(
+                connection, operation_id, operation["status"], operation["status"],
+                "EVM_ORIGINAL_STILL_CANONICAL_RESOLVED", "system", operator_principal,
+                "Fresh dual-provider evidence confirms the original inclusion remains canonical.",
+                timestamp,
+            )
+            self._evm_finality_snapshot_digest(connection)
+            chain_paused = connection.execute(
+                "SELECT 1 FROM evm_chain_pauses WHERE chain_id = '11155111'"
+            ).fetchone() is not None
+            connection.commit()
+            return {
+                "settlement_id": settlement_id, "revision_id": revision_id,
+                "resolution_id": resolution_id, "evidence_digest": evidence_digest,
+                "already_resolved": False, "chain_paused": chain_paused,
+            }
+        except Exception:
+            if connection.in_transaction:
+                connection.rollback()
+            raise
+        finally:
+            connection.close()
+
     def begin_evm_gateway_operation(
         self,
         policy_id: str,
