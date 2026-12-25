@@ -633,6 +633,84 @@ def _append_test_incident_resolution(store, settlement_id, incident_id):
         connection.close()
 
 
+def test_original_still_canonical_resolution_releases_exact_pause_and_is_idempotent(tmp_path):
+    store, policy_id = make_store(tmp_path / "original-canonical-resolution.db")
+    operation = submit_and_claim(store, policy_id, key="original-canonical-resolution")
+    settlement = store.settle_evm_authorization(
+        operation["operation_id"], TX_HASH, make_verifier()
+    )
+    assert settlement is not None
+    settlement_id, incident_id = _pause_settled_operation_for_reconciliation(store, operation)
+
+    result = store.resolve_evm_original_still_canonical(
+        settlement_id, incident_id, make_verifier(),
+        "owner-api", "original-canonical-resolution-key",
+    )
+    assert result["already_resolved"] is False
+    assert result["chain_paused"] is False
+
+    state = store.get_evm_finality_control_state()
+    incident = next(item for item in state["incidents"] if item["incident_id"] == incident_id)
+    assert incident["resolved"] is True
+    assert state["active_pause"] is None
+
+    connection = store._connect()
+    try:
+        revisions = connection.execute(
+            "SELECT * FROM evm_settlement_revisions WHERE settlement_id = ? ORDER BY revision_number",
+            (settlement_id,),
+        ).fetchall()
+        reservation = connection.execute(
+            "SELECT reservation_status FROM daily_reservations WHERE request_id = ?",
+            (f"gateway:{operation['operation_id']}",),
+        ).fetchone()
+        occupancy = connection.execute(
+            "SELECT status FROM evm_nonce_occupancies WHERE operation_id = ?",
+            (operation["operation_id"],),
+        ).fetchone()
+        accounting = connection.execute(
+            "SELECT COUNT(*) AS count FROM evm_accounting_entries WHERE settlement_id = ?",
+            (settlement_id,),
+        ).fetchone()["count"]
+    finally:
+        connection.close()
+    assert len(revisions) == 2
+    assert revisions[-1]["resolution_type"] == "ORIGINAL_STILL_CANONICAL"
+    assert revisions[-1]["receipt_block_hash"] == revisions[0]["receipt_block_hash"]
+    assert reservation["reservation_status"] == "SETTLED"
+    assert occupancy["status"] == "CONSUMED"
+    assert accounting == 0
+
+    retry = store.resolve_evm_original_still_canonical(
+        settlement_id, incident_id, make_verifier(),
+        "owner-api", "original-canonical-resolution-key",
+    )
+    assert retry["already_resolved"] is True
+    assert retry["chain_paused"] is False
+    state_after_retry = store.get_evm_finality_control_state()
+    assert state_after_retry["incident_count"] == 1
+
+
+def test_original_canonical_operation_rejects_same_transaction_reinclusion(tmp_path):
+    store, policy_id = make_store(tmp_path / "original-canonical-reject-reinclusion.db")
+    operation = submit_and_claim(store, policy_id, key="original-canonical-reject-reinclusion")
+    settlement = store.settle_evm_authorization(
+        operation["operation_id"], TX_HASH, make_verifier()
+    )
+    assert settlement is not None
+    settlement_id, incident_id = _pause_settled_operation_for_reconciliation(store, operation)
+
+    with pytest.raises(RuntimeError, match="ORIGINAL_STILL_CANONICAL"):
+        store.resolve_evm_original_still_canonical(
+            settlement_id, incident_id, _make_reincluded_verifier(),
+            "owner-api", "reject-reinclusion-key",
+        )
+    state = store.get_evm_finality_control_state()
+    assert state["active_pause"]["incident_id"] == incident_id
+    incident = next(item for item in state["incidents"] if item["incident_id"] == incident_id)
+    assert incident["resolved"] is False
+
+
 def test_incident_resolution_records_are_included_in_snapshot_digest(tmp_path):
     store, policy_id = make_store(tmp_path / "resolution-snapshot.db")
     operation = submit_and_claim(store, policy_id, key="resolution-snapshot")
