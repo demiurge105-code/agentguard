@@ -4899,17 +4899,25 @@ class SQLitePolicyStore:
             if latest["revision_number"] != len(revisions) - 1:
                 raise RuntimeError("Settlement revision sequence is not contiguous.")
             if prior is not None:
+                stored_resolution_revision = next(
+                    (row for row in revisions if row["revision_id"] == prior["revision_id"]),
+                    None,
+                )
                 accepted_revision = next(
-                    (row for row in revisions if row["revision_id"] == latest["previous_revision_id"]),
+                    (
+                        row for row in revisions
+                        if stored_resolution_revision is not None
+                        and row["revision_id"] == stored_resolution_revision["previous_revision_id"]
+                    ),
                     None,
                 )
                 if (
-                    latest["revision_id"] != prior["revision_id"]
-                    or latest["resolution_type"] != "ORIGINAL_STILL_CANONICAL"
-                    or latest["incident_id"] != incident_id
-                    or latest["resolution_id"] != prior["resolution_id"]
+                    stored_resolution_revision is None
+                    or stored_resolution_revision["resolution_type"] != "ORIGINAL_STILL_CANONICAL"
+                    or stored_resolution_revision["incident_id"] != incident_id
+                    or stored_resolution_revision["resolution_id"] != prior["resolution_id"]
                 ):
-                    raise IdempotencyConflict("Stored canonical resolution is not the latest matching revision.")
+                    raise IdempotencyConflict("Stored canonical resolution does not match the requested incident.")
             else:
                 accepted_revision = latest
             if accepted_revision is None:
@@ -5071,7 +5079,8 @@ class SQLitePolicyStore:
                 raise RuntimeError("EVM finality state changed during canonical verification; retry required.")
             if prior is not None:
                 stored_revision = connection.execute(
-                    "SELECT * FROM evm_settlement_revisions WHERE revision_id = ?", (revision_id,)
+                    "SELECT * FROM evm_settlement_revisions WHERE revision_id = ?",
+                    (prior["revision_id"],),
                 ).fetchone()
                 stored_resolution = connection.execute(
                     "SELECT * FROM evm_incident_resolutions WHERE idempotency_key = ?",
