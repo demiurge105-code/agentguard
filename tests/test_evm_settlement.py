@@ -691,6 +691,67 @@ def test_original_still_canonical_resolution_releases_exact_pause_and_is_idempot
     assert state_after_retry["incident_count"] == 1
 
 
+def test_original_canonical_resolution_keeps_pause_for_another_incident(tmp_path):
+    store, policy_id = make_store(tmp_path / "original-canonical-second-incident.db")
+    operation = submit_and_claim(store, policy_id, key="original-canonical-second-incident")
+    settlement = store.settle_evm_authorization(
+        operation["operation_id"], TX_HASH, make_verifier()
+    )
+    assert settlement is not None
+    settlement_id, first_incident_id = _pause_settled_operation_for_reconciliation(
+        store, operation
+    )
+    second = store.record_evm_finality_incident(
+        settlement_id,
+        "FINALITY_RECHECK_FAILED",
+        {"error_code": "SECOND_UNRESOLVED_INCIDENT"},
+    )
+    assert second["incident_id"] != first_incident_id
+
+    first_result = store.resolve_evm_original_still_canonical(
+        settlement_id, first_incident_id, make_verifier(),
+        "owner-api", "resolve-first-canonical-incident",
+    )
+    assert first_result["chain_paused"] is True
+    state = store.get_evm_finality_control_state()
+    assert state["active_pause"]["incident_id"] == second["incident_id"]
+
+    second_result = store.resolve_evm_original_still_canonical(
+        settlement_id, second["incident_id"], make_verifier(),
+        "owner-api", "resolve-second-canonical-incident",
+    )
+    assert second_result["chain_paused"] is False
+    assert store.get_evm_finality_control_state()["active_pause"] is None
+
+
+def test_original_canonical_resolution_api_rejects_caller_evidence(tmp_path):
+    store, policy_id = make_store(tmp_path / "original-canonical-api.db")
+    operation = submit_and_claim(store, policy_id, key="original-canonical-api")
+    settlement = store.settle_evm_authorization(
+        operation["operation_id"], TX_HASH, make_verifier()
+    )
+    assert settlement is not None
+    settlement_id, incident_id = _pause_settled_operation_for_reconciliation(store, operation)
+    app = create_app(store, "owner-admin-token", make_verifier())
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/gateway/evm/finality/resolve-original-canonical",
+            json={
+                "settlement_id": settlement_id,
+                "incident_id": incident_id,
+                "idempotency_key": "api-canonical-resolution",
+                "transaction_hash": TX_HASH,
+                "receipt": {"status": 1},
+                "provider_ids": ["attacker-provider-a", "attacker-provider-b"],
+            },
+            headers={"Authorization": "Bearer owner-admin-token"},
+        )
+    assert response.status_code == 422
+    state = store.get_evm_finality_control_state()
+    assert state["active_pause"]["incident_id"] == incident_id
+
+
 def test_original_canonical_operation_rejects_same_transaction_reinclusion(tmp_path):
     store, policy_id = make_store(tmp_path / "original-canonical-reject-reinclusion.db")
     operation = submit_and_claim(store, policy_id, key="original-canonical-reject-reinclusion")
