@@ -88,7 +88,7 @@ The evidence must identify the exact competing transaction, not merely show that
 
 For this release's native-ETH accounting scope, the competing transaction must be measurable as a supported native-ETH transaction. If it invokes unsupported contract/token behavior, has an unsupported transaction type, or has fee components the verifier cannot account for, do not resume under this resolution. A later broader asset-accounting design is required.
 
-The competing transaction's native-ETH debit is classified as unapproved external spend. The current data model does not yet define a canonical wallet-to-policy ownership relation, so implementation must not guess which policy owns the sender. Before this outcome can unpause the chain, either introduce a wallet-level budget ledger or prove and enforce an unambiguous policy attribution rule. If the same sender is used by multiple policies and the system cannot account for all of them conservatively, remain `UNRESOLVED`. This is conservative: otherwise a wallet transaction that bypassed AgentGuard could free policy budget and permit further spend. It is not re-labelled as agent-approved activity.
+The competing transaction's native-ETH debit is unapproved external wallet activity, not a debit authorized by the original policy. The current data model does not define a wallet-to-policy ownership relation or shared-wallet budget semantics. Section 16 records the decision: a wallet-level ledger and explicit policy-to-wallet bindings are prerequisites; until then, this outcome cannot unpause the chain and must remain unresolved. Do not guess a policy owner or free policy budget.
 
 ### 4.4 No evidence of re-inclusion or nonce consumption
 
@@ -116,7 +116,7 @@ For `NONCE_CONSUMED_EXTERNALLY`, append a terminal nonce-consumption evidence re
 
 ### 5.2 Append-only accounting entries
 
-Add an `evm_accounting_entries` (name provisional) ledger. Suggested fields:
+Add an append-only accounting ledger. For settlement corrections, `evm_accounting_entries` is policy-linked under the current schema. External wallet activity requires a separate wallet-scoped record model and must not be forced into this settlement-linked table; see Section 16. Suggested settlement-entry fields:
 - entry ID, policy ID, sender, settlement ID (nullable only for non-settlement evidence), incident ID, resolution ID;
 - entry kind: `SETTLEMENT_REVERSAL`, `REINCLUSION_DEBIT`, or `EXTERNAL_NONCE_DEBIT`;
 - direction: `DEBIT` or `CREDIT`;
@@ -303,3 +303,70 @@ A successful operation appends one immutable canonical-evidence revision and one
 Retries re-run fresh dual-provider verification and return the stored result only when the same incident, settlement, operator principal, idempotency key, and canonical evidence digest match. A changed checkpoint or evidence conflicts. Any verifier failure, unsupported outcome, changed local snapshot, ambiguous state, or failed write aborts the transaction.
 
 The API's `owner-api` principal is still a shared bearer-token attribution value, not a strong human identity or RBAC system. Distinct provider IDs are an operational independence assumption; dual-provider agreement remains corroborating evidence, not cryptographic consensus proof. This operation is Sepolia-only and does not add external-nonce accounting, automatic resolution, signing, broadcasting, or mainnet support.
+
+
+## 16. External nonce consumption — audit and decision record
+
+**Decision:** `NONCE_CONSUMED_EXTERNALLY` remains a read-only evidence classification. It must not create accounting entries, resolve an incident, change nonce/reservation state, or release a chain pause in schema version 3.
+
+### 16.1 What the current verifier establishes
+
+`ChainStateVerifier.verify_competing_nonce_evidence()` currently:
+- requires the accepted evidence to come from the configured provider pair;
+- requires an explicit `nonce_search_start_block` no later than the accepted inclusion and refuses a scan larger than `max_nonce_search_blocks`;
+- scans every configured block through the agreed finalized checkpoint and requires both providers to return equal full-block transaction observations;
+- accepts at most one different transaction with the same sender and nonce;
+- independently fetches the candidate transaction and receipt from both providers, checks the supported Sepolia Type 2 native-transfer shape and fee bounds, and checks the inclusion block;
+- re-reads the finalized state, accepted transaction, candidate transaction, receipt, inclusion block, and candidate block transaction list before returning evidence.
+
+`ReorgEvidenceResult.classify_external_nonce()` additionally requires fresh, internally consistent evidence, the same provider pair, a non-decreasing finalized checkpoint, a different transaction hash, and the same sender and nonce. This is a positive corroborated observation, not consensus proof.
+
+It does **not** establish who initiated the competing transaction, whether it was authorized by an AgentGuard policy, which policy owns the sender, whether multiple policies share the sender, or whether the two RPC providers have independent upstream infrastructure. A matching sender/nonce is transaction identity evidence, not authorization evidence.
+
+### 16.2 Current implementation gaps confirmed by schema
+
+Schema version 3 does not support the documented external-debit model:
+- `evm_settlement_revisions.resolution_type` permits only `INITIAL_SETTLEMENT`, `ORIGINAL_STILL_CANONICAL`, and `SAME_TX_REINCLUDED`;
+- `evm_incident_resolutions.resolution_type` permits only the latter two incident outcomes;
+- `evm_accounting_entries.entry_kind` permits only `SETTLEMENT_REVERSAL` and `REINCLUSION_DEBIT`;
+- accounting rows require a non-null settlement and revision foreign key, so they cannot represent a standalone external wallet transaction;
+- reversal/debit triggers bind accounting to the immediately preceding and current settlement revisions. They cannot safely be repurposed for an unrelated transaction.
+
+The current budget/accounting model is policy-scoped, while the authorization sender is bound to an individual operation. There is no durable wallet-to-policy ownership or shared-wallet budget model that proves which policy should absorb unapproved external spend. Assigning the external debit to the original policy would therefore invent an authorization/budget relationship. **Do not do this.**
+
+### 16.3 Accounting and authorization decision
+
+The external transaction must be represented as **unapproved wallet activity**, never as a settlement of the original AgentGuard operation and never as an approved policy debit.
+
+Before any external-nonce outcome can release a pause, AgentGuard must have an explicit wallet-level accounting scope:
+- a stable wallet identity keyed at minimum by chain ID and normalized sender;
+- an explicit, auditable binding between policies and that wallet, including whether multiple policies share it;
+- a wallet-level spend ledger that can record external activity without attributing it to an agent or policy;
+- a defined conservative budget rule for all policies sharing the wallet, so an external debit cannot be ignored by another policy and cannot be counted twice;
+- append-only reversal linkage to the original settlement revision and an independently keyed external-debit record.
+
+Until that model exists, the safe behavior is to retain the pause. Do not silently reverse the original policy debit and resume: doing so could free budget while the same wallet has already spent funds outside AgentGuard. Do not simply charge the full external debit to the original policy: that falsely attributes an unapproved action to that policy.
+
+For a supported simple native-ETH transaction, the observed debit is exact at the receipt level: value plus gas used times effective gas price on success, gas only on revert. This amount is not sufficient to choose a policy owner. Token transfers, contract execution, unsupported transaction types, and any transaction whose complete native-asset effects cannot be measured remain unsupported and unresolved.
+
+### 16.4 External canonical anchor and watcher decision
+
+The current revision-aware watcher follows the latest accepted **settlement** revision. It does not persist or monitor a separate external transaction anchor. An external debit cannot be safely treated as resolved merely because it was finalized once: a later reorganization of that competing transaction would invalidate the debit evidence and must create a new incident while keeping the chain paused.
+
+The external activity record must therefore have its own immutable canonical anchor containing at least chain, sender, nonce, transaction hash/digest, inclusion block number/hash, receipt identity/status, measured native-ETH debit, finalized checkpoint number/hash, provider IDs, verifier version, and evidence digest. The watcher must monitor this anchor independently of settlement revisions. A reorg, disappearance, provider disagreement, or malformed read must re-pause/fail closed; it must never reactivate the original authorization or release the consumed nonce.
+
+### 16.5 Required state transition
+
+If and only if the wallet-level ledger and external-anchor watcher are implemented and validated:
+1. append a reversal of the latest accepted original settlement debit, linked to that exact revision;
+2. append a separate unapproved external wallet debit linked to the competing transaction anchor;
+3. transition the original nonce occupancy to an explicit terminal `EXTERNALLY_CONSUMED` state; never release or reuse it;
+4. preserve the original reservation as historical evidence and apply the wallet-level budget rule rather than pretending the reservation never existed;
+5. append the outcome-specific incident-resolution and audit records;
+6. remove the pause only if the complete snapshot is unchanged, all relevant incidents are resolved, the external anchor is actively monitored, and every linked wallet/policy accounting invariant passes.
+
+All records and transitions must commit atomically under `BEGIN IMMEDIATE` after fresh external verification and complete snapshot revalidation. Any ambiguity or failure retains the pause. No caller-supplied evidence or amounts are accepted.
+
+### 16.6 Scope decision
+
+This outcome is intentionally **not part of the current MVP's automatic recovery surface**. Schema version 3 and the current watcher are insufficient. The next implementation work must first establish wallet identity/budget semantics and a separately watched external-activity anchor. Until then, `NONCE_CONSUMED_EXTERNALLY` remains an evidence-only result and the chain remains paused.
