@@ -694,8 +694,9 @@ def test_original_still_canonical_resolution_releases_exact_pause_and_is_idempot
 def test_original_canonical_resolution_keeps_pause_for_another_incident(tmp_path):
     store, policy_id = make_store(tmp_path / "original-canonical-second-incident.db")
     operation = submit_and_claim(store, policy_id, key="original-canonical-second-incident")
+    verifier = make_verifier()
     settlement = store.settle_evm_authorization(
-        operation["operation_id"], TX_HASH, make_verifier()
+        operation["operation_id"], TX_HASH, verifier
     )
     assert settlement is not None
     settlement_id, first_incident_id = _pause_settled_operation_for_reconciliation(
@@ -709,7 +710,7 @@ def test_original_canonical_resolution_keeps_pause_for_another_incident(tmp_path
     assert second["incident_id"] != first_incident_id
 
     first_result = store.resolve_evm_original_still_canonical(
-        settlement_id, first_incident_id, make_verifier(),
+        settlement_id, first_incident_id, verifier,
         "owner-api", "resolve-first-canonical-incident",
     )
     assert first_result["chain_paused"] is True
@@ -717,7 +718,7 @@ def test_original_canonical_resolution_keeps_pause_for_another_incident(tmp_path
     assert state["active_pause"]["incident_id"] == second["incident_id"]
 
     second_result = store.resolve_evm_original_still_canonical(
-        settlement_id, second["incident_id"], make_verifier(),
+        settlement_id, second["incident_id"], verifier,
         "owner-api", "resolve-second-canonical-incident",
     )
     assert second_result["chain_paused"] is False
