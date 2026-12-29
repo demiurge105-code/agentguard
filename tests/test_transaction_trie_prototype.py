@@ -158,9 +158,22 @@ def test_eth_account_type3_and_type4_round_trip_official_vectors() -> None:
     for vector in vectors:
         envelope = bytes.fromhex(vector["txbytes"][2:])
         assert envelope[0] == int(vector["type"], 16), vector["id"]
-        assert keccak(envelope).hex() == vector["transaction_hash"][2:], vector["id"]
-
+        actual_hash = keccak(envelope).hex()
         parsed = TypedTransaction.from_bytes(HexBytes(envelope))
+        if actual_hash != vector["transaction_hash"][2:]:
+            payload_items = rlp.decode(envelope[1:], strict=True)
+            diagnostics = {
+                "full_envelope_keccak": actual_hash,
+                "payload_keccak_without_type": keccak(envelope[1:]).hex(),
+                "canonical_payload_keccak": keccak(rlp.encode(payload_items)).hex(),
+                "signing_hash_without_signature": keccak(
+                    bytes([envelope[0]]) + rlp.encode(payload_items[:-3])
+                ).hex(),
+                "eth_account_hash": parsed.hash().hex(),
+                "eth_account_encoded_keccak": keccak(parsed.encode()).hex(),
+                "expected": vector["transaction_hash"],
+            }
+            raise AssertionError(f"{vector['id']} hash mismatch: {diagnostics}")
         assert parsed.encode() == envelope, vector["id"]
 
         rebuilt = TypedTransaction.from_dict(parsed.as_dict())
