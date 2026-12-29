@@ -20,7 +20,7 @@ agentguard-worker = "agentguard.worker:main"
 agentguard-finality-watcher = "agentguard.finality_worker:main"
 
 [project.optional-dependencies]
-dev = ["pytest>=8.0", "httpx>=0.27.0"]
+dev = ["pytest>=8.0", "httpx>=0.27.0", "rlp>=5.0.0", "trie>=4.0.0"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
