@@ -131,7 +131,9 @@ def test_rpc_metadata_does_not_change_signed_envelope() -> None:
         mutated["blockNumber"] = "0x999"
         mutated["transactionIndex"] = "0x7"
         mutated["from"] = "0x" + "22" * 20
-        mutated["gasPrice"] = "0x123456"
+        if vector["type"] in ("0x2", "0x3", "0x4"):
+            # gasPrice is execution metadata for dynamic-fee transaction types.
+            mutated["gasPrice"] = "0x123456"
         rebuilt = _legacy_envelope(mutated) if vector["type"] == "0x0" else _typed_envelope(mutated)
         assert rebuilt == envelope, vector["id"]
 
