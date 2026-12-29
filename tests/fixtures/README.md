@@ -27,6 +27,6 @@ The type-3 and type-4 signed transaction envelopes in `typed_transaction_vectors
 - Upstream release: https://github.com/ethereum/execution-spec-tests/releases/tag/v5.4.0
 - Type 3: `stable/state_tests/cancun/eip4844_blobs/test_blob_tx_attribute_value_opcode.json`
 - Type 4: `stable/state_tests/prague/eip7702_set_code_tx/test_call_into_chain_delegating_set_code.json`
-- The exact test identifiers, upstream source URLs, signed `txbytes`, and expected transaction hashes are recorded in the JSON file.
+- The exact test identifiers, upstream source URLs, signed `txbytes`, and upstream `post_state_hash` values are recorded in the JSON file. In these state-test fixtures, `post[*].hash` is the post-execution state hash, not the transaction hash.
 
-These are signed transaction envelope vectors, not block fixtures. They validate typed-envelope decoding/re-encoding and transaction-hash consistency; they do not validate transaction-trie roots, RPC JSON field reconstruction, or provider independence. The type-4 vector's fixture executes under the Osaka fork while exercising the Prague EIP-7702 transaction format.
+These are signed transaction envelope vectors, not block fixtures. They validate typed-envelope decoding and exact re-encoding for types 3 and 4. The state-test `post.hash` field is a post-execution state hash and must not be treated as a transaction hash. The test computes the transaction hash as Keccak-256 of the complete signed envelope, but does not claim an independently sourced expected transaction-hash vector. These fixtures do not validate transaction-trie roots, RPC JSON field reconstruction, or provider independence. The type-4 vector's fixture executes under the Osaka fork while exercising the Prague EIP-7702 transaction format.
