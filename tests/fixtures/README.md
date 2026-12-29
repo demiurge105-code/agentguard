@@ -30,3 +30,16 @@ The type-3 and type-4 signed transaction envelopes in `typed_transaction_vectors
 - The exact test identifiers, upstream source URLs, signed `txbytes`, and upstream `post_state_hash` values are recorded in the JSON file. In these state-test fixtures, `post[*].hash` is the post-execution state hash, not the transaction hash.
 
 These are signed transaction envelope vectors, not block fixtures. They validate typed-envelope decoding and exact re-encoding for types 3 and 4. The state-test `post.hash` field is a post-execution state hash and must not be treated as a transaction hash. The test computes the transaction hash as Keccak-256 of the complete signed envelope, but does not claim an independently sourced expected transaction-hash vector. These fixtures do not validate transaction-trie roots, RPC JSON field reconstruction, or provider independence. The type-4 vector's fixture executes under the Osaka fork while exercising the Prague EIP-7702 transaction format.
+
+
+## Cancun block with a type-3 transaction
+
+The additional block vector in `transaction_root_vectors.json` is extracted from:
+
+- Repository: https://github.com/ethereum/tests
+- Pinned source commit: `c67e485ff8b5be9abc8ad15345ec21aa22e290d9`
+- File: `BlockchainTests/ValidBlocks/bcEIP4844-blobtransactions/blockWithAllTransactionTypes.json`
+- Fixture case: `blockWithAllTransactionTypes_Cancun`
+- The complete block RLP and expected `transactionsTrie` are copied from the same official blockchain test case. Its transaction body contains legacy, type-1, type-2, and type-3 envelopes.
+
+This extends the existing trie test to an official type-3 block-body vector. It does not provide an EIP-7702/type-4 block vector, nor does it validate JSON-RPC reconstruction or provider independence.
