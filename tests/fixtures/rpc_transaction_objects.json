@@ -1,0 +1,172 @@
+{
+  "source_repository": "ethereum/execution-apis",
+  "source_commit": "074c220c6a19b89f5c75642c23a44e036c35a60c",
+  "source_paths": [
+    "tests/eth_getTransactionByHash/get-legacy-tx.io",
+    "tests/eth_getTransactionByHash/get-access-list.io",
+    "tests/eth_getTransactionByHash/get-dynamic-fee.io",
+    "tests/eth_getTransactionByHash/get-blob-tx.io",
+    "tests/eth_getTransactionByHash/get-setcode-tx.io"
+  ],
+  "source_note": "Transaction result objects are copied verbatim from the pinned execution-apis JSON-RPC exchange fixtures. They are client-generated execution API test exchanges, not live-provider captures.",
+  "vectors": [
+    {
+      "id": "legacy_type0",
+      "type": "0x0",
+      "transaction": {
+        "blockHash": "0xd69523419c14a8c91d66477868b5ac215d792b4ea7047542fc6e20d48f50db75",
+        "blockNumber": "0x3",
+        "blockTimestamp": "0x1e",
+        "from": "0x7435ed30a8b4aeb0877cef0c6e8cffe834eb865f",
+        "gas": "0x5208",
+        "gasPrice": "0x1",
+        "hash": "0x3fbac8b19b59077cd29bbacc3815d73577b45a4d976cae80b04c98c793684c07",
+        "input": "0x",
+        "nonce": "0x3f",
+        "to": "0xc7b99a164efd027a93f147376cc7da7c67c6bbe0",
+        "transactionIndex": "0x0",
+        "value": "0x1",
+        "type": "0x0",
+        "v": "0x1c",
+        "r": "0xce1cb09c08ecf5c7b63f0ebd9601ad68c83d1084e8b726b94503bbe0aa3b8ffd",
+        "s": "0x6111304284f68b77a35ef8ec5309314645da11a22f5f87ab81a0ac6a467680c7"
+      }
+    },
+    {
+      "id": "access_list_type1",
+      "type": "0x1",
+      "transaction": {
+        "blockHash": "0xe193519d3b1406f13c3889c5c2f746ef8be224d9e2fb31bed487eb5a4b0953ef",
+        "blockNumber": "0x18",
+        "blockTimestamp": "0xf0",
+        "from": "0x7435ed30a8b4aeb0877cef0c6e8cffe834eb865f",
+        "gas": "0x186a0",
+        "gasPrice": "0x1",
+        "hash": "0x695ad02907c9e13ab7c69963f723fa46ac13cd5e2314f61eab2cb2f07b946faa",
+        "input": "0x0e394e7c8a2b32c9656d6974",
+        "nonce": "0x85",
+        "to": "0x7dcd17433742f4c0ca53122ab541d0ba67fc27df",
+        "transactionIndex": "0x0",
+        "value": "0x2",
+        "type": "0x1",
+        "accessList": [
+          {
+            "address": "0x7dcd17433742f4c0ca53122ab541d0ba67fc27df",
+            "storageKeys": [
+              "0x0000000000000000000000000000000000000000000000000000000000000000",
+              "0x95104e47e1982aba633477f377b1511396c3fe83600224bcb0c78949be705b33"
+            ]
+          }
+        ],
+        "chainId": "0xc72dd9d5e883e",
+        "v": "0x0",
+        "r": "0x1e97c47fb0c7d9e7db3438a25220049eed0bc14e4a8f33bbeb333e552a367cf",
+        "s": "0x1aaf9e88acf606e16781220c398aa61cfa0f68a4dc612b0a7c0103daff021c01",
+        "yParity": "0x0"
+      }
+    },
+    {
+      "id": "dynamic_fee_type2",
+      "type": "0x2",
+      "transaction": {
+        "blockHash": "0x20f3dbbc02b8860d54ece2317ee787526aadf0b47ac72f7ffc2df186037fa2af",
+        "blockNumber": "0x1b",
+        "blockTimestamp": "0x10e",
+        "from": "0x7435ed30a8b4aeb0877cef0c6e8cffe834eb865f",
+        "gas": "0x186a0",
+        "gasPrice": "0x3b9aca01",
+        "maxFeePerGas": "0x3b9aca01",
+        "maxPriorityFeePerGas": "0x1",
+        "hash": "0x3c4789b3f69e9310be7b3ca65d116559882340abc8a1bec3ff7c3c0529b752bd",
+        "input": "0x01",
+        "nonce": "0x90",
+        "to": "0x9dcd17433742f4c0ca53122ab541d0ba67fc27d3",
+        "transactionIndex": "0x0",
+        "value": "0x0",
+        "type": "0x2",
+        "accessList": [],
+        "chainId": "0xc72dd9d5e883e",
+        "v": "0x0",
+        "r": "0xf93d76f6be96a80d8d6c3e9b0c775d065b2940c804299b9ec188290e2a41a29a",
+        "s": "0x52b6bd09d8febd8d4b0942eaeffa273e68d209beee4e824530d0c7126d3943c3",
+        "yParity": "0x0"
+      }
+    },
+    {
+      "id": "blob_type3",
+      "type": "0x3",
+      "transaction": {
+        "blockHash": "0x13cff90ed4b28c6fc2cf4cb55622f24cbe5a90ce526d95cc918ff626927bd7d8",
+        "blockNumber": "0x2a",
+        "blockTimestamp": "0x1a4",
+        "from": "0x7435ed30a8b4aeb0877cef0c6e8cffe834eb865f",
+        "gas": "0x186a0",
+        "gasPrice": "0x814f28a",
+        "maxFeePerGas": "0x814f28a",
+        "maxPriorityFeePerGas": "0x1",
+        "maxFeePerBlobGas": "0x20000",
+        "hash": "0x18a5560fd1e2f15479ae54661a8407769e8ace1487d609f0006974cb2bd40fc7",
+        "input": "0x29db68258899c2fe656d6974",
+        "nonce": "0xc7",
+        "to": "0x7dcd17433742f4c0ca53122ab541d0ba67fc27df",
+        "transactionIndex": "0x0",
+        "value": "0x3",
+        "type": "0x3",
+        "accessList": [
+          {
+            "address": "0x7dcd17433742f4c0ca53122ab541d0ba67fc27df",
+            "storageKeys": [
+              "0x0000000000000000000000000000000000000000000000000000000000000000",
+              "0x35f96bc70aa62a539fa99d9153b0f8aaa4594abf70cc8a8d9018e04e39a17982"
+            ]
+          }
+        ],
+        "chainId": "0xc72dd9d5e883e",
+        "blobVersionedHashes": [
+          "0x015a4cab4911426699ed34483de6640cf55a568afc5c5edffdcbd8bcd4452f68"
+        ],
+        "v": "0x0",
+        "r": "0xca4110e1c956d40161192d2f16507da7b1badbaac20fe83585f75c7ace115d80",
+        "s": "0x60358b25d83e71b2cb0a477104c1e270b683aed25ca01383e9abcd9e996a67f7",
+        "yParity": "0x0"
+      }
+    },
+    {
+      "id": "set_code_type4",
+      "type": "0x4",
+      "transaction": {
+        "blockHash": "0xd7e04da85273b53ff4e0328de7e993f66d1cc4691899149f44c6f4440b2c4a8b",
+        "blockNumber": "0x2d",
+        "blockTimestamp": "0x1c2",
+        "from": "0x7435ed30a8b4aeb0877cef0c6e8cffe834eb865f",
+        "gas": "0xb3b0",
+        "gasPrice": "0x56b7166",
+        "maxFeePerGas": "0x56b7166",
+        "maxPriorityFeePerGas": "0x1",
+        "hash": "0xf3fe46fe79a0f94e3bdcb9f0d67940d16efeebde0707fb9ad09e24c2ad82d58a",
+        "input": "0x",
+        "nonce": "0xd3",
+        "to": "0x0000000000000000000000000000000000000000",
+        "transactionIndex": "0x1",
+        "value": "0x0",
+        "type": "0x4",
+        "accessList": [],
+        "chainId": "0xc72dd9d5e883e",
+        "authorizationList": [
+          {
+            "chainId": "0xc72dd9d5e883e",
+            "address": "0x8c2319620d7c348bb4e2b2a0b230c81f310e9561",
+            "nonce": "0x0",
+            "yParity": "0x0",
+            "r": "0xf17d59102e9ebed035d1bd77bc668b170eb1d38edef6e7d971857d85781d68fe",
+            "s": "0x193dbdc8dea2fc194da75febbd4de9689b625eecd1e4ca30e27b45339af22572"
+          }
+        ],
+        "v": "0x0",
+        "r": "0xbd318b212f738b3ccafcece4f877e5f20806918dc7a834376ef89fe2b81ed644",
+        "s": "0x29cd4947cfe28332a363cda58c04639d809070d9f59da5c7aaf3b2c14e45b065",
+        "yParity": "0x0"
+      }
+    }
+  ]
+}
