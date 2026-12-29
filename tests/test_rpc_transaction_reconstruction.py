@@ -38,7 +38,7 @@ def _access_list(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [
         {
             "address": _data(item["address"]),
-            "storageKeys": [_data(key) for key in item["storageKeys"]],
+            "storageKeys": [int(key, 16) for key in item["storageKeys"]],
         }
         for item in items
     ]
