@@ -17,3 +17,16 @@ Permission is hereby granted, free of charge, to any person obtaining a copy of 
 The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+
+## Typed transaction envelope vectors
+
+The type-3 and type-4 signed transaction envelopes in `typed_transaction_vectors.json` are taken from official EEST-generated state-test fixtures distributed in the archived EthereumJS fixture mirror:
+
+- Fixture mirror: https://github.com/ethereumjs/execution-spec-tests-fixtures
+- Upstream release: https://github.com/ethereum/execution-spec-tests/releases/tag/v5.4.0
+- Type 3: `stable/state_tests/cancun/eip4844_blobs/test_blob_tx_attribute_value_opcode.json`
+- Type 4: `stable/state_tests/prague/eip7702_set_code_tx/test_call_into_chain_delegating_set_code.json`
+- The exact test identifiers, upstream source URLs, signed `txbytes`, and expected transaction hashes are recorded in the JSON file.
+
+These are signed transaction envelope vectors, not block fixtures. They validate typed-envelope decoding/re-encoding and transaction-hash consistency; they do not validate transaction-trie roots, RPC JSON field reconstruction, or provider independence. The type-4 vector's fixture executes under the Osaka fork while exercising the Prague EIP-7702 transaction format.
