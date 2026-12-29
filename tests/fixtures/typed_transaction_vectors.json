@@ -1,0 +1,26 @@
+{
+  "source_repository": "ethereumjs/execution-spec-tests-fixtures",
+  "source_release": "ethereum/execution-spec-tests tests-v5.4.0 (fixture archive snapshot)",
+  "source_paths": [
+    "stable/state_tests/cancun/eip4844_blobs/test_blob_tx_attribute_value_opcode.json",
+    "stable/state_tests/prague/eip7702_set_code_tx/test_call_into_chain_delegating_set_code.json"
+  ],
+  "vectors": [
+    {
+      "id": "eip4844_type3_cancun_blob_tx",
+      "type": "0x03",
+      "fixture": "test_blob_tx_attribute_value_opcode[fork_Cancun-state_test-tx_gas_500000-tx_value_0-opcode_CALLVALUE]",
+      "txbytes": "0x03f886018080078307a120946fa8475a296e7ce0b82ab24734f2f1141179884c8080c001e1a0010000000000000000000000000000000000000000000000000000000000000001a0fb6fa835e15bbd4897870abc6ce2c44ddd856cfbd42131824f435f5679ecffe7a016c6a4f1c0d26a906a8ca9f2814a1eec9959f2a50366e1880c8959e42cd5e7b4",
+      "post_state_hash": "0xb8ec5909474dffb67df28ae6129c146aaaaa67c7e6438a0a386453c5942ffa54",
+      "upstream_fixture_url": "https://github.com/ethereum/execution-specs/blob/tests-v5.4.0/tests/cancun/eip4844_blobs/test_blob_txs.py#L1242"
+    },
+    {
+      "id": "eip7702_type4_prague_set_code_tx",
+      "type": "0x04",
+      "fixture": "test_call_into_chain_delegating_set_code[fork_Osaka-call_opcode_CALL-evm_code_type_LEGACY-state_test]",
+      "txbytes": "0x04f9011d018080078398968094e84b994915880332113c920bb14bd6b8d814e6db8080c0f8b8f85a809445d39aba2368325adc48122537f4e02bc6e624d88080a0e31dd79af3a4a706f2f5a09f96138d83fc790ae00b7a06a163ff3acff861e3b1a039e5db2bb2cfa0fa5d2f105f36a3083cf2e59f29519c2eea980d318297d6f503f85a809483bd706bb740fed82ada9bd931aecd1a04bd94d18001a0b31563630da8f3ed2486ed778a6f72b34cb8a24f665d940003b667581bfae8c6a02ce061ce69dc43911315e89033e1a98074b9fda2ff0f784ecc32bf916a689fa901a07e903396e7226879a0ed2b72e94ce7c9ddde3d1e6c36e04f98375b16db724309a057a498b7c3e326143d5da2e2c0782794e0376f62eb0c954da2f5feb02042bb62",
+      "post_state_hash": "0x3acba1b26e0d2b2538b05aadda0ade1131ffb4084fc2088e0942565e449c8325",
+      "upstream_fixture_url": "https://github.com/ethereum/execution-specs/blob/tests-v5.4.0/tests/prague/eip7702_set_code_tx/test_set_code_txs.py#L1051"
+    }
+  ]
+}

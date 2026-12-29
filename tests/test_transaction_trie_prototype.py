@@ -138,3 +138,31 @@ def test_eth_account_typed_transaction_dict_round_trip() -> None:
         normalized_fields = parsed.as_dict()
         rebuilt = TypedTransaction.from_dict(normalized_fields)
         assert rebuilt.encode() == envelope, transaction_type
+
+
+
+def test_eth_account_type3_and_type4_round_trip_official_vectors() -> None:
+    """Round-trip official EIP-4844 and EIP-7702 signed transaction vectors."""
+    from eth_account.typed_transactions import TypedTransaction
+    from eth_hash.auto import keccak
+    from hexbytes import HexBytes
+
+    vector_path = Path(__file__).parent / "fixtures" / "typed_transaction_vectors.json"
+    payload = json.loads(vector_path.read_text(encoding="utf-8"))
+    assert payload["source_repository"] == "ethereumjs/execution-spec-tests-fixtures"
+    assert payload["source_release"] == "ethereum/execution-spec-tests tests-v5.4.0 (fixture archive snapshot)"
+
+    vectors = payload["vectors"]
+    assert {item["type"] for item in vectors} == {"0x03", "0x04"}
+
+    for vector in vectors:
+        envelope = bytes.fromhex(vector["txbytes"][2:])
+        assert envelope[0] == int(vector["type"], 16), vector["id"]
+        actual_transaction_hash = keccak(envelope)
+        assert len(actual_transaction_hash) == 32, vector["id"]
+
+        parsed = TypedTransaction.from_bytes(HexBytes(envelope))
+        assert parsed.encode() == envelope, vector["id"]
+
+        rebuilt = TypedTransaction.from_dict(parsed.as_dict())
+        assert rebuilt.encode() == envelope, vector["id"]
