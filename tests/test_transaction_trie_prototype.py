@@ -110,3 +110,31 @@ def test_mutating_a_transaction_changes_the_root() -> None:
     assert _calculate_transactions_root((bytes(mutated),)) != bytes.fromhex(
         vector["transactions_root"][2:]
     )
+
+
+
+def test_eth_account_typed_transaction_dict_round_trip() -> None:
+    """Check a maintained schema-aware encoder against pinned signed envelopes.
+
+    This is a serialization compatibility test only. It does not validate
+    transaction signatures, RPC provider trust, or JSON-RPC field mapping.
+    """
+    from eth_account.typed_transactions import TypedTransaction
+    from hexbytes import HexBytes
+
+    typed_vectors = []
+    for vector in _load_vectors():
+        _, envelopes = _decode_block(vector["block_rlp"])
+        for transaction_type, envelope in zip(vector["transaction_types"], envelopes, strict=True):
+            if transaction_type in ("0x01", "0x02"):
+                typed_vectors.append((transaction_type, envelope))
+
+    assert {transaction_type for transaction_type, _ in typed_vectors} == {"0x01", "0x02"}
+
+    for transaction_type, envelope in typed_vectors:
+        parsed = TypedTransaction.from_bytes(HexBytes(envelope))
+        assert parsed.encode() == envelope, transaction_type
+
+        normalized_fields = parsed.as_dict()
+        rebuilt = TypedTransaction.from_dict(normalized_fields)
+        assert rebuilt.encode() == envelope, transaction_type
